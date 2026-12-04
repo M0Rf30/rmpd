@@ -14,16 +14,16 @@ all-features = true
 version = 2
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
+# Policy: known vulnerabilities always fail. Unmaintained and unsound
+# advisories are only checked for our direct dependencies; for transitive
+# ones there is no fix on our side. Yanked releases only warn. Fixes come
+# from `cargo update` / Renovate, not from a scheduled run that turns red
+# whenever upstream publishes an advisory. Dependabot alerts cover
+# vulnerabilities published between lockfile changes.
+unmaintained = "workspace"
+unsound = "workspace"
 yanked = "warn"
-ignore = [
-    # paste is a proc-macro that is feature-complete and stable
-    "RUSTSEC-2024-0436",
-    # zbus 5 family is unmaintained (merged into zbus 6); pulled in by
-    # mpris-server 0.10, which has no zbus 6 release yet
-    "RUSTSEC-2026-0370", # zvariant
-    "RUSTSEC-2026-0371", # zbus_names
-    "RUSTSEC-2026-0372", # zvariant_derive
-]
+ignore = []
 
 [licenses]
 version = 2
