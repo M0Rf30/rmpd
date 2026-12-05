@@ -94,7 +94,10 @@ impl Integration for MdnsIntegration {
         let daemon = ServiceDaemon::new()
             .map_err(|e| PluginError::Unavailable(format!("mDNS daemon: {e}")))?;
         let info = ServiceInfo::new(SERVICE_TYPE, &instance, &host_name, (), self.port, None)
-            .map_err(|e| PluginError::Runtime(format!("mDNS service info: {e}")))?;
+            .map_err(|e| PluginError::Runtime(format!("mDNS service info: {e}")))?
+            // Without this the announcement has no A/AAAA records and clients
+            // cannot resolve the host.
+            .enable_addr_auto();
         let fullname = info.get_fullname().to_owned();
         daemon
             .register(info)

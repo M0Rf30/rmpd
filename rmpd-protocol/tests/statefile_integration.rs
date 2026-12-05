@@ -34,7 +34,7 @@ async fn test_save_and_load_with_queue() {
 
     let loaded = save_and_load(&status, &queue).await.unwrap();
 
-    assert_eq!(loaded.volume, 85);
+    assert_eq!(loaded.volume, Some(85));
     assert_eq!(loaded.state, Some(PlayerState::Play));
     assert_eq!(loaded.current_position, Some(2));
     assert_eq!(loaded.elapsed_seconds, Some(42.0));
@@ -61,7 +61,7 @@ async fn test_all_playback_options_roundtrip() {
 
     let loaded = save_and_load(&status, &queue).await.unwrap();
 
-    assert_eq!(loaded.volume, 75);
+    assert_eq!(loaded.volume, Some(75));
     assert_eq!(loaded.state, Some(PlayerState::Pause));
     assert!(loaded.random);
     assert!(loaded.repeat);
@@ -130,7 +130,7 @@ playlist_end
 
     let loaded = statefile.load().unwrap().unwrap();
 
-    assert_eq!(loaded.volume, 80);
+    assert_eq!(loaded.volume, Some(80));
     assert_eq!(loaded.state, Some(PlayerState::Play));
     assert_eq!(loaded.current_position, Some(1));
     assert_eq!(loaded.elapsed_seconds, Some(42.5));
@@ -193,7 +193,7 @@ playlist_end
     let loaded = statefile.load().unwrap().unwrap();
 
     // Invalid values should use defaults
-    assert_eq!(loaded.volume, 100); // default on parse error
+    assert_eq!(loaded.volume, Some(100)); // default on parse error
     assert_eq!(loaded.state, None); // invalid state
     assert_eq!(loaded.current_position, None); // invalid parse
     assert!(!loaded.random); // invalid bool
@@ -223,7 +223,7 @@ future_field_2: another_value
     let loaded = statefile.load().unwrap().unwrap();
 
     // Should parse known fields correctly, ignore unknown ones
-    assert_eq!(loaded.volume, 100);
+    assert_eq!(loaded.volume, Some(100));
     assert_eq!(loaded.state, Some(PlayerState::Play));
     assert_eq!(loaded.playlist_paths.len(), 1);
 }

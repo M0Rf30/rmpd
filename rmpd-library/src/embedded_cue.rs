@@ -32,13 +32,10 @@
 //!    which likewise only sets a start/end time on each virtual song.
 
 use crate::cue::{CueTrack, parse_cue};
-use crate::metadata::MetadataExtractor;
+use crate::metadata::{CueSources, MetadataExtractor};
 use camino::Utf8PathBuf;
 use std::time::Duration;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::{ChapterGroupItem, MetadataOptions};
+use symphonia::core::meta::{ChapterGroup, ChapterGroupItem};
 
 /// A CD-DA cuesheet's lead-out track (conventionally numbered 170) has no
 /// analogue in `parse_cue`'s track list and no `INDEX` points of its own.
@@ -63,14 +60,29 @@ pub const MAX_EMBEDDED_CUE_TRACKS: usize = 4096;
 /// `container_duration` (the containing song's own duration, as already
 /// extracted by `MetadataExtractor::extract_from_file`) fills in the last
 /// track's end time when the cue sheet doesn't specify one.
+///
+/// Opens and probes the file once. Callers that also need the song's tags
+/// should use `MetadataExtractor::extract_with_cue_sources` and
+/// [`embedded_cue_tracks_from_sources`] to share that single probe.
 pub fn read_embedded_cue_tracks(
     path: &Utf8PathBuf,
     container_duration: Option<Duration>,
 ) -> Option<Vec<CueTrack>> {
+    let sources = MetadataExtractor::read_cue_sources(path).ok()?;
+    embedded_cue_tracks_from_sources(path, container_duration, &sources)
+}
+
+/// [`read_embedded_cue_tracks`] over cue-sheet sources already gathered by a
+/// probe (`path` is only used to name the tracks' `FILE`).
+pub fn embedded_cue_tracks_from_sources(
+    path: &Utf8PathBuf,
+    container_duration: Option<Duration>,
+    sources: &CueSources,
+) -> Option<Vec<CueTrack>> {
     let total_secs = container_duration.map(|d| d.as_secs_f64());
 
-    if let Some(text) = read_cuesheet_comment(path) {
-        let mut tracks = parse_cue(&text);
+    if let Some(text) = &sources.cuesheet {
+        let mut tracks = parse_cue(text);
         if !tracks.is_empty() {
             // An embedded sheet's FILE line is usually the original disc
             // image's filename (sometimes absent entirely): every track
@@ -89,24 +101,11 @@ pub fn read_embedded_cue_tracks(
         }
     }
 
-    read_binary_cuesheet_block(path, total_secs)
+    cuesheet_block_tracks(path, total_secs, sources.chapters.as_ref()?)
 }
 
-/// Look up the raw `CUESHEET` Vorbis comment (case-insensitive key match,
-/// matching `ExtractCuesheetTagHandler::OnPair`'s
-/// `StringIsEqualIgnoreCase(name, "cuesheet")` in
-/// `EmbeddedCuePlaylistPlugin.cxx`).
-fn read_cuesheet_comment(path: &Utf8PathBuf) -> Option<String> {
-    let pairs = MetadataExtractor::read_raw_comments(path).ok()?;
-    pairs
-        .into_iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("cuesheet"))
-        .map(|(_, v)| v)
-        .filter(|v| !v.trim().is_empty())
-}
-
-/// Decode the binary `CUESHEET` metadata block (via Symphonia's FLAC
-/// demuxer) into synthetic [`CueTrack`]s carrying only start/end times and a
+/// Turn the chapter tree carrying the binary `CUESHEET` metadata block (decoded by
+/// Symphonia's FLAC demuxer) into synthetic [`CueTrack`]s carrying only start/end times and a
 /// sequential (1-based) track number — the block has no title/performer
 /// fields, and Symphonia's `Chapter` doesn't preserve the on-disk track
 /// number either (only an ISRC tag), so position stands in for it.
@@ -115,25 +114,11 @@ fn read_cuesheet_comment(path: &Utf8PathBuf) -> Option<String> {
 /// per track when the track has `INDEX` points (mirroring a CD's INDEX00
 /// pregap + INDEX01 start); the track's audible start is its *last* index
 /// (INDEX01, when present), matching `parse_cue`'s `index01.or(index00)`.
-fn read_binary_cuesheet_block(
+fn cuesheet_block_tracks(
     path: &Utf8PathBuf,
     total_secs: Option<f64>,
+    group: &ChapterGroup,
 ) -> Option<Vec<CueTrack>> {
-    let file = std::fs::File::open(path.as_str()).ok()?;
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension() {
-        hint.with_extension(ext);
-    }
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let reader = playcore::format::probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .ok()?;
-    let group = reader.chapters()?;
     if group.items.is_empty() {
         return None;
     }

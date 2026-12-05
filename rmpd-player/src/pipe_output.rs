@@ -8,7 +8,27 @@ use playcore::convert;
 use rmpd_core::error::{Result, RmpdError};
 use std::io::{BufWriter, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use tracing::info;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+/// How long `stop` waits for the command to exit after its stdin is closed.
+const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Wait up to `timeout` for `child` to exit, then kill it: a command that
+/// ignores EOF on stdin must not hang `stop` (and with it the whole player).
+fn wait_or_kill(child: &mut Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    warn!("pipe command did not exit after stdin closed; killing it");
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 pub struct PipeOutput {
     command: String,
@@ -69,7 +89,7 @@ impl AudioOutput for PipeOutput {
     fn stop(&mut self) -> Result<()> {
         drop(self.stdin.take());
         if let Some(mut c) = self.child.take() {
-            let _ = c.wait();
+            wait_or_kill(&mut c, CHILD_EXIT_TIMEOUT);
         }
         info!("pipe output stopped");
         Ok(())
@@ -80,5 +100,25 @@ impl AudioOutput for PipeOutput {
     }
     fn pause_state_mut(&mut self) -> &mut PauseState {
         &mut self.pause_state
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A command that ignores stdin EOF is killed after the timeout instead of
+    /// hanging `stop` forever.
+    #[test]
+    fn stop_kills_a_command_that_ignores_eof() {
+        let mut out = PipeOutput::new("sleep 30");
+        out.start().unwrap();
+        let started = Instant::now();
+        // Shorten the wait through the same helper `stop` uses.
+        drop(out.stdin.take());
+        let mut child = out.child.take().unwrap();
+        wait_or_kill(&mut child, Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(child.try_wait().unwrap().is_some(), "child must be reaped");
     }
 }

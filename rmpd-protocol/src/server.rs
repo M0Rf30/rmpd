@@ -101,6 +101,87 @@ pub fn socket_only_path(bind_address: &str, unix_socket: Option<&str>) -> Result
     Ok(None)
 }
 
+/// Bind the daemon's Unix socket at `path`, owner-only (0600).
+///
+/// - An existing path that is not a socket is never touched: it is an error.
+/// - An existing socket is probed with `connect`. One that answers (or does
+///   not answer within a second) belongs to a running instance, so binding
+///   fails with `AddrInUse` (as TCP would) instead of silently unlinking it;
+///   one that refuses connections is a stale leftover and is replaced.
+/// - `bind()` creates the socket file with the process umask, which usually
+///   leaves it world-connectable until a later `chmod`. To avoid that window
+///   the socket is bound inside a fresh 0700 directory next to `path`, made
+///   0600, and only then renamed onto `path`. Any local user able to connect
+///   could otherwise control playback and read the library (mpd's
+///   `ListenXdgRuntimeDir` restricts its socket for the same reason).
+pub async fn bind_unix_socket(path: &str) -> Result<tokio::net::UnixListener> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+
+    let target = std::path::Path::new(path);
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(RmpdError::Config(format!(
+                    "{path} exists and is not a socket; refusing to replace it"
+                )));
+            }
+            // Bounded: connecting to a live server whose accept queue is full
+            // would otherwise wait for room.
+            let probe = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                tokio::net::UnixStream::connect(target),
+            )
+            .await;
+            match probe {
+                Err(_) | Ok(Ok(_)) => {
+                    return Err(RmpdError::Io(std::io::Error::new(
+                        ErrorKind::AddrInUse,
+                        format!("{path} is in use by a running server"),
+                    )));
+                }
+                Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(target)?;
+                }
+                // Anything else (e.g. permission denied) means we cannot tell
+                // the socket is stale; do not unlink it.
+                Ok(Err(e)) => {
+                    return Err(RmpdError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("cannot determine whether {path} is in use: {e}"),
+                    )));
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let staging = parent.join(format!(
+        ".rmpd-sock-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos())
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let result = (|| -> Result<tokio::net::UnixListener> {
+        let staged = staging.join("s");
+        let listener = tokio::net::UnixListener::bind(&staged)?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&staged, target)?;
+        Ok(listener)
+    })();
+    // The staging directory is empty on success; on failure remove whatever
+    // was left in it.
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
 /// MPD protocol version we implement. This is the MPD protocol spec version,
 /// not the rmpd software version.
 const PROTOCOL_VERSION: &str = "0.24.0";
@@ -277,26 +358,7 @@ impl MpdServer {
                 )));
             }
 
-            // Remove stale socket file if present
-            let _ = std::fs::remove_file(path);
-            let listener = tokio::net::UnixListener::bind(path)?;
-            // bind() creates the socket file using the process umask, which
-            // typically leaves it world-connectable — any local user could
-            // then control playback and read the library over it. mpd's
-            // Listen.cxx `ListenXdgRuntimeDir` chmods its socket to 0600 for
-            // the same reason. This is a deliberate tightening versus
-            // rmpd's previous umask-derived permissions; a config key to
-            // relax it for intentional cross-user access could be added if
-            // ever needed.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Err(e) =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                {
-                    error!("failed to set permissions on unix socket {}: {}", path, e);
-                }
-            }
+            let listener = bind_unix_socket(path).await?;
             Some(listener)
         } else {
             None
@@ -546,6 +608,7 @@ fn log_client_error(kind: &str, e: &rmpd_core::error::RmpdError) {
                     | ErrorKind::ConnectionAborted
                     | ErrorKind::BrokenPipe
                     | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
             )
     );
     if benign {
@@ -566,7 +629,7 @@ async fn handle_client(
     // Peer address, used to resolve `host_permissions` for this connection.
     // Best effort: an error here just means no host_permissions entry can
     // match, same as an unconfigured one.
-    let peer_host = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
+    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip());
 
     // Send greeting
     stream
@@ -580,7 +643,7 @@ async fn handle_client(
         state,
         timeout,
         false,
-        peer_host,
+        peer_ip,
     )
     .await
 }
@@ -613,7 +676,7 @@ async fn handle_client_inner(
     state: AppState,
     timeout: std::time::Duration,
     is_local: bool,
-    peer_host: Option<String>,
+    peer_ip: Option<std::net::IpAddr>,
 ) -> Result<()> {
     let mut line = String::new();
 
@@ -631,12 +694,23 @@ async fn handle_client_inner(
     let any_password_configured = state.password.is_some() || !state.passwords.is_empty();
     conn_state.permissions = crate::connection::resolve_initial_permissions(
         is_local,
-        peer_host.as_deref(),
+        peer_ip,
         state.local_permissions.as_deref(),
         &state.host_permissions,
         state.default_permissions.as_deref(),
         any_password_configured,
     );
+
+    // Track which partition this connection is in (see `partition` commands);
+    // unregistered on every exit path in the cleanup below.
+    if let Some(manager) = &state.partition_manager {
+        manager.register_client(conn_state.id);
+    }
+
+    // Subsystems that changed but have not yet been reported to this client by
+    // an `idle`. Like MPD's per-client idle flags it persists between `idle`
+    // calls: an event outside one call's filter is held for a later call.
+    let mut idle_pending: Vec<rmpd_core::event::Subsystem> = Vec::new();
 
     // Command batching state
     let mut batch_mode = false;
@@ -682,8 +756,7 @@ async fn handle_client_inner(
                     "",
                     "Line too long",
                 ));
-                writer.write_all(response.as_bytes()).await?;
-                writer.flush().await?;
+                write_response(&mut writer, response.as_bytes(), timeout).await?;
                 break;
             }
 
@@ -760,8 +833,7 @@ async fn handle_client_inner(
                             // output preceded it, then drop the connection —
                             // there's no final "OK" for a list that never
                             // finished (matches MPD's `CommandResult::FINISH`).
-                            writer.write_all(response.as_bytes()).await?;
-                            writer.flush().await?;
+                            write_response(&mut writer, response.as_bytes(), timeout).await?;
                             break;
                         }
                         response
@@ -790,12 +862,27 @@ async fn handle_client_inner(
                             &format!("Unrecognized idle event: {bad}"),
                         ))
                     } else {
-                        Response::Text(handle_idle(&mut reader, &mut event_rx, subsystems).await)
+                        match handle_idle(
+                            &mut reader,
+                            &mut event_rx,
+                            &mut idle_pending,
+                            &subsystems,
+                            timeout,
+                        )
+                        .await
+                        {
+                            IdleOutcome::Reply(resp) => Response::Text(resp),
+                            IdleOutcome::Close => break,
+                        }
                     }
                 }
-                Ok(_cmd) if batch_mode => {
-                    // Accumulate commands in batch, capped so an unterminated
+                _ if batch_mode => {
+                    // Accumulate the raw line, capped so an unterminated
                     // command list can't grow `batch_commands` without bound.
+                    // Lines that fail to parse are queued too: MPD only reports
+                    // them when execution reaches them, with their own
+                    // `[code@index]`, after running (and answering) the earlier
+                    // commands and without running any later one.
                     if batch_bytes + trimmed.len() > state.max_command_list_size {
                         batch_mode = false;
                         batch_ok_mode = false;
@@ -847,8 +934,7 @@ async fn handle_client_inner(
                 );
                 break;
             }
-            writer.write_all(response_bytes).await?;
-            writer.flush().await?; // Flush immediately to ensure low latency
+            write_response(&mut writer, response_bytes, timeout).await?;
         }
         Ok(())
     }
@@ -858,6 +944,9 @@ async fn handle_client_inner(
     // on every exit path (normal close, malformed line, timeout, or an I/O
     // error propagated from a read/write above) so an abrupt disconnect
     // never leaves a stale subscriber_counts entry in the MessageBroker.
+    if let Some(manager) = &state.partition_manager {
+        manager.unregister_client(conn_state.id);
+    }
     let sid = crate::commands::messaging::subscriber_id(&conn_state);
     for channel in conn_state.subscribed_channels() {
         state
@@ -866,6 +955,31 @@ async fn handle_client_inner(
             .await;
     }
     result
+}
+
+/// Write and flush one response, giving up after `timeout`.
+///
+/// A client that requests a large response and then stops reading would
+/// otherwise park its task, and its connection permit, in `write_all`
+/// forever (the idle timeout only covers reads). Expiry is reported as a
+/// `TimedOut` I/O error, which closes the connection.
+async fn write_response(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let write = async {
+        writer.write_all(bytes).await?;
+        // Flush immediately to ensure low latency
+        writer.flush().await
+    };
+    match tokio::time::timeout(timeout, write).await {
+        Ok(result) => Ok(result?),
+        Err(_elapsed) => Err(RmpdError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("client did not read its response within {timeout:?}"),
+        ))),
+    }
 }
 
 async fn execute_command_list(
@@ -879,15 +993,13 @@ async fn execute_command_list(
     for (index, cmd_str) in commands.iter().enumerate() {
         match parse_command(cmd_str) {
             Ok(Command::Idle { .. }) => {
-                return (
-                    Response::Text(ResponseBuilder::error(
-                        5,
-                        index as i32,
-                        "idle",
-                        "cannot be used inside a command list",
-                    )),
-                    false,
-                );
+                response.push_str(&ResponseBuilder::error(
+                    5,
+                    index as i32,
+                    "idle",
+                    "cannot be used inside a command list",
+                ));
+                return (Response::Text(response), false);
             }
             Ok(Command::NoIdle) => {
                 // Silently ignore noidle inside command list
@@ -911,15 +1023,13 @@ async fn execute_command_list(
                 // check). Encountered here, they're looked up like any
                 // other name and reported as unknown, aborting the list.
                 let name = cmd_str.split_whitespace().next().unwrap_or(cmd_str);
-                return (
-                    Response::Text(ResponseBuilder::error(
-                        5,
-                        index as i32,
-                        "",
-                        &format!("unknown command \"{name}\""),
-                    )),
-                    false,
-                );
+                response.push_str(&ResponseBuilder::error(
+                    5,
+                    index as i32,
+                    "",
+                    &format!("unknown command \"{name}\""),
+                ));
+                return (Response::Text(response), false);
             }
             Ok(cmd) => {
                 let cmd_response = handle_command(cmd, state, conn_state).await;
@@ -927,15 +1037,13 @@ async fn execute_command_list(
                 let cmd_response_str = match cmd_response {
                     Response::Text(s) => s,
                     Response::Binary(_) => {
-                        return (
-                            Response::Text(ResponseBuilder::error(
-                                5,
-                                index as i32,
-                                cmd_str,
-                                "binary commands not allowed in command list",
-                            )),
-                            false,
-                        );
+                        response.push_str(&ResponseBuilder::error(
+                            5,
+                            index as i32,
+                            cmd_str,
+                            "binary commands not allowed in command list",
+                        ));
+                        return (Response::Text(response), false);
                     }
                 };
 
@@ -977,11 +1085,10 @@ async fn execute_command_list(
                 }
             }
             Err(e) => {
-                // Parse error - return ACK with index
-                return (
-                    Response::Text(parse_error_to_ack(cmd_str, &e, index as i32)),
-                    false,
-                );
+                // Unparseable line: report it at its own index, after the
+                // output of the commands that already ran.
+                response.push_str(&parse_error_to_ack(cmd_str, &e, index as i32));
+                return (Response::Text(response), false);
             }
         }
     }
@@ -991,15 +1098,18 @@ async fn execute_command_list(
     (Response::Text(response), false)
 }
 
-async fn handle_idle(
-    reader: &mut tokio::io::BufReader<impl tokio::io::AsyncRead + Unpin>,
-    event_rx: &mut broadcast::Receiver<rmpd_core::event::Event>,
-    subsystems: Vec<String>,
-) -> String {
-    use rmpd_core::event::Subsystem;
-    use tokio::sync::broadcast::error::RecvError;
+/// How an `idle` ended.
+enum IdleOutcome {
+    /// Send this reply (`changed:` lines plus `OK`, or a bare `OK` for `noidle`).
+    Reply(String),
+    /// Close the connection: EOF, an I/O error, or a client that sent
+    /// something other than `noidle` while idle.
+    Close,
+}
 
-    const ALL_SUBSYSTEMS: [Subsystem; 14] = [
+const ALL_SUBSYSTEMS: [rmpd_core::event::Subsystem; 14] = {
+    use rmpd_core::event::Subsystem;
+    [
         Subsystem::Database,
         Subsystem::Update,
         Subsystem::StoredPlaylist,
@@ -1014,98 +1124,151 @@ async fn handle_idle(
         Subsystem::Message,
         Subsystem::Neighbor,
         Subsystem::Mount,
-    ];
+    ]
+};
 
-    // Convert string subsystems to enum
-    let filter_subsystems: Vec<Subsystem> = if subsystems.is_empty() {
-        // If no subsystems specified, listen to all
-        vec![]
-    } else {
-        subsystems
-            .iter()
-            .filter_map(|s| subsystem_from_str(s))
-            .collect()
-    };
-
-    let mut line = String::new();
-
-    loop {
-        let mut limited = (&mut *reader).take(MAX_LINE_BYTES as u64);
-        tokio::select! {
-            // Wait for event
-            event_result = event_rx.recv() => {
-                match event_result {
-                    Ok(event) => {
-                        debug!("idle received event: {:?}", event);
-
-                        // MPD accumulates every pending change and reports
-                        // them all in one reply ("lists all changed systems
-                        // in a line", protocol.rst command_idle). Drain any
-                        // further events already queued so simultaneous
-                        // changes produce multiple `changed:` lines instead
-                        // of one idle reply per event.
-                        let mut raw_subsystems: Vec<Subsystem> = event.subsystems().to_vec();
-                        while let Ok(next_event) = event_rx.try_recv() {
-                            raw_subsystems.extend_from_slice(next_event.subsystems());
-                        }
-
-                        let mut changed: Vec<Subsystem> = Vec::new();
-                        for s in raw_subsystems {
-                            let included =
-                                filter_subsystems.is_empty() || filter_subsystems.contains(&s);
-                            if included && !changed.contains(&s) {
-                                changed.push(s);
-                            }
-                        }
-
-                        if !changed.is_empty() {
-                            debug!("idle returning changed: {:?}", changed);
-                            let mut resp = String::new();
-                            for s in &changed {
-                                resp.push_str("changed: ");
-                                resp.push_str(subsystem_to_string(*s));
-                                resp.push('\n');
-                            }
-                            resp.push_str("OK\n");
-                            return resp;
-                        }
-                    }
-                    Err(RecvError::Lagged(skipped)) => {
-                        // The channel overflowed; we no longer know exactly
-                        // which subsystems changed. Report every subsystem
-                        // the client is watching (or the full set when
-                        // unfiltered) rather than lose events.
-                        debug!("idle: channel lagged, skipped {} messages", skipped);
-                        let reported: &[Subsystem] = if filter_subsystems.is_empty() {
-                            &ALL_SUBSYSTEMS
-                        } else {
-                            &filter_subsystems
-                        };
-                        let mut resp = String::new();
-                        for s in reported {
-                            resp.push_str("changed: ");
-                            resp.push_str(subsystem_to_string(*s));
-                            resp.push('\n');
-                        }
-                        resp.push_str("OK\n");
-                        return resp;
-                    }
-                    Err(RecvError::Closed) => {
-                        // Channel closed - should not happen, but handle gracefully
-                        debug!("idle: event channel closed");
-                        return "OK\n".to_owned();
-                    }
+/// Record the outcome of one `event_rx` receive in the pending set.
+/// Returns `false` when the event channel is closed.
+fn note_event(
+    pending: &mut Vec<rmpd_core::event::Subsystem>,
+    received: std::result::Result<rmpd_core::event::Event, broadcast::error::RecvError>,
+) -> bool {
+    use broadcast::error::RecvError;
+    match received {
+        Ok(event) => {
+            debug!("idle received event: {:?}", event);
+            for s in event.subsystems() {
+                if !pending.contains(s) {
+                    pending.push(*s);
                 }
             }
-            // Wait for noidle command
-            line_result = limited.read_line(&mut line) => {
-                if let Ok(bytes) = line_result
-                    && bytes > 0 && line.trim() == "noidle" {
-                        // Cancel idle
-                        return "OK\n".to_owned();
+            true
+        }
+        Err(RecvError::Lagged(skipped)) => {
+            // The channel overflowed; we no longer know exactly which
+            // subsystems changed, so every one of them counts as changed.
+            debug!("idle: channel lagged, skipped {} messages", skipped);
+            for s in ALL_SUBSYSTEMS {
+                if !pending.contains(&s) {
+                    pending.push(s);
+                }
+            }
+            true
+        }
+        Err(RecvError::Closed) => false,
+    }
+}
+
+/// Move everything already queued on the event channel into `pending`.
+fn drain_events(
+    pending: &mut Vec<rmpd_core::event::Subsystem>,
+    event_rx: &mut broadcast::Receiver<rmpd_core::event::Event>,
+) {
+    use broadcast::error::TryRecvError;
+    loop {
+        match event_rx.try_recv() {
+            Ok(event) => {
+                note_event(pending, Ok(event));
+            }
+            Err(TryRecvError::Lagged(n)) => {
+                note_event(pending, Err(broadcast::error::RecvError::Lagged(n)));
+            }
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+}
+
+/// Remove the pending subsystems selected by `filter` (all of them when it is
+/// empty) and format them as an idle reply. Subsystems outside the filter stay
+/// pending for a later `idle`. `None` when nothing selected has changed.
+fn take_pending(
+    pending: &mut Vec<rmpd_core::event::Subsystem>,
+    filter: &[rmpd_core::event::Subsystem],
+) -> Option<String> {
+    let mut resp = String::new();
+    pending.retain(|s| {
+        if filter.is_empty() || filter.contains(s) {
+            resp.push_str("changed: ");
+            resp.push_str(subsystem_to_string(*s));
+            resp.push('\n');
+            false
+        } else {
+            true
+        }
+    });
+    if resp.is_empty() {
+        None
+    } else {
+        resp.push_str("OK\n");
+        Some(resp)
+    }
+}
+
+/// Run one `idle`: wait until a watched subsystem has changed (reporting it
+/// and clearing it from `pending`) or the client sends `noidle`.
+///
+/// `pending` is the connection's set of unreported changes, kept across calls
+/// so events outside this call's `subsystems` filter are not lost (MPD's
+/// per-client idle flags). Any line other than `noidle` closes the connection,
+/// as in MPD.
+async fn handle_idle(
+    reader: &mut tokio::io::BufReader<impl tokio::io::AsyncRead + Unpin>,
+    event_rx: &mut broadcast::Receiver<rmpd_core::event::Event>,
+    pending: &mut Vec<rmpd_core::event::Subsystem>,
+    subsystems: &[String],
+    timeout: std::time::Duration,
+) -> IdleOutcome {
+    // Convert string subsystems to enum; empty means "all"
+    let filter: Vec<rmpd_core::event::Subsystem> = subsystems
+        .iter()
+        .filter_map(|s| subsystem_from_str(s))
+        .collect();
+
+    // Changes since the last idle (or since the connection began).
+    drain_events(pending, event_rx);
+    if let Some(resp) = take_pending(pending, &filter) {
+        return IdleOutcome::Reply(resp);
+    }
+
+    loop {
+        tokio::select! {
+            event_result = event_rx.recv() => {
+                // MPD accumulates every pending change and reports them all
+                // in one reply ("lists all changed systems in a line",
+                // protocol.rst command_idle), so also take what is queued.
+                if !note_event(pending, event_result) {
+                    debug!("idle: event channel closed");
+                    return IdleOutcome::Close;
+                }
+                drain_events(pending, event_rx);
+                if let Some(resp) = take_pending(pending, &filter) {
+                    debug!("idle returning: {:?}", resp);
+                    return IdleOutcome::Reply(resp);
+                }
+            }
+            // `fill_buf` only waits for input and consumes none, so a
+            // half-received `noidle` is never lost when an event wins the race.
+            readable = reader.fill_buf() => {
+                match readable {
+                    Ok(buf) if !buf.is_empty() => {}
+                    // EOF or read error
+                    _ => return IdleOutcome::Close,
+                }
+                let mut line = String::new();
+                let read = tokio::time::timeout(
+                    timeout,
+                    (&mut *reader).take(MAX_LINE_BYTES as u64).read_line(&mut line),
+                )
+                .await;
+                return match read {
+                    Ok(Ok(n)) if n > 0 && line.trim_end() == "noidle" => {
+                        IdleOutcome::Reply("OK\n".to_owned())
                     }
-                // Connection closed or error
-                return "OK\n".to_owned();
+                    _ => {
+                        debug!("command {:?} received during idle, closing", line.trim_end());
+                        IdleOutcome::Close
+                    }
+                };
             }
         }
     }
@@ -1157,6 +1320,9 @@ async fn handle_command(
     state: &AppState,
     conn_state: &mut crate::ConnectionState,
 ) -> Response {
+    // Pick up a partition deletion made by another connection.
+    partition::sync_client_partition(state, conn_state).await;
+
     // Enforce permissions. PERMISSION_NONE commands always pass.
     let required = cmd.command_required_permission();
     if !conn_state.has_permission(required) {
@@ -1168,6 +1334,25 @@ async fn handle_command(
             &format!("you don't have permission for \"{}\"", name),
         ));
     }
+
+    // Commands whose output contains song blocks, to which the client's
+    // `tagtypes` mask applies.
+    let prints_songs = matches!(
+        cmd,
+        Command::CurrentSong
+            | Command::PlaylistInfo { .. }
+            | Command::Playlist
+            | Command::PlChanges { .. }
+            | Command::PlaylistId { .. }
+            | Command::PlaylistFind { .. }
+            | Command::PlaylistSearch { .. }
+            | Command::Find { .. }
+            | Command::Search { .. }
+            | Command::LsInfo { .. }
+            | Command::ListAllInfo { .. }
+            | Command::ListPlaylistInfo { .. }
+            | Command::SearchPlaylist { .. }
+    );
 
     // Special handling for binary commands
     match cmd {
@@ -1654,5 +1839,92 @@ async fn handle_command(
         }
     };
 
-    Response::Text(response_str)
+    match &conn_state.enabled_tags {
+        Some(enabled) if prints_songs => {
+            Response::Text(crate::response::filter_song_tags(&response_str, enabled))
+        }
+        _ => Response::Text(response_str),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn bind_unix_socket_is_owner_only_and_leaves_no_staging_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rmpd.sock");
+        let _listener = bind_unix_socket(path.to_str().unwrap()).await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "only the socket should remain");
+        // The socket is reachable at its final path.
+        tokio::net::UnixStream::connect(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_unix_socket_refuses_a_live_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rmpd.sock");
+        let _first = bind_unix_socket(path.to_str().unwrap()).await.unwrap();
+
+        let err = bind_unix_socket(path.to_str().unwrap()).await.unwrap_err();
+        assert!(
+            matches!(&err, RmpdError::Io(e) if e.kind() == std::io::ErrorKind::AddrInUse),
+            "{err:?}"
+        );
+        // The first instance's socket is still there and connectable.
+        tokio::net::UnixStream::connect(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_unix_socket_replaces_a_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rmpd.sock");
+        // A bound-then-dropped listener leaves its socket file behind.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+
+        let _listener = bind_unix_socket(path.to_str().unwrap()).await.unwrap();
+        tokio::net::UnixStream::connect(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_unix_socket_never_removes_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("precious");
+        std::fs::write(&path, "data").unwrap();
+
+        assert!(bind_unix_socket(path.to_str().unwrap()).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "data");
+    }
+
+    /// A peer that never reads must not hold the connection forever.
+    #[tokio::test]
+    async fn write_response_times_out_on_a_stalled_reader() {
+        let (mut writer, _reader_never_reads) = tokio::io::duplex(16);
+        let big = vec![b'x'; 1 << 20];
+        let err = write_response(&mut writer, &big, std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RmpdError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_response_delivers_to_a_reading_peer() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        write_response(&mut writer, b"OK\n", std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 3];
+        reader.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"OK\n");
+    }
 }

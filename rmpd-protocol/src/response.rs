@@ -365,6 +365,38 @@ impl ResponseBuilder {
     }
 }
 
+/// Drop the tag lines a client has masked out with `tagtypes` from the song
+/// blocks of an already-built response.
+///
+/// `ResponseBuilder::song` has no access to the requesting connection (and
+/// most song listings are built on blocking threads), so the per-client tag
+/// mask is applied here, once, to the finished response of every command that
+/// prints songs. A song block starts at its `file:` line and ends at the next
+/// `directory:`/`playlist:`/`file:` entry; within it only keys that are tag
+/// types are filtered, so `Time`, `duration`, `Pos`, `Id`, `Range`, ... always
+/// pass. `enabled` holds canonical tag names ([`crate::connection::ALL_TAG_TYPES`]).
+pub fn filter_song_tags(response: &str, enabled: &std::collections::HashSet<String>) -> String {
+    let mut out = String::with_capacity(response.len());
+    let mut in_song = false;
+    for line in response.split_inclusive('\n') {
+        if let Some((key, _)) = line.split_once(": ") {
+            match key {
+                "file" => in_song = true,
+                "directory" | "playlist" => in_song = false,
+                _ if in_song
+                    && crate::connection::ALL_TAG_TYPES.contains(&key)
+                    && !enabled.contains(key) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 impl Default for ResponseBuilder {
     fn default() -> Self {
         Self::new()
@@ -718,6 +750,17 @@ mod tests {
         assert!(
             out.starts_with("Title: evil injected: line  end\n"),
             "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn filter_song_tags_drops_only_masked_tags_inside_songs() {
+        let enabled: std::collections::HashSet<String> =
+            ["Title".to_string()].into_iter().collect();
+        let input = "directory: Music\nArtist: not a song tag\nfile: a.flac\nArtist: A\nTitle: T\nTime: 3\nduration: 3.000\nPos: 0\nId: 1\nplaylist: pl\nAlbum: kept\nfile: b.flac\nAlbum: B\nOK\n";
+        assert_eq!(
+            filter_song_tags(input, &enabled),
+            "directory: Music\nArtist: not a song tag\nfile: a.flac\nTitle: T\nTime: 3\nduration: 3.000\nPos: 0\nId: 1\nplaylist: pl\nAlbum: kept\nfile: b.flac\nOK\n"
         );
     }
 }

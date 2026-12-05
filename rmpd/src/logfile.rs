@@ -80,36 +80,6 @@ impl<'a> MakeWriter<'a> for ReopenableFile {
     }
 }
 
-/// Re-open `log` every time the process receives `SIGHUP` (logrotate hook).
-///
-/// The signal handler is registered before this returns, so there is no window
-/// in which `SIGHUP` would still hit the default (terminate) disposition once
-/// the call has succeeded. Must be called from within a tokio runtime context.
-#[cfg(unix)]
-pub fn reopen_on_sighup(log: ReopenableFile) -> io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut hup = signal(SignalKind::hangup())?;
-    tokio::spawn(async move {
-        while hup.recv().await.is_some() {
-            match log.reopen() {
-                Ok(()) => tracing::info!("SIGHUP: reopened log file {}", log.path().display()),
-                Err(e) => tracing::warn!(
-                    "SIGHUP: unable to reopen log file {} ({e}); keeping the previous one",
-                    log.path().display()
-                ),
-            }
-        }
-    });
-    Ok(())
-}
-
-/// Non-unix platforms have no `SIGHUP`; log rotation by signal is a no-op.
-#[cfg(not(unix))]
-pub fn reopen_on_sighup(_log: ReopenableFile) -> io::Result<()> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

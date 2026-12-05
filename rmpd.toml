@@ -155,8 +155,10 @@ zeroconf_enabled = true
 # Permissions granted to clients connecting over the Unix domain socket.
 # Unset = falls back to default_permissions.
 # local_permissions = ["read", "add", "control", "admin"]
-# Permissions granted to clients by source address, optionally with a CIDR
-# mask. Matches mpd.conf's repeatable `host_permissions "host perms"`.
+# Permissions granted to clients by source address: an IP address, optionally
+# with a CIDR prefix length (e.g. "192.168.1.0/24" or "fd00::/8"). Hostnames are
+# not supported and are rejected at startup. Matches mpd.conf's repeatable
+# `host_permissions "host perms"`.
 # [[network.host_permissions]]
 # host = "192.168.1.0/24"
 # permissions = ["read", "control"]

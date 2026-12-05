@@ -1,19 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Partition commands - Multi-queue support
+//! Partition commands
 //!
-//! MPD supports multiple queues called "partitions" to allow independent playback
-//! contexts. This module handles partition management commands.
+//! rmpd partitions are *output groups*: each partition owns a set of audio
+//! outputs, and a client's current partition selects which group `outputs`,
+//! `enableoutput`, `disableoutput`, `toggleoutput`, `outputset` and
+//! `moveoutput` act on (and what `status` reports as `partition`). The queue,
+//! player and playback status are daemon-wide and shared by all partitions;
+//! MPD's independent per-partition queues and players are not implemented.
 //!
-//! IMPLEMENTATION STATUS: Core commands implemented
-//! - newpartition: Create new partitions ✅
-//! - delpartition: Delete partitions (except default) ✅
-//! - partition: Switch to a partition ✅
-//! - listpartitions: List all partitions ✅
-//! - moveoutput: Move output to partition ✅
-//!
-//! Note: Command handlers still need updating to use partition context
+//! - newpartition: create a partition
+//! - delpartition: delete a partition (not "default", not one that still has
+//!   outputs); clients that were in it fall back to "default"
+//! - partition: switch this client to a partition
+//! - listpartitions: list partitions in creation order
+//! - moveoutput: move an output into this client's partition
 
 use super::utils::{
     ACK_ERROR_ARG, ACK_ERROR_EXIST, ACK_ERROR_NO_EXIST, ACK_ERROR_SYS, ACK_ERROR_UNKNOWN,
@@ -24,8 +26,8 @@ use tracing::info;
 
 /// Switch to a specific partition
 ///
-/// Changes the client's current partition. All subsequent commands will
-/// operate within this partition context.
+/// Changes the client's current partition: output commands and `status`
+/// then use it.
 ///
 /// Returns:
 /// - OK if partition exists
@@ -48,8 +50,12 @@ pub async fn handle_partition_command(
         }
     };
 
-    // Check if partition exists
-    if manager.get_partition(name).await.is_some() {
+    // set_client_partition fails when the partition does not exist
+    if manager
+        .set_client_partition(conn_state.id, name)
+        .await
+        .is_ok()
+    {
         info!("client switching to partition: {}", name);
         conn_state.current_partition = name.to_string();
         ResponseBuilder::new().ok()
@@ -90,8 +96,7 @@ pub async fn handle_listpartitions_command(state: &AppState) -> String {
 
 /// Create a new partition
 ///
-/// Creates a new independent playback context with its own queue,
-/// player status, and output assignments.
+/// Creates a new, initially empty, output group.
 ///
 /// Returns:
 /// - OK if partition created successfully
@@ -141,9 +146,8 @@ pub async fn handle_newpartition_command(state: &AppState, name: &str) -> String
 
 /// Delete an existing partition
 ///
-/// Deletes a partition and all its associated state. Cannot delete the
-/// default partition, one that still has clients, or one that still has
-/// outputs assigned.
+/// Cannot delete the default partition or one that still has outputs
+/// assigned. Clients in the deleted partition are moved to "default".
 ///
 /// Returns:
 /// - OK if partition deleted successfully
@@ -183,12 +187,6 @@ pub async fn handle_delpartition_command(state: &AppState, name: &str) -> String
         Err(e) if e.contains("not found") || e.contains("Not found") => {
             ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "delpartition", "no such partition")
         }
-        Err(e) if e.contains("still has clients") => ResponseBuilder::error(
-            ACK_ERROR_UNKNOWN,
-            0,
-            "delpartition",
-            "partition still has clients",
-        ),
         Err(e) if e.contains("still has outputs") => ResponseBuilder::error(
             ACK_ERROR_UNKNOWN,
             0,
@@ -207,8 +205,7 @@ pub async fn handle_delpartition_command(state: &AppState, name: &str) -> String
 /// Move an output to the current partition
 ///
 /// Transfers ownership of an output from its current partition to the
-/// client's current partition. The output will play audio from the new
-/// partition's queue.
+/// client's current partition.
 ///
 /// Returns:
 /// - OK if output moved successfully
@@ -306,5 +303,17 @@ pub async fn handle_moveoutput_command(
             "moveoutput",
             &format!("Output move failed: {}", e),
         ),
+    }
+}
+
+/// Bring a connection's cached `current_partition` in line with the
+/// manager's record, so a client whose partition was deleted by another
+/// connection falls back to "default" before its next command runs.
+pub async fn sync_client_partition(state: &AppState, conn_state: &mut ConnectionState) {
+    if let Some(manager) = &state.partition_manager
+        && let Some(current) = manager.client_partition(conn_state.id)
+        && current != conn_state.current_partition
+    {
+        conn_state.current_partition = current;
     }
 }

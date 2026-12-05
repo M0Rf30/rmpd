@@ -74,6 +74,14 @@ pub trait AudioOutput: Send {
         false
     }
 
+    /// Sample rate (Hz) of the frames this backend's real-time callback counts
+    /// into `OutputControl::played_frames`, when it differs from the decoded
+    /// stream's rate (an output that resamples to the device rate). `None`
+    /// means the decoded rate.
+    fn played_frame_rate(&self) -> Option<u32> {
+        None
+    }
+
     /// Pause: stop consuming samples (silence / no-op writes).
     fn pause(&mut self) -> Result<()> {
         self.pause_state_mut().set_paused(true);

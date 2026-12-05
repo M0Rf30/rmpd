@@ -38,8 +38,9 @@ use playcore::filter::{AudioFilter, FilterChain, VolumeFilter};
 use rmpd_core::error::{Result, RmpdError};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 enum OutputMsg {
@@ -58,6 +59,9 @@ struct Worker {
 
 pub struct MultiOutput {
     workers: Vec<Worker>,
+    /// Rate of the frames counted into `played_frames` when it is not the
+    /// decoded rate (see [`AudioOutput::played_frame_rate`]).
+    played_frame_rate: Option<u32>,
     /// Shared with the engine and every backend's own callback. `write()`
     /// tags outgoing chunks with the live generation.
     control: Arc<OutputControl>,
@@ -67,21 +71,22 @@ impl MultiOutput {
     /// Spawn one worker thread per output.
     ///
     /// `outputs[0]` is the primary (clock-bearing).  `depth` is the bounded
-    /// channel capacity for each worker.  Workers call `start()` on their own
-    /// thread; if the primary fails to start, the channel becomes disconnected
-    /// and the first `write()` call will return `Err`.  A secondary that fails
-    /// to start is logged and dropped.
+    /// channel capacity for each worker; `channels` is the decoded stream's
+    /// channel count (used to count played frames).  Workers call `start()` on
+    /// their own thread; if the primary fails to start, `spawn` returns that
+    /// error.  A secondary that fails to start is logged and dropped.
     pub fn spawn(
         outputs: Vec<Box<dyn AudioOutput>>,
         depth: usize,
         volume: Arc<AtomicU8>,
+        channels: u8,
         control: Arc<OutputControl>,
     ) -> Result<Self> {
         let outputs = outputs
             .into_iter()
             .map(|out| (out, volume.clone()))
             .collect();
-        Self::spawn_per_output(outputs, depth, control)
+        Self::spawn_per_output(outputs, depth, channels, control)
     }
 
     /// Like [`Self::spawn`], but every output carries its own write-time
@@ -91,9 +96,10 @@ impl MultiOutput {
     pub fn spawn_per_output(
         outputs: Vec<(Box<dyn AudioOutput>, Arc<AtomicU8>)>,
         depth: usize,
+        channels: u8,
         control: Arc<OutputControl>,
     ) -> Result<Self> {
-        Self::spawn_with_filters(outputs, Vec::new(), depth, control)
+        Self::spawn_with_filters(outputs, Vec::new(), depth, channels, control)
     }
 
     /// Like [`Self::spawn_per_output`], plus one DSP [`FilterChain`] per
@@ -104,8 +110,21 @@ impl MultiOutput {
         outputs: Vec<(Box<dyn AudioOutput>, Arc<AtomicU8>)>,
         chains: Vec<FilterChain>,
         depth: usize,
+        channels: u8,
         control: Arc<OutputControl>,
     ) -> Result<Self> {
+        let channels = usize::from(channels).max(1);
+        // Nothing with a real-time callback to advance `played_frames`: the
+        // primary's worker does it itself after each completed write, so the
+        // audible position (and the end-of-song drain) still works with only
+        // null/httpd/fifo/pipe/recorder outputs.
+        let worker_counts_played = !outputs.iter().any(|(out, _)| out.self_managed());
+        // The first output with a real-time callback is the one whose
+        // callback advances `played_frames`.
+        let played_frame_rate = outputs
+            .iter()
+            .find(|(out, _)| out.self_managed())
+            .and_then(|(out, _)| out.played_frame_rate());
         let mut chains = chains.into_iter();
         let mut workers = Vec::with_capacity(outputs.len());
 
@@ -114,6 +133,8 @@ impl MultiOutput {
             let (tx, rx) = sync_channel::<OutputMsg>(depth);
             let worker_control = control.clone();
             let mut chain = chains.next().unwrap_or_default();
+            let counts_played = primary && worker_counts_played;
+            let (start_tx, start_rx) = std::sync::mpsc::channel::<Result<()>>();
 
             let handle = thread::Builder::new()
                 .name(if primary {
@@ -128,7 +149,14 @@ impl MultiOutput {
                             if primary { "primary" } else { "secondary" },
                             e
                         );
+                        // The primary's caller is waiting for the verdict.
+                        if primary {
+                            let _ = start_tx.send(Err(e));
+                        }
                         return;
+                    }
+                    if primary {
+                        let _ = start_tx.send(Ok(()));
                     }
                     debug!(
                         "{} output worker started",
@@ -193,6 +221,12 @@ impl MultiOutput {
                                     let _ = out.stop();
                                     break;
                                 }
+                                if counts_played {
+                                    worker_control.add_played_frames(
+                                        generation,
+                                        (buf.len() / channels) as u64,
+                                    );
+                                }
                             }
                             Ok(OutputMsg::Pause) => {
                                 let _ = out.pause();
@@ -218,6 +252,25 @@ impl MultiOutput {
                 })
                 .map_err(|e| RmpdError::Player(format!("failed to spawn output thread: {e}")))?;
 
+            if primary {
+                // Report the real start error ("cannot open …", "bind failed")
+                // instead of letting the first write fail with a generic
+                // "output disconnected".
+                match start_rx.recv() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        let _ = handle.join();
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        let _ = handle.join();
+                        return Err(RmpdError::Player(
+                            "output worker exited before it started".to_owned(),
+                        ));
+                    }
+                }
+            }
+
             workers.push(Worker {
                 tx,
                 handle: Some(handle),
@@ -225,25 +278,64 @@ impl MultiOutput {
             });
         }
 
-        Ok(MultiOutput { workers, control })
+        Ok(MultiOutput {
+            workers,
+            played_frame_rate,
+            control,
+        })
     }
 
     /// Fan one chunk to all outputs, tagged with the live flush generation.
     ///
-    /// Blocks on the primary for back-pressure; uses `try_send` (drop-on-full)
-    /// for every secondary.  Returns `Err` only if the primary worker is gone.
+    /// Waits on the primary for back-pressure; uses `try_send` (drop-on-full)
+    /// for every secondary.  The wait gives up (dropping the chunk) once a
+    /// flush makes it stale, so `stop`/`play`/seek never hang behind a stalled
+    /// device.  Returns `Err` only if the primary worker is gone.
     pub fn write(&self, chunk: Arc<[f32]>) -> Result<()> {
         let generation = self.control.generation();
         for w in &self.workers {
             if w.primary {
-                w.tx.send(OutputMsg::Samples(generation, chunk.clone()))
-                    .map_err(|_| RmpdError::Player("primary output stopped".into()))?;
+                self.send_primary(w, OutputMsg::Samples(generation, chunk.clone()), generation)?;
             } else {
                 // Best-effort: silently drop on Full or Disconnected.
                 let _ = w.tx.try_send(OutputMsg::Samples(generation, chunk.clone()));
             }
         }
         Ok(())
+    }
+
+    fn send_primary(&self, w: &Worker, mut msg: OutputMsg, generation: u64) -> Result<()> {
+        loop {
+            match w.tx.try_send(msg) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(RmpdError::Player("primary output stopped".into()));
+                }
+                Err(TrySendError::Full(returned)) => {
+                    if self.control.generation() != generation {
+                        return Ok(());
+                    }
+                    msg = returned;
+                    thread::sleep(SEND_POLL);
+                }
+            }
+        }
+    }
+
+    /// Rate (Hz) of the frames in `control().played_frames()` when it differs
+    /// from the decoded stream's rate (an output resampling to its device).
+    pub fn played_frame_rate(&self) -> Option<u32> {
+        self.played_frame_rate
+    }
+
+    /// Whether the primary worker is still running (it exits on a write
+    /// failure or `Stop`). A dead `MultiOutput` must not be reused.
+    pub fn is_alive(&self) -> bool {
+        self.workers
+            .iter()
+            .find(|w| w.primary)
+            .and_then(|w| w.handle.as_ref())
+            .is_some_and(|h| !h.is_finished())
     }
 
     /// The shared control block (pause / flush-generation / gain / played-frames).
@@ -270,48 +362,67 @@ impl MultiOutput {
         }
     }
 
-    /// Send `Stop` to all workers and join cleanly.
+    /// Stop all workers: sends `Stop` and joins the primary (bounded).
     ///
     /// The primary is joined so the caller knows it has fully drained.
     /// Secondaries are sent `Stop` on a best-effort basis (the channel may be
     /// full if the secondary is stalled) and their threads are detached — they
     /// will exit on their own once any blocking write returns.
     pub fn stop(self) {
-        // Send Stop: blocking for primary (ensures it is received), try for
-        // secondaries (their channel may be full if they are stalled).
-        Self::send_stop_and_join(&self.workers);
-    }
-
-    fn send_stop_and_join(workers: &[Worker]) {
-        for w in workers {
-            if w.primary {
-                let _ = w.tx.send(OutputMsg::Stop);
-            } else {
-                let _ = w.tx.try_send(OutputMsg::Stop);
-            }
-        }
+        drop(self);
     }
 }
 
+/// Poll interval while waiting for room in the primary's queue.
+const SEND_POLL: Duration = Duration::from_millis(2);
+/// How long `Drop` waits to queue `Stop` on a full primary queue.
+const STOP_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long `Drop` waits for the primary worker to exit before detaching it.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl Drop for MultiOutput {
     fn drop(&mut self) {
-        // Mirror stop(): a flush just before this (engine-side, on seek/stop/
-        // song-change) already makes self-managed callbacks silence almost
-        // instantly; this still sends Stop so workers exit promptly.
+        // A flush just before this (engine-side, on seek/stop/song-change)
+        // already makes self-managed callbacks silence almost instantly; this
+        // still sends Stop so workers exit promptly. Nothing here may block
+        // forever on a stalled device: a worker stuck inside a write is
+        // abandoned after the timeouts (dropping the sender also makes it
+        // exit once the write returns).
         for w in &self.workers {
             if w.primary {
-                let _ = w.tx.send(OutputMsg::Stop);
+                let deadline = Instant::now() + STOP_SEND_TIMEOUT;
+                let mut msg = OutputMsg::Stop;
+                loop {
+                    match w.tx.try_send(msg) {
+                        Ok(()) | Err(TrySendError::Disconnected(_)) => break,
+                        Err(TrySendError::Full(returned)) => {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            msg = returned;
+                            thread::sleep(SEND_POLL);
+                        }
+                    }
+                }
             } else {
                 let _ = w.tx.try_send(OutputMsg::Stop);
             }
         }
         for w in &mut self.workers {
-            if w.primary {
-                if let Some(h) = w.handle.take() {
-                    let _ = h.join();
-                }
+            let Some(handle) = w.handle.take() else {
+                continue;
+            };
+            if !w.primary {
+                continue; // detach
+            }
+            let deadline = Instant::now() + JOIN_TIMEOUT;
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(SEND_POLL);
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
             } else {
-                w.handle.take(); // detach
+                warn!("primary output worker did not stop in time; detaching it");
             }
         }
     }
@@ -357,20 +468,23 @@ mod tests {
 
     /// Records the first sample of every buffer it's asked to write, so a
     /// test can distinguish "old" from "new" generation audio by content.
-    /// `start()` blocks until `start_gate` fires, which holds the worker off
-    /// the queue until the test has set up the scenario it wants to observe.
+    /// The first `write()` blocks until `gate` fires, which holds the worker
+    /// off the queue until the test has set up the scenario it wants to
+    /// observe.
     struct RecordingOutput {
         log: Arc<Mutex<Vec<f32>>>,
         state: PauseState,
-        start_gate: std::sync::mpsc::Receiver<()>,
+        gate: Option<std::sync::mpsc::Receiver<()>>,
     }
 
     impl AudioOutput for RecordingOutput {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
-            let _ = self.start_gate.recv();
             Ok(())
         }
         fn write(&mut self, samples: &[f32]) -> rmpd_core::error::Result<()> {
+            if let Some(gate) = self.gate.take() {
+                let _ = gate.recv();
+            }
             if let Some(&first) = samples.first() {
                 self.log.lock().push(first);
             }
@@ -485,6 +599,7 @@ mod tests {
             vec![Box::new(primary), Box::new(secondary)],
             4,
             Arc::new(AtomicU8::new(100)),
+            2,
             control(),
         )
         .expect("spawn failed");
@@ -531,6 +646,7 @@ mod tests {
             vec![Box::new(primary)],
             depth,
             Arc::new(AtomicU8::new(100)),
+            2,
             control(),
         )
         .expect("spawn failed");
@@ -578,16 +694,23 @@ mod tests {
         let primary = RecordingOutput {
             log: Arc::clone(&log),
             state: PauseState::new(),
-            start_gate: gate_rx,
+            gate: Some(gate_rx),
         };
 
         let multi = MultiOutput::spawn(
             vec![Box::new(primary)],
             16,
             Arc::new(AtomicU8::new(100)),
+            2,
             Arc::clone(&ctl),
         )
         .expect("spawn failed");
+
+        // A first chunk parks the worker inside `write` until the gate opens
+        // (FIFO order: it is always the first one the worker takes).
+        multi
+            .write(Arc::from(vec![0.0f32; 64].as_slice()))
+            .expect("write must not fail");
 
         // Queue a batch of old-generation ("stale") chunks, each starting
         // with a distinctive 1.0 sample.
@@ -635,6 +758,7 @@ mod tests {
             vec![Box::new(primary)],
             4,
             Arc::new(AtomicU8::new(100)),
+            2,
             control(),
         )
         .expect("spawn failed");
@@ -661,5 +785,111 @@ mod tests {
 
     fn depth_iters() -> usize {
         50
+    }
+
+    struct FailingStartOutput {
+        state: PauseState,
+    }
+
+    impl AudioOutput for FailingStartOutput {
+        fn start(&mut self) -> rmpd_core::error::Result<()> {
+            Err(RmpdError::Player("cannot open the device".into()))
+        }
+        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> rmpd_core::error::Result<()> {
+            Ok(())
+        }
+        fn pause_state(&self) -> &PauseState {
+            &self.state
+        }
+        fn pause_state_mut(&mut self) -> &mut PauseState {
+            &mut self.state
+        }
+    }
+
+    /// The primary's real start error reaches the caller of `spawn`, not a
+    /// generic "output disconnected" from the first write.
+    #[test]
+    fn primary_start_failure_is_returned_by_spawn() {
+        let result = MultiOutput::spawn(
+            vec![Box::new(FailingStartOutput {
+                state: PauseState::new(),
+            })],
+            4,
+            Arc::new(AtomicU8::new(100)),
+            2,
+            control(),
+        );
+        let err = result.err().expect("start failure must fail spawn");
+        assert_eq!(err.player_message(), Some("cannot open the device"));
+    }
+
+    /// A primary stuck inside `write` must not wedge the decode thread or the
+    /// teardown: a flush releases the blocked `write`, and dropping gives up on
+    /// the stuck worker after a bounded wait.
+    #[test]
+    fn stalled_primary_never_hangs_write_or_drop() {
+        let ctl = control();
+        let multi = MultiOutput::spawn(
+            vec![Box::new(BlockingOutput {
+                state: PauseState::new(),
+            })],
+            2,
+            Arc::new(AtomicU8::new(100)),
+            2,
+            Arc::clone(&ctl),
+        )
+        .expect("spawn failed");
+        let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
+        // One chunk in the stuck worker's hands plus two queued fills it up.
+        for _ in 0..3 {
+            multi.write(Arc::clone(&chunk)).unwrap();
+        }
+        let flusher = {
+            let ctl = Arc::clone(&ctl);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                ctl.flush();
+            })
+        };
+        let started = std::time::Instant::now();
+        multi
+            .write(Arc::clone(&chunk))
+            .expect("a flush must release a blocked write");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        flusher.join().unwrap();
+
+        let started = std::time::Instant::now();
+        drop(multi);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "drop must not wait for a stuck worker forever"
+        );
+    }
+
+    /// With only non-callback outputs the worker itself advances the played
+    /// frame counter, so elapsed time and the end-of-song drain still work.
+    #[test]
+    fn non_self_managed_primary_advances_played_frames() {
+        let ctl = control();
+        let multi = MultiOutput::spawn(
+            vec![Box::new(CountingOutput {
+                count: Arc::new(AtomicUsize::new(0)),
+                state: PauseState::new(),
+            })],
+            4,
+            Arc::new(AtomicU8::new(100)),
+            2,
+            Arc::clone(&ctl),
+        )
+        .expect("spawn failed");
+        let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
+        for _ in 0..3 {
+            multi.write(Arc::clone(&chunk)).unwrap();
+        }
+        multi.stop(); // drains the queue before the worker exits
+        assert_eq!(ctl.played_frames(), 96);
     }
 }

@@ -17,6 +17,10 @@ pub struct QueueItem {
     pub range: Option<(f64, f64)>,
     /// Custom tags attached to this queue item
     pub tags: Option<HashMap<String, String>>,
+    /// Queue version at which this item was last added, repositioned or
+    /// modified. `plchanges` returns only items newer than the client's
+    /// version.
+    pub version: u32,
 }
 
 impl Serialize for QueueItem {
@@ -25,13 +29,14 @@ impl Serialize for QueueItem {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("QueueItem", 6)?;
+        let mut state = serializer.serialize_struct("QueueItem", 7)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("position", &self.position)?;
         state.serialize_field("song", self.song.as_ref())?;
         state.serialize_field("priority", &self.priority)?;
         state.serialize_field("range", &self.range)?;
         state.serialize_field("tags", &self.tags)?;
+        state.serialize_field("version", &self.version)?;
         state.end()
     }
 }
@@ -53,6 +58,7 @@ impl<'de> Deserialize<'de> for QueueItem {
             Priority,
             Range,
             Tags,
+            Version,
         }
 
         struct QueueItemVisitor;
@@ -74,6 +80,7 @@ impl<'de> Deserialize<'de> for QueueItem {
                 let mut priority = None;
                 let mut range = None;
                 let mut tags = None;
+                let mut version = None;
 
                 while let Some(key) = map.next_key()? {
                     match key {
@@ -114,6 +121,12 @@ impl<'de> Deserialize<'de> for QueueItem {
                             }
                             tags = Some(map.next_value()?);
                         }
+                        Field::Version => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
                     }
                 }
 
@@ -123,6 +136,7 @@ impl<'de> Deserialize<'de> for QueueItem {
                 let priority = priority.unwrap_or(0);
                 let range = range;
                 let tags = tags;
+                let version = version.unwrap_or(0);
 
                 Ok(QueueItem {
                     id,
@@ -131,19 +145,22 @@ impl<'de> Deserialize<'de> for QueueItem {
                     priority,
                     range,
                     tags,
+                    version,
                 })
             }
         }
 
         deserializer.deserialize_struct(
             "QueueItem",
-            &["id", "position", "song", "priority", "range", "tags"],
+            &[
+                "id", "position", "song", "priority", "range", "tags", "version",
+            ],
             QueueItemVisitor,
         )
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Queue {
     items: Vec<QueueItem>,
     next_id: u32,
@@ -153,54 +170,11 @@ pub struct Queue {
     /// Empty when none has been loaded since the last `clear`.
     #[serde(default)]
     last_loaded_playlist: String,
-    /// Maximum number of songs allowed in the queue, mirroring MPD's
-    /// `max_playlist_length` (`mpd.conf`). Historically a hardcoded
-    /// `16384` (added in dc9a30b; enforced as ACK 51
-    /// `ACK_ERROR_PLAYLIST_MAX` by the command handlers); now configurable
-    /// via `set_max_length`, defaulting to the same `16384`.
-    /// `#[serde(default)]` so queues serialized before this field existed
-    /// keep loading.
-    #[serde(default = "default_max_length")]
-    max_length: u32,
-}
-
-/// MPD's default `max_playlist_length` (`mpd.conf`).
-pub const DEFAULT_MAX_LENGTH: u32 = 16384;
-
-fn default_max_length() -> u32 {
-    DEFAULT_MAX_LENGTH
-}
-
-impl Default for Queue {
-    fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            next_id: 0,
-            version: 0,
-            last_loaded_playlist: String::new(),
-            max_length: DEFAULT_MAX_LENGTH,
-        }
-    }
 }
 
 impl Queue {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Current configured maximum queue length (`general.max_playlist_length`).
-    pub fn max_length(&self) -> u32 {
-        self.max_length
-    }
-
-    /// Configure the maximum queue length (`general.max_playlist_length`).
-    /// Note: as of this change, the command-layer enforcement that produces
-    /// ACK 51 (`rmpd-protocol`'s `commands/{queue,database,playlists}.rs`,
-    /// via `commands/utils.rs`'s `MAX_QUEUE_LEN` constant) has not yet been
-    /// switched to read this value — it still uses the hardcoded `16384`.
-    /// This getter/setter is the configuration surface for that follow-up.
-    pub fn set_max_length(&mut self, max_length: u32) {
-        self.max_length = max_length;
     }
 
     /// Allocate the next queue-item id. Mirrors MPD's `IdTable`, whose
@@ -225,6 +199,7 @@ impl Queue {
         // their own persisted playback range; every other song leaves it
         // `None` (the queue item then plays the whole file).
         let range = song.range;
+        self.version += 1;
         self.items.push(QueueItem {
             id,
             position,
@@ -232,9 +207,8 @@ impl Queue {
             priority: 0, // Default priority
             range,
             tags: None, // No custom tags by default
+            version: self.version,
         });
-
-        self.version += 1;
         id
     }
 
@@ -243,6 +217,7 @@ impl Queue {
             let item = self.items.remove(position as usize);
             self.reindex();
             self.version += 1;
+            self.stamp(position as usize..);
             Some(item)
         } else {
             None
@@ -254,6 +229,7 @@ impl Queue {
             let item = self.items.remove(idx);
             self.reindex();
             self.version += 1;
+            self.stamp(idx..);
             Some(item)
         } else {
             None
@@ -341,6 +317,7 @@ impl Queue {
         self.items.shuffle(&mut rng());
         self.reindex();
         self.version += 1;
+        self.stamp(..);
     }
 
     pub fn shuffle_range(&mut self, start: u32, end: u32) {
@@ -354,6 +331,7 @@ impl Queue {
             self.items[start_idx..end_idx].shuffle(&mut rng());
             self.reindex();
             self.version += 1;
+            self.stamp(start_idx..end_idx);
         }
     }
 
@@ -366,6 +344,7 @@ impl Queue {
         self.items.insert(to as usize, item);
         self.reindex();
         self.version += 1;
+        self.stamp(from.min(to) as usize..=from.max(to) as usize);
         true
     }
 
@@ -378,6 +357,7 @@ impl Queue {
             self.items.insert(to as usize, item);
             self.reindex();
             self.version += 1;
+            self.stamp(from_idx.min(to as usize)..=from_idx.max(to as usize));
             true
         } else {
             false
@@ -391,6 +371,7 @@ impl Queue {
         self.items.swap(pos1 as usize, pos2 as usize);
         self.reindex();
         self.version += 1;
+        self.stamp(pos1.min(pos2) as usize..=pos1.max(pos2) as usize);
         true
     }
 
@@ -402,6 +383,7 @@ impl Queue {
             self.items.swap(i1, i2);
             self.reindex();
             self.version += 1;
+            self.stamp(i1.min(i2)..=i1.max(i2));
             true
         } else {
             false
@@ -421,16 +403,15 @@ impl Queue {
             priority: 0, // Default priority
             range,
             tags: None, // No custom tags by default
+            version: 0,
         };
 
-        if pos as usize >= self.items.len() {
-            self.items.push(item);
-        } else {
-            self.items.insert(pos as usize, item);
-        }
+        let idx = (pos as usize).min(self.items.len());
+        self.items.insert(idx, item);
 
         self.reindex();
         self.version += 1;
+        self.stamp(idx..);
         id
     }
 
@@ -447,6 +428,9 @@ impl Queue {
             }
         }
         self.version += 1;
+        for &(start, end) in ranges {
+            self.stamp(start as usize..(end as usize).min(self.items.len()));
+        }
     }
 
     /// Set priority for songs with the given IDs
@@ -460,6 +444,10 @@ impl Queue {
         }
         if any_changed {
             self.version += 1;
+            let v = self.version;
+            for item in self.items.iter_mut().filter(|i| ids.contains(&i.id)) {
+                item.version = v;
+            }
         }
         any_changed
     }
@@ -472,6 +460,7 @@ impl Queue {
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
             item.range = range;
             self.version += 1;
+            item.version = self.version;
             true
         } else {
             false
@@ -486,6 +475,7 @@ impl Queue {
             let tags = item.tags.get_or_insert_with(HashMap::new);
             tags.insert(tag, value);
             self.version += 1;
+            item.version = self.version;
             true
         } else {
             false
@@ -512,15 +502,21 @@ impl Queue {
                 item.tags = None;
             }
             self.version += 1;
+            item.version = self.version;
             true
         } else {
             false
         }
     }
 
-    /// Get mutable reference to an item by ID
-    pub fn get_by_id_mut(&mut self, id: u32) -> Option<&mut QueueItem> {
-        self.items.iter_mut().find(|item| item.id == id)
+    /// Mark the items in `range` as modified at the current queue version.
+    fn stamp<R: std::slice::SliceIndex<[QueueItem], Output = [QueueItem]>>(&mut self, range: R) {
+        let v = self.version;
+        if let Some(items) = self.items.get_mut(range) {
+            for item in items {
+                item.version = v;
+            }
+        }
     }
 
     fn reindex(&mut self) {
@@ -614,11 +610,39 @@ mod tests {
         assert_eq!(queue.weighted_random_pos(None), None);
     }
 
+    fn versions(queue: &Queue) -> Vec<u32> {
+        queue.items().iter().map(|i| i.version).collect()
+    }
+
     #[test]
-    fn test_max_length_default_and_override() {
+    fn item_versions_track_only_changed_items() {
         let mut queue = Queue::new();
-        assert_eq!(queue.max_length(), DEFAULT_MAX_LENGTH);
-        queue.set_max_length(10);
-        assert_eq!(queue.max_length(), 10);
+        for i in 0..4 {
+            queue.add(create_test_song(i as u64, &i.to_string()));
+        }
+        let base = queue.version();
+
+        // Priority change touches only that item.
+        let id = queue.get(1).unwrap().id;
+        queue.set_priority_ids(5, &[id]);
+        let newer: Vec<u32> = queue
+            .items()
+            .iter()
+            .filter(|i| i.version > base)
+            .map(|i| i.position)
+            .collect();
+        assert_eq!(newer, vec![1]);
+
+        // Deleting an item shifts (and so re-stamps) everything after it only.
+        let base = queue.version();
+        queue.delete(1);
+        let newer: Vec<u32> = queue
+            .items()
+            .iter()
+            .filter(|i| i.version > base)
+            .map(|i| i.position)
+            .collect();
+        assert_eq!(newer, vec![1, 2]);
+        assert!(versions(&queue)[0] <= base);
     }
 }

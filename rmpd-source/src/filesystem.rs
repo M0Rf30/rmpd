@@ -12,7 +12,7 @@ use camino::Utf8PathBuf;
 use rmpd_core::config::SourceConfig;
 use rmpd_core::song::Song;
 use rmpd_library::Database;
-use rmpd_plugin::source::{MusicSource, SourceEntry, SourceError, SourceResult};
+use rmpd_plugin::source::{MusicSource, SourceEntry, SourceError, SourceResult, SyncPolicy};
 
 // ─── Struct ──────────────────────────────────────────────────────────────────
 
@@ -121,6 +121,13 @@ impl MusicSource for FilesystemSource {
         })
         .await
         .map_err(|e| SourceError::Protocol(format!("spawn_blocking panicked: {e}")))?
+    }
+
+    /// Never mirrored: its songs already are the local database rows. A `Full`
+    /// sync would re-insert them as remote rows (`source = 'file:<name>'`),
+    /// hiding them from scan pruning and dropping embedded-cue ranges.
+    fn sync_policy(&self) -> SyncPolicy {
+        SyncPolicy::OnDemand
     }
 
     /// Always returns `NotFound`: local songs play via the direct file path

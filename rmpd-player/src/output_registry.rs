@@ -59,7 +59,7 @@ fn null_factory(
 }
 
 fn fifo_factory(
-    _format: AudioFormat,
+    format: AudioFormat,
     _quality: ResamplerQuality,
     cfg: &OutputConfig,
 ) -> Result<Box<dyn AudioOutput>> {
@@ -69,7 +69,7 @@ fn fifo_factory(
         .ok_or_else(|| {
             RmpdError::Player("fifo output requires a 'path' (or 'fifo_path') setting".into())
         })?;
-    Ok(Box::new(FifoOutput::new(path)))
+    Ok(Box::new(FifoOutput::new(path, format)))
 }
 
 fn pipe_factory(

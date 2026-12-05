@@ -115,17 +115,6 @@ fn song_from_row(row: &Row<'_>) -> rusqlite::Result<Song> {
     })
 }
 
-/// Look up a playlist by name and return its ID.
-fn get_playlist_id(conn: &Connection, name: &str) -> Result<i64> {
-    conn.query_row(
-        "SELECT id FROM playlists WHERE name = ?1",
-        params![name],
-        |row| row.get(0),
-    )
-    .optional()?
-    .ok_or_else(|| RmpdError::Library(format!("Playlist not found: {name}")))
-}
-
 /// Open a SQLite connection configured for rmpd: WAL journaling (lets readers
 /// run concurrently with a writer), a busy timeout (writers wait under WAL
 /// contention instead of erroring), and foreign-key enforcement.
@@ -337,10 +326,21 @@ impl Database {
     pub fn with_transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         self.conn.execute_batch("BEGIN")?;
         match f(self) {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(v)
-            }
+            Ok(v) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(v),
+                Err(commit_err) => {
+                    // A failed COMMIT (e.g. SQLITE_BUSY) leaves the transaction
+                    // open; roll it back so a pooled connection is never
+                    // returned to the pool mid-transaction.
+                    if let Err(rollback_err) = self.conn.execute_batch("ROLLBACK") {
+                        tracing::warn!(
+                            error = %rollback_err,
+                            "ROLLBACK failed after COMMIT error"
+                        );
+                    }
+                    Err(commit_err.into())
+                }
+            },
             Err(e) => {
                 if let Err(rollback_err) = self.conn.execute_batch("ROLLBACK") {
                     tracing::warn!(
@@ -548,6 +548,15 @@ impl Database {
             }
         }
 
+        // v7→v8: drop the unused stored-playlist tables. Stored playlists live
+        // as files in `playlist_directory`; the DB copies had no callers and
+        // their `song_id ON DELETE SET NULL` link would silently empty playlists
+        // whenever a source resync deleted and re-inserted remote songs.
+        self.conn.execute_batch(
+            "DROP TABLE IF EXISTS playlist_items;
+             DROP TABLE IF EXISTS playlists;",
+        )?;
+
         Ok(())
     }
 
@@ -618,30 +627,6 @@ impl Database {
                 date TEXT,
                 UNIQUE(name, artist_id),
                 FOREIGN KEY (artist_id) REFERENCES artists(id)
-            )",
-            [],
-        )?;
-
-        // Playlists table
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS playlists (
-                id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL UNIQUE,
-                mtime INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
-            )",
-            [],
-        )?;
-
-        // Playlist items
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS playlist_items (
-                id INTEGER PRIMARY KEY,
-                playlist_id INTEGER NOT NULL,
-                position INTEGER NOT NULL,
-                song_id INTEGER,
-                uri TEXT NOT NULL,
-                FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
-                FOREIGN KEY (song_id) REFERENCES songs(id) ON DELETE SET NULL
             )",
             [],
         )?;
@@ -759,16 +744,25 @@ impl Database {
         if songs.is_empty() {
             return Ok(());
         }
-        // Build id list and query all tags at once using IN clause
-        let ids: Vec<String> = songs.iter().map(|s| s.id.to_string()).collect();
-        let id_list = ids.join(",");
-        let sql = format!(
-            "SELECT song_id, tag, value FROM song_tags WHERE song_id IN ({id_list}) ORDER BY song_id, rowid"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows: Vec<(i64, String, String)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // Query tags with `IN` lists of bounded size: one unbounded list per call
+        // exceeds SQLite's statement-length limit on very large libraries.
+        const CHUNK: usize = 500;
+        let mut rows: Vec<(i64, String, String)> = Vec::new();
+        for chunk in songs.chunks(CHUNK) {
+            let id_list = chunk
+                .iter()
+                .map(|s| s.id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT song_id, tag, value FROM song_tags WHERE song_id IN ({id_list}) ORDER BY song_id, rowid"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let chunk_rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows.extend(chunk_rows);
+        }
 
         // Build a map of song_id -> index in songs slice
         let mut id_to_idx: Vec<(u64, usize)> =
@@ -997,9 +991,9 @@ impl Database {
             format!("{prefix}/")
         };
         let query = format!(
-            "SELECT {SONG_COLUMNS} FROM songs WHERE path = ?1 OR path LIKE ?2 ORDER BY path"
+            "SELECT {SONG_COLUMNS} FROM songs WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\' ORDER BY path"
         );
-        let like_prefix = format!("{}%", dir_prefix.replace('%', "\\%").replace('_', "\\_"));
+        let like_prefix = like_string_prefix(&dir_prefix);
         let mut stmt = self.conn.prepare(&query)?;
         let songs: Result<Vec<Song>> = stmt
             .query_map(params![prefix, like_prefix], song_from_row)?
@@ -1397,10 +1391,10 @@ impl Database {
         } else {
             format!("{prefix}/")
         };
-        let like_prefix = format!("{}%", dir_prefix.replace('%', "\\%").replace('_', "\\_"));
+        let like_prefix = like_string_prefix(&dir_prefix);
         let mut stmt = self.conn.prepare(
             "SELECT path FROM songs
-             WHERE source IS NULL AND range_start IS NULL AND (path = ?1 OR path LIKE ?2)
+             WHERE source IS NULL AND range_start IS NULL AND (path = ?1 OR path LIKE ?2 ESCAPE '\\')
              ORDER BY path",
         )?;
         let paths = stmt
@@ -1930,222 +1924,6 @@ impl Database {
         Ok(())
     }
 
-    /// Save current queue as a playlist
-    pub fn save_playlist(&self, name: &str, songs: &[Song]) -> Result<()> {
-        // Upsert the playlist row and return its (possibly new) id via RETURNING.
-        let playlist_id: i64 = self.conn.query_row(
-            "INSERT OR REPLACE INTO playlists (name, mtime) VALUES (?1, strftime('%s', 'now')) RETURNING id",
-            params![name],
-            |row| row.get(0),
-        )?;
-
-        self.conn.execute(
-            "DELETE FROM playlist_items WHERE playlist_id = ?1",
-            params![playlist_id],
-        )?;
-
-        for (position, song) in songs.iter().enumerate() {
-            self.conn.execute(
-                "INSERT INTO playlist_items (playlist_id, position, song_id, uri) VALUES (?1, ?2, ?3, ?4)",
-                params![playlist_id, position as i64, song.id as i64, song.path.as_str()],
-            )?;
-        }
-
-        Ok(())
-    }
-
-    /// Load playlist and return songs
-    pub fn load_playlist(&self, name: &str) -> Result<Vec<Song>> {
-        let playlist_id = get_playlist_id(&self.conn, name)?;
-
-        let sql = format!(
-            "SELECT {SONG_COLUMNS_ALIASED}
-             FROM playlist_items pi
-             JOIN songs s ON pi.song_id = s.id
-             WHERE pi.playlist_id = ?1
-             ORDER BY pi.position"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut songs: Vec<Song> = stmt
-            .query_map(params![playlist_id], song_from_row)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        self.load_tags_for_songs(&mut songs)?;
-        Ok(songs)
-    }
-
-    /// List all playlists
-    pub fn list_playlists(&self) -> Result<Vec<PlaylistInfo>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT p.name, p.mtime, COUNT(pi.id) as song_count
-             FROM playlists p
-             LEFT JOIN playlist_items pi ON p.id = pi.playlist_id
-             GROUP BY p.id
-             ORDER BY p.name",
-        )?;
-
-        let playlist_rows = stmt.query_map([], |row| {
-            Ok(PlaylistInfo {
-                name: row.get(0)?,
-                last_modified: row.get(1)?,
-                song_count: row.get(2)?,
-            })
-        })?;
-
-        let mut playlists = Vec::new();
-        for row in playlist_rows {
-            playlists.push(row?);
-        }
-
-        Ok(playlists)
-    }
-
-    /// Delete a playlist
-    pub fn delete_playlist(&self, name: &str) -> Result<()> {
-        let affected = self
-            .conn
-            .execute("DELETE FROM playlists WHERE name = ?1", params![name])?;
-        if affected == 0 {
-            return Err(RmpdError::Library(format!("Playlist not found: {name}")));
-        }
-        Ok(())
-    }
-
-    /// Rename a playlist
-    pub fn rename_playlist(&self, from: &str, to: &str) -> Result<()> {
-        let affected = self.conn.execute(
-            "UPDATE playlists SET name = ?1, mtime = strftime('%s', 'now') WHERE name = ?2",
-            params![to, from],
-        )?;
-        if affected == 0 {
-            return Err(RmpdError::Library(format!("Playlist not found: {from}")));
-        }
-        Ok(())
-    }
-
-    /// Add a song to a playlist
-    pub fn playlist_add(&self, name: &str, uri: &str) -> Result<()> {
-        let playlist_id = get_playlist_id(&self.conn, name)?;
-
-        let song_id: i64 = self
-            .conn
-            .query_row(
-                "SELECT id FROM songs WHERE path = ?1",
-                params![uri],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| RmpdError::Library(format!("Song not found: {uri}")))?;
-
-        let next_pos: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?1",
-            params![playlist_id],
-            |row| row.get(0),
-        )?;
-
-        self.conn.execute(
-            "INSERT INTO playlist_items (playlist_id, position, song_id, uri) VALUES (?1, ?2, ?3, ?4)",
-            params![playlist_id, next_pos, song_id, uri],
-        )?;
-
-        self.conn.execute(
-            "UPDATE playlists SET mtime = strftime('%s', 'now') WHERE id = ?1",
-            params![playlist_id],
-        )?;
-
-        Ok(())
-    }
-
-    /// Clear all songs from a playlist
-    pub fn playlist_clear(&self, name: &str) -> Result<()> {
-        let playlist_id = get_playlist_id(&self.conn, name)?;
-
-        self.conn.execute(
-            "DELETE FROM playlist_items WHERE playlist_id = ?1",
-            params![playlist_id],
-        )?;
-
-        self.conn.execute(
-            "UPDATE playlists SET mtime = strftime('%s', 'now') WHERE id = ?1",
-            params![playlist_id],
-        )?;
-
-        Ok(())
-    }
-
-    /// Delete a song from a playlist by position
-    pub fn playlist_delete_pos(&self, name: &str, position: u32) -> Result<()> {
-        let playlist_id = get_playlist_id(&self.conn, name)?;
-
-        let affected = self.conn.execute(
-            "DELETE FROM playlist_items WHERE playlist_id = ?1 AND position = ?2",
-            params![playlist_id, position],
-        )?;
-
-        if affected == 0 {
-            return Err(RmpdError::Library(format!(
-                "Position not found: {position}"
-            )));
-        }
-
-        self.conn.execute(
-            "UPDATE playlist_items SET position = position - 1
-             WHERE playlist_id = ?1 AND position > ?2",
-            params![playlist_id, position],
-        )?;
-
-        self.conn.execute(
-            "UPDATE playlists SET mtime = strftime('%s', 'now') WHERE id = ?1",
-            params![playlist_id],
-        )?;
-
-        Ok(())
-    }
-
-    /// Move a song within a playlist
-    pub fn playlist_move(&self, name: &str, from: u32, to: u32) -> Result<()> {
-        let playlist_id = get_playlist_id(&self.conn, name)?;
-
-        if from == to {
-            return Ok(());
-        }
-
-        let item_id: i64 = self
-            .conn
-            .query_row(
-                "SELECT id FROM playlist_items WHERE playlist_id = ?1 AND position = ?2",
-                params![playlist_id, from],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| RmpdError::Library(format!("Position not found: {from}")))?;
-
-        if from < to {
-            self.conn.execute(
-                "UPDATE playlist_items SET position = position - 1
-                 WHERE playlist_id = ?1 AND position > ?2 AND position <= ?3",
-                params![playlist_id, from, to],
-            )?;
-        } else {
-            self.conn.execute(
-                "UPDATE playlist_items SET position = position + 1
-                 WHERE playlist_id = ?1 AND position >= ?2 AND position < ?3",
-                params![playlist_id, to, from],
-            )?;
-        }
-
-        self.conn.execute(
-            "UPDATE playlist_items SET position = ?1 WHERE id = ?2",
-            params![to, item_id],
-        )?;
-
-        self.conn.execute(
-            "UPDATE playlists SET mtime = strftime('%s', 'now') WHERE id = ?1",
-            params![playlist_id],
-        )?;
-
-        Ok(())
-    }
-
     // Sticker methods
     //
     // Stickers are keyed by (type, uri, name) like MPD's `sticker` table. The
@@ -2394,10 +2172,149 @@ pub struct DirectoryListing {
     pub songs: Vec<Song>,
 }
 
-/// Playlist information
-#[derive(Debug)]
-pub struct PlaylistInfo {
-    pub name: String,
-    pub last_modified: i64,
-    pub song_count: u32,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(path: &str, title: Option<&str>) -> Song {
+        Song {
+            id: 0,
+            path: path.into(),
+            duration: None,
+            sample_rate: None,
+            channels: None,
+            bits_per_sample: None,
+            bitrate: None,
+            replay_gain_track_gain: None,
+            replay_gain_track_peak: None,
+            replay_gain_album_gain: None,
+            replay_gain_album_peak: None,
+            added_at: 0,
+            last_modified: 0,
+            range: None,
+            tags: title
+                .map(|t| vec![(intern_tag_key("title"), t.to_owned())])
+                .unwrap_or_default(),
+        }
+    }
+
+    fn open_temp() -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.db");
+        let db = Database::open(path.to_str().expect("utf8")).expect("open");
+        (dir, db)
+    }
+
+    /// `_` and `%` in a directory name are literals in a prefix lookup, not
+    /// wildcards, and the lookup must actually match that directory.
+    #[test]
+    fn prefix_lookups_treat_like_metacharacters_literally() {
+        let (_dir, db) = open_temp();
+        for p in [
+            "Artist_Name/a.flac",
+            "ArtistXName/b.flac",
+            "100%/c.flac",
+            "100x/d.flac",
+        ] {
+            db.add_song(&song(p, None)).expect("add");
+        }
+
+        let found = |prefix: &str| -> Vec<String> {
+            db.find_songs_by_prefix(prefix)
+                .expect("find")
+                .into_iter()
+                .map(|s| s.path.to_string())
+                .collect()
+        };
+        assert_eq!(found("Artist_Name"), vec!["Artist_Name/a.flac"]);
+        assert_eq!(found("100%"), vec!["100%/c.flac"]);
+
+        assert_eq!(
+            db.list_local_song_paths_under("Artist_Name").expect("list"),
+            vec!["Artist_Name/a.flac"]
+        );
+        assert_eq!(
+            db.list_local_song_paths_under("100%").expect("list"),
+            vec!["100%/c.flac"]
+        );
+    }
+
+    /// Listing more songs than one `IN (...)` chunk holds must still load every
+    /// song's tags.
+    #[test]
+    fn tags_load_for_more_songs_than_one_chunk() {
+        let (_dir, db) = open_temp();
+        let total = 1200;
+        db.with_transaction(|db| {
+            for i in 0..total {
+                db.add_song(&song(&format!("d/{i:05}.flac"), Some(&format!("t{i}"))))?;
+            }
+            Ok(())
+        })
+        .expect("seed");
+
+        let songs = db.list_all_songs().expect("list");
+        assert_eq!(songs.len(), total);
+        for s in &songs {
+            let stem = s.path.file_stem().expect("stem").trim_start_matches('0');
+            let n: usize = if stem.is_empty() {
+                0
+            } else {
+                stem.parse().expect("n")
+            };
+            assert_eq!(s.tag("title"), Some(format!("t{n}").as_str()), "{}", s.path);
+        }
+    }
+
+    /// A COMMIT that fails (here: a deferred foreign-key violation) must roll the
+    /// transaction back instead of leaving the connection mid-transaction, which
+    /// a pooled connection would carry into its next checkout.
+    #[test]
+    fn failed_commit_rolls_back() {
+        let (_dir, db) = open_temp();
+        let result = db.with_transaction(|db| {
+            db.conn.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO song_tags (song_id, tag, value) VALUES (424242, 'title', 'x');",
+            )?;
+            Ok(())
+        });
+        assert!(
+            result.is_err(),
+            "COMMIT must fail on the dangling reference"
+        );
+        assert!(
+            db.conn.is_autocommit(),
+            "connection must not be left inside a transaction"
+        );
+    }
+
+    /// Databases created before the stored-playlist code was removed lose its
+    /// tables on open.
+    #[test]
+    fn open_drops_legacy_stored_playlist_tables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.db");
+        let path = path.to_str().expect("utf8");
+        {
+            let conn = Connection::open(path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE playlists (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, mtime INTEGER);
+                 CREATE TABLE playlist_items (id INTEGER PRIMARY KEY, playlist_id INTEGER NOT NULL,
+                     position INTEGER NOT NULL, song_id INTEGER, uri TEXT NOT NULL);",
+            )
+            .expect("legacy schema");
+        }
+        let db = Database::open(path).expect("open");
+        let remaining: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='table' AND name IN ('playlists', 'playlist_items')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query");
+        assert_eq!(remaining, 0);
+    }
 }

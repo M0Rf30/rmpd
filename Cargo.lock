@@ -2522,8 +2522,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "playcore"
-version = "0.1.0"
-source = "git+https://github.com/M0Rf30/playcore?tag=v0.1.0#0b344515e02927131a42f1e87d12459818e67765"
+version = "0.2.0"
+source = "git+https://github.com/M0Rf30/playcore?tag=v0.2.0#f228826d367b80a933747ac82fa8db44a355d614"
 dependencies = [
  "audioadapter-buffers",
  "log",

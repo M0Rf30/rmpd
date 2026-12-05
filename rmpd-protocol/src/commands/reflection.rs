@@ -7,8 +7,8 @@
 //! supported commands, tag types, decoders, and URL handlers.
 
 use crate::connection::{
-    ConnectionState, PERMISSION_ADD, PERMISSION_ADMIN, PERMISSION_CONTROL, PERMISSION_NONE,
-    PERMISSION_PLAYER, PERMISSION_READ,
+    ALL_TAG_TYPES, ConnectionState, PERMISSION_ADD, PERMISSION_ADMIN, PERMISSION_CONTROL,
+    PERMISSION_NONE, PERMISSION_PLAYER, PERMISSION_READ,
 };
 use crate::response::ResponseBuilder;
 
@@ -162,6 +162,27 @@ pub async fn handle_notcommands_command(conn_state: &ConnectionState) -> String 
     resp.ok()
 }
 
+/// Resolve every tag name (any case, like MPD's `tag_name_parse_i`) to its
+/// canonical spelling, or return the ACK for the first unknown one. The whole
+/// argument list is validated before any of it is applied.
+fn canonical_tag_types(names: Vec<String>) -> Result<Vec<String>, String> {
+    names
+        .into_iter()
+        .map(|name| {
+            crate::connection::canonical_tag_type(&name)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ResponseBuilder::error(
+                        crate::commands::utils::ACK_ERROR_ARG,
+                        0,
+                        "tagtypes",
+                        &format!("Unknown tag type: {name}"),
+                    )
+                })
+        })
+        .collect()
+}
+
 pub async fn handle_tagtypes_command(
     conn_state: &mut ConnectionState,
     subcommand: Option<crate::parser::TagTypesSubcommand>,
@@ -169,47 +190,6 @@ pub async fn handle_tagtypes_command(
     use crate::parser::TagTypesSubcommand;
 
     let mut resp = ResponseBuilder::new();
-
-    // Every tag type the server supports. Order and membership must match
-    // MPD's tag/Names.cxx table.
-    const ALL_TAGS: &[&str] = &[
-        "Artist",
-        "ArtistSort",
-        "Album",
-        "AlbumSort",
-        "AlbumArtist",
-        "AlbumArtistSort",
-        "Title",
-        "TitleSort",
-        "Track",
-        "Name",
-        "Genre",
-        "Mood",
-        "Date",
-        "OriginalDate",
-        "Composer",
-        "ComposerSort",
-        "Performer",
-        "Conductor",
-        "Work",
-        "Movement",
-        "MovementNumber",
-        "ShowMovement",
-        "Ensemble",
-        "Location",
-        "Grouping",
-        "Comment",
-        "Disc",
-        "DiscSubtitle",
-        "Label",
-        "MUSICBRAINZ_ARTISTID",
-        "MUSICBRAINZ_ALBUMID",
-        "MUSICBRAINZ_ALBUMARTISTID",
-        "MUSICBRAINZ_TRACKID",
-        "MUSICBRAINZ_RELEASETRACKID",
-        "MUSICBRAINZ_WORKID",
-        "MUSICBRAINZ_RELEASEGROUPID",
-    ];
 
     // MPD's `global_tag_mask` defaults to All tags EXCEPT Comment
     // (tag/Settings.cxx: `TagMask::All() & ~TagMask(TAG_COMMENT)`), and is
@@ -226,7 +206,7 @@ pub async fn handle_tagtypes_command(
         None => {
             // List only the tags currently enabled for this connection,
             // masked by the server-wide default set.
-            for tag in ALL_TAGS {
+            for tag in ALL_TAG_TYPES {
                 if is_globally_advertised(tag) && conn_state.is_tag_enabled(tag) {
                     resp.field("tagtype", *tag);
                 }
@@ -236,7 +216,7 @@ pub async fn handle_tagtypes_command(
             // List every tag type the server supports, regardless of this
             // connection's currently-enabled set (but still masked by the
             // server-wide default set).
-            for tag in ALL_TAGS {
+            for tag in ALL_TAG_TYPES {
                 if is_globally_advertised(tag) {
                     resp.field("tagtype", *tag);
                 }
@@ -252,15 +232,24 @@ pub async fn handle_tagtypes_command(
         }
         Some(TagTypesSubcommand::Enable { tags }) => {
             // Enable specific tags for this client
-            conn_state.enable_tags(tags);
+            match canonical_tag_types(tags) {
+                Ok(tags) => conn_state.enable_tags(tags),
+                Err(e) => return e,
+            }
         }
         Some(TagTypesSubcommand::Disable { tags }) => {
             // Disable specific tags for this client
-            conn_state.disable_tags(tags);
+            match canonical_tag_types(tags) {
+                Ok(tags) => conn_state.disable_tags(tags),
+                Err(e) => return e,
+            }
         }
         Some(TagTypesSubcommand::Reset { tags }) => {
             // Reset specific tags to default state for this client
-            conn_state.reset_tags(tags);
+            match canonical_tag_types(tags) {
+                Ok(tags) => conn_state.reset_tags(tags),
+                Err(e) => return e,
+            }
         }
     }
 

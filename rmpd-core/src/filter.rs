@@ -119,13 +119,23 @@ fn is_known_tag(tag_lower: &str) -> bool {
 /// or the month-only form `YYYY-MM`), falling back to a plain Unix timestamp.
 /// Mirrors `ParseTimeStamp()` in MPD's Filter.cxx.
 fn parse_timestamp(s: &str) -> Result<i64> {
-    if let Some(ts) = parse_iso8601(s) {
-        return Ok(ts);
+    let err = || RmpdError::ParseError(format!("Failed to parse timestamp: {s}"));
+    let ts = match parse_iso8601(s) {
+        Some(ts) => ts,
+        None => s.trim().parse::<i64>().map_err(|_| err())?,
+    };
+    // Keep timestamps within years 0001..=9999 so they always round-trip
+    // through `format_iso8601` as a four-digit year.
+    if !(MIN_TIMESTAMP..=MAX_TIMESTAMP).contains(&ts) {
+        return Err(err());
     }
-    s.trim()
-        .parse::<i64>()
-        .map_err(|_| RmpdError::ParseError(format!("Failed to parse timestamp: {s}")))
+    Ok(ts)
 }
+
+/// 0001-01-01T00:00:00Z
+const MIN_TIMESTAMP: i64 = -62_135_596_800;
+/// 9999-12-31T23:59:59Z
+const MAX_TIMESTAMP: i64 = 253_402_300_799;
 
 /// Days since the Unix epoch for a given proleptic-Gregorian date (Howard
 /// Hinnant's `days_from_civil` algorithm).
@@ -1162,6 +1172,27 @@ mod tests {
         let expr = parse("(modified-since '1700000000')", false);
         let (_, params) = expr.to_sql();
         assert_eq!(params, vec!["1700000000"]);
+    }
+
+    #[test]
+    fn test_since_rejects_out_of_range_timestamps() {
+        for ts in [
+            "9223372036854775807",
+            "-9223372036854775808",
+            "253402300800",
+        ] {
+            for kw in ["modified-since", "added-since"] {
+                assert!(
+                    FilterExpression::parse(&format!("({kw} '{ts}')"), false).is_err(),
+                    "{kw} {ts} should be rejected"
+                );
+            }
+        }
+        let expr = parse("(modified-since '253402300799')", false);
+        assert_eq!(
+            expr.to_expression(),
+            "(modified-since \"9999-12-31T23:59:59Z\")"
+        );
     }
 
     #[test]

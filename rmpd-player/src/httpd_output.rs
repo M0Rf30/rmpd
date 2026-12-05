@@ -15,6 +15,7 @@ use crate::audio_output::{AudioOutput, PauseState};
 #[cfg(test)]
 use crate::encoder::PcmEncoder;
 use crate::encoder::{Encoder, WavEncoder, create_encoder_from_config};
+use crate::null_output::Pacer;
 use parking_lot::Mutex;
 use rmpd_core::config::OutputConfig;
 use rmpd_core::error::{Result, RmpdError};
@@ -23,7 +24,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -147,32 +148,108 @@ fn serve_chunk(
     true
 }
 
-/// Spawn the dedicated writer thread for one accepted client. Returns the
-/// bounded sender used to hand off encoded audio chunks; the thread exits
-/// once the sender is dropped or a write fails.
-fn spawn_client_writer(
-    mut stream: TcpStream,
-    wants_meta: bool,
-    mut bytes_since_meta: usize,
-) -> SyncSender<Arc<[u8]>> {
-    let (tx, rx) = sync_channel::<Arc<[u8]>>(CLIENT_QUEUE_DEPTH);
-    thread::spawn(move || {
-        let mut last_title: Option<String> = None;
-        while let Ok(bytes) = rx.recv() {
-            let cur = now_playing();
-            if !serve_chunk(
-                &mut stream,
-                &bytes,
-                wants_meta,
-                &mut bytes_since_meta,
-                &cur,
-                &mut last_title,
-            ) {
-                break;
+/// Read the client's request head (up to an overall deadline) and report
+/// whether it asked for ICY metadata.
+///
+/// Polls with a short per-read timeout, keeping on until the deadline: the head
+/// can arrive late, or split across TCP segments, and treating the first
+/// `WouldBlock` as "no header" would silently downgrade an ICY client to a
+/// plain HTTP greeting. Runs on the client's own thread, so a silent client
+/// delays nobody else.
+fn read_wants_meta(stream: &mut TcpStream) -> bool {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut tmp = [0u8; 128];
+    let mut found_end = false;
+    while buf.len() < 4096 && Instant::now() < deadline {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    found_end = true;
+                    break;
+                }
             }
+            // A read timeout just means the rest of the head has not arrived
+            // yet; keep waiting until the deadline.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
         }
-    });
-    tx
+    }
+    found_end && has_icy_metadata(&buf)
+}
+
+/// Greeting data shared by every client thread of one started output.
+struct Greeting {
+    http_head: String,
+    icy_head: String,
+    header_bytes: Vec<u8>,
+}
+
+/// Per-client thread: handshake (request head, greeting, encoder header),
+/// register with the output, then write every chunk handed over until the
+/// sender is dropped or a write fails.
+fn serve_client(
+    mut stream: TcpStream,
+    greeting: &Greeting,
+    running: &AtomicBool,
+    clients: &Mutex<Vec<HttpdClient>>,
+    pending: &AtomicUsize,
+) {
+    // A stream accepted from a non-blocking listener may inherit that mode.
+    let _ = stream.set_nonblocking(false);
+    let wants_meta = read_wants_meta(&mut stream);
+    let head: &str = if wants_meta {
+        &greeting.icy_head
+    } else {
+        &greeting.http_head
+    };
+    // Short write timeout so a slow client's handshake write cannot block long.
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let ok = stream.write_all(head.as_bytes()).is_ok()
+        && (greeting.header_bytes.is_empty() || stream.write_all(&greeting.header_bytes).is_ok());
+    if !ok || !running.load(Ordering::Acquire) {
+        pending.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    // The encoder header (e.g. WAV) is part of the ICY audio body and counts
+    // toward the first metaint boundary.
+    let mut bytes_since_meta = if wants_meta {
+        greeting.header_bytes.len()
+    } else {
+        0
+    };
+    let (tx, rx) = sync_channel::<Arc<[u8]>>(CLIENT_QUEUE_DEPTH);
+    // Register under the lock that also retires the pending slot, so the
+    // client cap never sees the connection twice or not at all.
+    {
+        let mut guard = clients.lock();
+        guard.push(HttpdClient { tx });
+        pending.fetch_sub(1, Ordering::AcqRel);
+    }
+    let mut last_title: Option<String> = None;
+    while let Ok(bytes) = rx.recv() {
+        let cur = now_playing();
+        if !serve_chunk(
+            &mut stream,
+            &bytes,
+            wants_meta,
+            &mut bytes_since_meta,
+            &cur,
+            &mut last_title,
+        ) {
+            break;
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -194,6 +271,11 @@ pub struct HttpdOutput {
     /// Populated after `start()` succeeds; used for ephemeral-port tests.
     bound: Option<SocketAddr>,
     pause_state: PauseState,
+    /// Real-time pacing of `write`, like MPD's httpd output (which keeps the
+    /// player thread at playback rate through its own timer): without it the
+    /// decoder would race ahead of the listeners and overflow every client's
+    /// queue. `None` only in tests that write in bulk.
+    pacer: Option<Pacer>,
 }
 
 impl HttpdOutput {
@@ -216,18 +298,19 @@ impl HttpdOutput {
             tracing::warn!("httpd: {e}; falling back to the wav encoder");
             Box::new(WavEncoder::new(format))
         });
-        Self::with_encoder(cfg, encoder)
+        Self::with_encoder(format, cfg, encoder)
     }
 
     /// Like [`HttpdOutput::new`] but fails on an unknown/invalid encoder.
     pub fn try_new(format: AudioFormat, cfg: &OutputConfig) -> Result<Self> {
         Ok(Self::with_encoder(
+            format,
             cfg,
             create_encoder_from_config(format, cfg)?,
         ))
     }
 
-    fn with_encoder(cfg: &OutputConfig, encoder: Box<dyn Encoder>) -> Self {
+    fn with_encoder(format: AudioFormat, cfg: &OutputConfig, encoder: Box<dyn Encoder>) -> Self {
         let addr = cfg
             .setting_str("bind_to_address")
             .unwrap_or_else(|| "127.0.0.1".to_owned());
@@ -259,6 +342,7 @@ impl HttpdOutput {
             encoder,
             bound: None,
             pause_state: PauseState::new(),
+            pacer: Some(Pacer::new(format)),
         }
     }
 
@@ -319,88 +403,62 @@ impl AudioOutput for HttpdOutput {
         let content_type = self.encoder.content_type().to_owned();
         let header_bytes = self.encoder.header();
         let icy_name = self.name.clone();
+        // Connections accepted but still in their handshake: they count
+        // toward `max_clients` so a flood of silent sockets cannot exhaust fds.
+        let pending = Arc::new(AtomicUsize::new(0));
 
         let handle = thread::spawn(move || {
-            // HTTP response for plain (non-ICY) clients — identical to the
-            // previous behavior, so browsers keep working.
-            let http_head = format!(
-                "HTTP/1.0 200 OK\r\n\
-                 Content-Type: {content_type}\r\n\
-                 Connection: close\r\n\
-                 Cache-Control: no-cache\r\n\
-                 \r\n"
-            );
-            // Shoutcast v1 response for ICY-capable clients.
-            let icy_head = format!(
-                "ICY 200 OK\r\n\
-                 icy-name: {icy_name}\r\n\
-                 icy-pub: 0\r\n\
-                 Content-Type: {content_type}\r\n\
-                 icy-metaint: {ICY_METAINT}\r\n\
-                 \r\n"
-            );
+            let greeting = Arc::new(Greeting {
+                // HTTP response for plain (non-ICY) clients, so browsers keep
+                // working.
+                http_head: format!(
+                    "HTTP/1.0 200 OK\r\n\
+                     Content-Type: {content_type}\r\n\
+                     Connection: close\r\n\
+                     Cache-Control: no-cache\r\n\
+                     \r\n"
+                ),
+                // Shoutcast v1 response for ICY-capable clients.
+                icy_head: format!(
+                    "ICY 200 OK\r\n\
+                     icy-name: {icy_name}\r\n\
+                     icy-pub: 0\r\n\
+                     Content-Type: {content_type}\r\n\
+                     icy-metaint: {ICY_METAINT}\r\n\
+                     \r\n"
+                ),
+                header_bytes,
+            });
 
             loop {
                 if !running.load(Ordering::Acquire) {
                     break;
                 }
                 match listener.accept() {
-                    Ok((stream, _)) if clients.lock().len() >= max_clients => {
+                    Ok((stream, _))
+                        if clients.lock().len() + pending.load(Ordering::Acquire)
+                            >= max_clients =>
+                    {
                         // SEC-07: cap concurrent clients so a slow-loris of
                         // connections cannot exhaust the daemon's fds. Refuse
                         // before spending the handshake budget on it.
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                     }
-                    Ok((mut stream, _)) => {
-                        // Poll for the request head with a short per-read timeout so a
-                        // silent client cannot stall this loop, but keep polling until an
-                        // overall deadline: the head can arrive late, or split across TCP
-                        // segments, and treating the first WouldBlock as "no header" would
-                        // silently downgrade an ICY client to a plain HTTP greeting.
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                        let wants_meta = {
-                            let deadline = Instant::now() + Duration::from_secs(2);
-                            let mut buf: Vec<u8> = Vec::with_capacity(256);
-                            let mut tmp = [0u8; 128];
-                            let mut found_end = false;
-                            while buf.len() < 4096 && Instant::now() < deadline {
-                                match stream.read(&mut tmp) {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        buf.extend_from_slice(&tmp[..n]);
-                                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                            found_end = true;
-                                            break;
-                                        }
-                                    }
-                                    // A read timeout just means the rest of the head has
-                                    // not arrived yet; keep waiting until the deadline.
-                                    Err(e)
-                                        if matches!(
-                                            e.kind(),
-                                            std::io::ErrorKind::WouldBlock
-                                                | std::io::ErrorKind::TimedOut
-                                                | std::io::ErrorKind::Interrupted
-                                        ) => {}
-                                    Err(_) => break,
-                                }
-                            }
-                            found_end && has_icy_metadata(&buf)
-                        };
-
-                        let head: &str = if wants_meta { &icy_head } else { &http_head };
-                        let ok = stream.write_all(head.as_bytes()).is_ok()
-                            && (header_bytes.is_empty() || stream.write_all(&header_bytes).is_ok());
-                        if ok {
-                            // Clear the read timeout; set a short write timeout so
-                            // a slow client's handshake write cannot block long.
-                            let _ = stream.set_read_timeout(None);
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                            // The encoder header (e.g. WAV) is part of the ICY audio
-                            // body and counts toward the first metaint boundary.
-                            let bytes_since_meta = if wants_meta { header_bytes.len() } else { 0 };
-                            let tx = spawn_client_writer(stream, wants_meta, bytes_since_meta);
-                            clients.lock().push(HttpdClient { tx });
+                    Ok((stream, _)) => {
+                        // The handshake (up to 2 s for a silent client) runs
+                        // on the client's own thread, never on this loop.
+                        pending.fetch_add(1, Ordering::AcqRel);
+                        let greeting = Arc::clone(&greeting);
+                        let running = Arc::clone(&running);
+                        let clients = Arc::clone(&clients);
+                        let pending_c = Arc::clone(&pending);
+                        let spawned = thread::Builder::new()
+                            .name("rmpd-httpd-client".to_owned())
+                            .spawn(move || {
+                                serve_client(stream, &greeting, &running, &clients, &pending_c);
+                            });
+                        if spawned.is_err() {
+                            pending.fetch_sub(1, Ordering::AcqRel);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -428,10 +486,32 @@ impl AudioOutput for HttpdOutput {
         self.clients
             .lock()
             .retain(|client| client.tx.try_send(Arc::clone(&bytes)).is_ok());
+        if let Some(pacer) = self.pacer.as_mut() {
+            pacer.add(samples.len());
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        self.pause_state.set_paused(true);
+        if let Some(pacer) = self.pacer.as_mut() {
+            pacer.pause();
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        self.pause_state.set_paused(false);
+        if let Some(pacer) = self.pacer.as_mut() {
+            pacer.resume();
+        }
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
+        if let Some(pacer) = self.pacer.as_mut() {
+            pacer.reset();
+        }
         self.running.store(false, Ordering::Release);
         if let Some(handle) = self.accept_handle.take() {
             // The accept thread wakes at most every 50 ms; join waits one cycle.
@@ -475,6 +555,7 @@ mod tests {
             encoder: Box::new(PcmEncoder::new(format)),
             bound: None,
             pause_state: PauseState::new(),
+            pacer: None,
         }
     }
 

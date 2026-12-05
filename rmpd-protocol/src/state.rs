@@ -63,7 +63,7 @@ pub struct AppState {
     /// `default_permissions`.
     pub local_permissions: Option<Vec<String>>,
     /// Per-peer-address permissions for unauthenticated remote (TCP)
-    /// connections. Exact IP-literal match only (see `HostPermission`).
+    /// connections. IP literal or CIDR match (see `HostPermission`).
     pub host_permissions: Vec<rmpd_core::config::HostPermission>,
     /// Cap on an in-flight command-list batch's total byte size (MPD's
     /// `max_command_list_size`). Defaults to
@@ -367,6 +367,19 @@ impl AppState {
     /// MPD semantics: if a scan is already running, `update` does not spawn
     /// a second one — it returns the in-progress job's id.
     pub async fn spawn_library_update(&self, discard: bool) -> Option<u32> {
+        self.spawn_library_update_at(discard, None).await
+    }
+
+    /// Like [`spawn_library_update`](Self::spawn_library_update), but with
+    /// `subtree` (a music-directory-relative path, already validated by the
+    /// caller) only that subtree is scanned and pruned, as for MPD's
+    /// `update <path>`.
+    pub async fn spawn_library_update_at(
+        &self,
+        discard: bool,
+        subtree: Option<&str>,
+    ) -> Option<u32> {
+        let subtree = subtree.filter(|s| !s.is_empty()).map(str::to_owned);
         let (Some(db_path), Some(music_dir)) = (self.db_path.clone(), self.music_dir.clone())
         else {
             tracing::warn!("library update requested but database/music_dir not configured");
@@ -401,7 +414,14 @@ impl AppState {
                     .with_symlink_policy(follow_inside_symlinks, follow_outside_symlinks)
                     .with_force_rescan(discard)
                     .with_embedded_cue_as_directory(embedded_cue_as_directory);
-                scanner.scan_directory(&db, std::path::Path::new(&music_dir))
+                match subtree {
+                    Some(sub) => scanner.scan_subtree(
+                        &db,
+                        std::path::Path::new(&music_dir),
+                        &std::path::Path::new(&music_dir).join(sub),
+                    ),
+                    None => scanner.scan_directory(&db, std::path::Path::new(&music_dir)),
+                }
             })
             .await;
 

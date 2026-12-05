@@ -74,6 +74,18 @@ fn normalize_alsa(name: &str) -> Option<String> {
     None
 }
 
+/// Human-readable name of `device` for logs and matching.
+///
+/// Never uses `Device`'s `Display`: it panics when the description cannot be
+/// read, which happens when a device vanishes between enumeration and lookup.
+fn device_label(device: &Device) -> String {
+    device
+        .description()
+        .map(|d| d.name().to_owned())
+        .or_else(|_| device.id().map(|i| i.id().to_owned()))
+        .unwrap_or_else(|_| "<unknown device>".to_owned())
+}
+
 /// CPAL device configuration helper
 pub struct CpalDeviceConfig {
     pub device: Device,
@@ -98,7 +110,7 @@ fn resolve_output_device(host: &cpal::Host) -> Result<Device> {
         .map(|devs| {
             devs.map(|d| {
                 let id = d.id().map(|i| i.id().to_owned()).unwrap_or_default();
-                let desc = d.to_string();
+                let desc = device_label(&d);
                 (d, id, desc)
             })
             .collect()
@@ -216,18 +228,23 @@ impl CpalDeviceConfig {
             && let Some(default) = host.default_output_device()
         {
             tracing::warn!(
-                "configured output device '{device}' is unavailable/busy; \
-                 falling back to the default device"
+                "configured output device '{}' is unavailable/busy; \
+                 falling back to the default device",
+                device_label(&device)
             );
             device = default;
         }
-        tracing::debug!("cpal output device: {device}");
+        tracing::debug!("cpal output device: {}", device_label(&device));
 
         // Choose a rate the device actually supports: the requested rate when
         // available, otherwise the device's default rate (always supported).
         // When they differ the caller resamples to bridge the gap, so playback
         // never fails just because the exact rate is unsupported.
         let rate = Self::device_supported_rate(&device, sample_rate);
+        // Likewise for the channel count: a mono or 5.1 file on a stereo-only
+        // device opens the nearest supported layout and the caller remaps the
+        // channels (see `output::remap_channels`).
+        let channels = Self::device_supported_channels(&device, rate, channels);
 
         let config = StreamConfig {
             channels,
@@ -254,7 +271,10 @@ impl CpalDeviceConfig {
         // runs when no device is configured, and only over real (USB) DACs.
         let device = if configured_device().is_some() {
             let dev = resolve_output_device(&host)?;
-            tracing::info!("DoP: using configured device '{dev}' at {sample_rate} Hz");
+            tracing::info!(
+                "DoP: using configured device '{}' at {sample_rate} Hz",
+                device_label(&dev)
+            );
             dev
         } else {
             match find_dop_device(&host, sample_rate, channels) {
@@ -298,6 +318,25 @@ impl CpalDeviceConfig {
             .default_output_config()
             .map(|c| c.sample_rate())
             .unwrap_or(requested)
+    }
+
+    /// The channel count to open `device` with at `rate` for `wanted` source
+    /// channels: `wanted` itself when supported, else the smallest supported
+    /// layout with more channels (upmix), else the largest one (downmix).
+    /// Falls back to `wanted` when the device lists nothing for `rate`, so the
+    /// stream build reports the real failure.
+    fn device_supported_channels(device: &Device, rate: SampleRate, wanted: u16) -> u16 {
+        let supported: Vec<u16> = device
+            .supported_output_configs()
+            .map(|configs| {
+                configs
+                    .into_iter()
+                    .filter(|c| rate >= c.min_sample_rate() && rate <= c.max_sample_rate())
+                    .map(|c| c.channels())
+                    .collect()
+            })
+            .unwrap_or_default();
+        pick_channels(&supported, wanted)
     }
 
     /// Whether `device` advertises support for `rate`.
@@ -413,7 +452,10 @@ impl CpalDeviceConfig {
             let min_rate = config.min_sample_rate();
             let max_rate = config.max_sample_rate();
 
-            if self.config.sample_rate >= min_rate && self.config.sample_rate <= max_rate {
+            if self.config.sample_rate >= min_rate
+                && self.config.sample_rate <= max_rate
+                && channels_match(format_type, config.channels(), self.config.channels)
+            {
                 // Walk the preference list to find this format's rank.
                 for (i, &preferred_format) in preferences.iter().enumerate() {
                     if sample_format == preferred_format && i < best_idx {
@@ -447,6 +489,32 @@ impl CpalDeviceConfig {
     }
 }
 
+/// PCM formats are matched on the exact channel count the stream will open
+/// with; DoP keeps accepting any device layout that is at least as wide.
+fn channels_match(format_type: &str, offered: u16, wanted: u16) -> bool {
+    if format_type == "DoP" {
+        offered >= wanted
+    } else {
+        offered == wanted
+    }
+}
+
+/// Pick the device channel count for `wanted` source channels out of the
+/// `supported` counts: exact match, else the smallest larger layout, else the
+/// largest smaller one, else `wanted` when nothing is known.
+fn pick_channels(supported: &[u16], wanted: u16) -> u16 {
+    if supported.contains(&wanted) {
+        return wanted;
+    }
+    supported
+        .iter()
+        .copied()
+        .filter(|&c| c > wanted)
+        .min()
+        .or_else(|| supported.iter().copied().max())
+        .unwrap_or(wanted)
+}
+
 /// Human-readable description of the current default output device.
 ///
 /// Used by the macOS device-loss watcher to detect headphones or Bluetooth
@@ -472,4 +540,18 @@ pub fn output_device_names() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_channels;
+
+    #[test]
+    fn channel_pick_prefers_exact_then_upmix_then_downmix() {
+        assert_eq!(pick_channels(&[2, 6], 6), 6);
+        assert_eq!(pick_channels(&[2], 1), 2, "mono upmixes to stereo");
+        assert_eq!(pick_channels(&[2, 6], 4), 6, "smallest larger layout");
+        assert_eq!(pick_channels(&[2], 6), 2, "5.1 downmixes to stereo");
+        assert_eq!(pick_channels(&[], 2), 2, "unknown device keeps the request");
+    }
 }
