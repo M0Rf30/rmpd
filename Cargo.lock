@@ -582,9 +582,9 @@ dependencies = [
 [[package]]
 name = "chromaprint-next"
 version = "0.1.0"
-source = "git+https://github.com/M0Rf30/chromaprint-next?branch=improvements%2Fdeps-and-review#6bedb4aba59a04f002c8bad5ed43b57574931360"
+source = "git+https://github.com/attilagyorffy/chromaprint-next?rev=6eb8d2aba5ff171a2d54bd613e9342c26654d25c#6eb8d2aba5ff171a2d54bd613e9342c26654d25c"
 dependencies = [
- "realfft",
+ "rustfft",
  "thiserror 2.0.21",
 ]
 
