@@ -53,7 +53,7 @@ async fn test_restore_queue_from_state() {
     assert_eq!(restored.playlist_paths[0], "/music/song0.mp3");
     assert_eq!(restored.playlist_paths[9], "/music/song9.mp3");
     assert_eq!(restored.current_position, Some(3));
-    assert_eq!(restored.volume, 85);
+    assert_eq!(restored.volume, Some(85));
 }
 
 #[tokio::test]
@@ -206,7 +206,7 @@ async fn test_multiple_restart_cycles() {
     // First load
     let statefile2 = StateFile::new(path.clone());
     let restored1 = statefile2.load().unwrap().unwrap();
-    assert_eq!(restored1.volume, 75);
+    assert_eq!(restored1.volume, Some(75));
 
     // Modify and save again
     status.volume = 60;
@@ -217,7 +217,7 @@ async fn test_multiple_restart_cycles() {
     // Load again
     let statefile4 = StateFile::new(path.clone());
     let restored2 = statefile4.load().unwrap().unwrap();
-    assert_eq!(restored2.volume, 60);
+    assert_eq!(restored2.volume, Some(60));
     assert_eq!(restored2.playlist_paths.len(), 4);
 }
 
@@ -270,7 +270,7 @@ playlist_end
 
     let restored = statefile.load().unwrap().unwrap();
 
-    assert_eq!(restored.volume, 85);
+    assert_eq!(restored.volume, Some(85));
     assert_eq!(restored.state, Some(PlayerState::Pause));
     assert_eq!(restored.current_position, Some(5));
     assert!(!restored.random);
@@ -300,7 +300,7 @@ async fn test_crash_recovery() {
     // Verify good state loads
     let statefile2 = StateFile::new(path.clone());
     let good_state = statefile2.load().unwrap().unwrap();
-    assert_eq!(good_state.volume, 100);
+    assert_eq!(good_state.volume, Some(100));
 
     // Simulate incomplete write (the atomic write should prevent this in practice)
     // but test that loading corrupted data doesn't crash

@@ -137,8 +137,9 @@ pub struct NetworkConfig {
     /// falls back to `default_permissions`.
     #[serde(default)]
     pub local_permissions: Option<Vec<String>>,
-    /// Permissions granted to clients by source address (optionally with a
-    /// CIDR mask). Matches mpd.conf's repeatable `host_permissions`.
+    /// Permissions granted to clients by source address: an IP literal,
+    /// optionally with a CIDR prefix length (`192.168.1.0/24`); hostnames are
+    /// rejected. Matches mpd.conf's repeatable `host_permissions`.
     #[serde(default)]
     pub host_permissions: Vec<HostPermission>,
     /// Maximum size, in bytes, of a single MPD command list. Matches
@@ -174,8 +175,8 @@ pub struct PasswordEntry {
     pub permissions: Vec<String>,
 }
 
-/// One `[[network.host_permissions]]` entry: a host (IP, optionally with a
-/// CIDR mask, or hostname) plus the permissions granted to clients
+/// One `[[network.host_permissions]]` entry: a host (IP literal, optionally
+/// with a CIDR prefix length) plus the permissions granted to clients
 /// connecting from it. Mirrors mpd.conf's `host_permissions "host perms"`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HostPermission {
@@ -951,6 +952,17 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Whether an unrecognized config key plausibly means to configure client
+/// authentication or the listen address.
+fn looks_like_auth_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.contains("pass")
+        || key.contains("perm")
+        || key.starts_with("bind")
+        || suggest(&key, NETWORK_KEYS)
+            .is_some_and(|k| k.contains("pass") || k.contains("perm") || k.starts_with("bind"))
+}
+
 /// The closest entry in `known` to `key`, if within edit distance 2.
 fn suggest(key: &str, known: &[&'static str]) -> Option<&'static str> {
     known
@@ -1105,6 +1117,22 @@ fn lint_tables(section: &str, value: &toml::Value, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `true` for an IP literal, optionally with a `/prefix` length in range for
+/// its address family.
+fn is_ip_or_cidr(s: &str) -> bool {
+    match s.split_once('/') {
+        None => s.parse::<std::net::IpAddr>().is_ok(),
+        Some((addr, prefix)) => {
+            let Ok(addr) = addr.parse::<std::net::IpAddr>() else {
+                return false;
+            };
+            let max = if addr.is_ipv4() { 32 } else { 128 };
+            prefix.bytes().all(|b| b.is_ascii_digit())
+                && prefix.parse::<u8>().is_ok_and(|n| n <= max)
+        }
+    }
+}
+
 fn to_utf8(path: &Path) -> Utf8PathBuf {
     Utf8PathBuf::from_path_buf(path.to_path_buf())
         .unwrap_or_else(|p| Utf8PathBuf::from(p.to_string_lossy().into_owned()))
@@ -1230,7 +1258,7 @@ impl Config {
 
     fn defaults_load(mut diagnostics: Vec<Diagnostic>) -> Result<ConfigLoad> {
         let mut config = Self::default();
-        config.expand_paths(&mut diagnostics);
+        config.expand_paths(&mut diagnostics, None);
         config.push_state_file_notice(&mut diagnostics);
         config.ensure_directories();
         Self::validate_and_normalize(&mut config, &mut diagnostics)?;
@@ -1247,23 +1275,79 @@ impl Config {
         let content = std::fs::read_to_string(path).map_err(|e| {
             RmpdError::Config(format!("failed to read config {}: {e}", path.display()))
         })?;
-        Self::load_content(&content, &path.display().to_string())
+        Self::load_content(&content, &path.display().to_string(), path.parent())
     }
 
     /// Same as [`Self::load_file`] for already-read TOML; `label` names the
-    /// origin in parse errors.
-    pub(crate) fn load_content(content: &str, label: &str) -> Result<(Self, Vec<Diagnostic>)> {
+    /// origin in parse errors. Relative paths in the config resolve against
+    /// `base_dir` (the config file's directory), or the current directory
+    /// when `None`.
+    pub(crate) fn load_content(
+        content: &str,
+        label: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<(Self, Vec<Diagnostic>)> {
         let content = content.to_owned();
         let mut config: Config = toml::from_str(&content)
             .map_err(|e| RmpdError::Config(format!("failed to parse config {label}: {e}")))?;
 
+        if let Some(msg) = Self::auth_key_errors(&content) {
+            return Err(RmpdError::Config(format!("invalid config {label}: {msg}")));
+        }
         let mut diagnostics = Self::lint(&content);
         apply_follow_symlinks_alias(&content, &mut config, &mut diagnostics);
-        config.expand_paths(&mut diagnostics);
+        config.expand_paths(&mut diagnostics, base_dir);
         config.push_state_file_notice(&mut diagnostics);
         config.ensure_directories();
         Self::validate_and_normalize(&mut config, &mut diagnostics)?;
         Ok((config, diagnostics))
+    }
+
+    /// Hard error for an unknown or misplaced key that looks like an access
+    /// control setting (`password`, `*_permissions`, `bind*`). Such a typo
+    /// would otherwise leave the daemon silently open to every client, so it
+    /// must not degrade to a warning like other unknown keys.
+    fn auth_key_errors(content: &str) -> Option<String> {
+        let Ok(toml::Value::Table(root)) = toml::from_str::<toml::Value>(content) else {
+            return None;
+        };
+        let mut problems = Vec::new();
+
+        for (key, value) in &root {
+            match value {
+                toml::Value::Table(table) => {
+                    let known = match key.as_str() {
+                        "network" => NETWORK_KEYS,
+                        "general" => GENERAL_KEYS,
+                        _ => continue,
+                    };
+                    for k in table.keys() {
+                        if !known.contains(&k.as_str()) && looks_like_auth_key(k) {
+                            problems.push(match suggest(k, NETWORK_KEYS) {
+                                Some(s) if key == "network" => {
+                                    format!("unknown key `{key}.{k}` (did you mean `{s}`?)")
+                                }
+                                _ => format!("unknown key `{key}.{k}`; access control settings belong in `[network]`"),
+                            });
+                        }
+                    }
+                }
+                _ if looks_like_auth_key(key) => problems.push(
+                    mpd_migration_hint(key)
+                        .unwrap_or_else(|| format!("unknown top-level key `{key}`")),
+                ),
+                _ => {}
+            }
+        }
+
+        if problems.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{} (refusing to start: an ignored access-control setting would leave the daemon unprotected)",
+                problems.join("; ")
+            ))
+        }
     }
 
     /// Parses `content` as raw TOML and walks it against the known
@@ -1375,8 +1459,19 @@ impl Config {
         None
     }
 
-    fn expand_paths(&mut self, diagnostics: &mut Vec<Diagnostic>) {
+    /// Expands `~`/`$XDG_*` prefixes and makes every path absolute, resolving
+    /// relative ones against `base_dir` (the config file's directory; the
+    /// current directory when `None`). The daemon may `chdir("/")` when
+    /// daemonizing, so a relative path must not survive loading.
+    fn expand_paths(&mut self, diagnostics: &mut Vec<Diagnostic>, base_dir: Option<&Path>) {
         use crate::path::expand_path;
+
+        let base: Utf8PathBuf = base_dir
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| std::path::absolute(d).unwrap_or_else(|_| d.to_path_buf()))
+            .or_else(|| std::env::current_dir().ok())
+            .map(|d| to_utf8(&d))
+            .unwrap_or_default();
 
         // `~` and MPD's `$XDG_*`/`$HOME` prefixes (src/config/Path.cxx).
         let mut expand = |name: &str, path: &mut Utf8PathBuf| {
@@ -1386,7 +1481,11 @@ impl Config {
                     "cannot expand {name} = {path:?}: {err}"
                 )));
             }
-            *path = expanded;
+            *path = if expanded.as_str().is_empty() || expanded.is_absolute() {
+                expanded
+            } else {
+                base.join(expanded)
+            };
         };
 
         expand("music_directory", &mut self.general.music_directory);
@@ -1486,7 +1585,15 @@ impl Config {
         if let Some(perms) = &config.network.local_permissions {
             validate_permission_list("network.local_permissions", perms)?;
         }
-        for (i, entry) in config.network.host_permissions.iter().enumerate() {
+        for (i, entry) in config.network.host_permissions.iter_mut().enumerate() {
+            let host = entry.host.trim();
+            if !is_ip_or_cidr(host) {
+                return Err(RmpdError::Config(format!(
+                    "network.host_permissions[{i}].host {:?} is not an IP address or CIDR range (e.g. \"192.168.1.0/24\"); hostnames are not supported",
+                    entry.host
+                )));
+            }
+            entry.host = host.to_owned();
             validate_permission_list(
                 &format!("network.host_permissions[{i}].permissions"),
                 &entry.permissions,
@@ -1773,7 +1880,7 @@ port = 6611
         c.general.log_file = Some(Utf8PathBuf::from("~/rmpd.log"));
         c.network.unix_socket = Some(Utf8PathBuf::from("/run/rmpd/socket"));
         let mut diags = Vec::new();
-        c.expand_paths(&mut diags);
+        c.expand_paths(&mut diags, Some(Path::new("/etc/rmpd")));
 
         assert!(!c.general.db_file.as_str().starts_with('$'));
         assert!(c.general.db_file.as_str().ends_with("/rmpd/database"));
@@ -1789,8 +1896,8 @@ port = 6611
             c.network.unix_socket.as_deref(),
             Some("/run/rmpd/socket".into())
         );
-        // The unresolvable one is kept verbatim and warned about.
-        assert_eq!(c.general.state_file, "$NOT_A_VARIABLE/state");
+        // The unresolvable one is kept (relative to the config dir) and warned about.
+        assert_eq!(c.general.state_file, "/etc/rmpd/$NOT_A_VARIABLE/state");
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("state_file"));
     }
@@ -2233,6 +2340,72 @@ some_backend_specific_key = 1
         std::fs::write(&path, "[network]\nmax_connections = 0\n").unwrap();
         let result = Config::discover(Some(path.as_std_path()), DiscoverOptions::default());
         assert!(result.is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn load_str(content: &str) -> Result<(Config, Vec<Diagnostic>)> {
+        let base = unique_temp_dir("load-str");
+        let r = Config::load_content(content, "test", Some(base.as_std_path()));
+        let _ = std::fs::remove_dir_all(&base);
+        r
+    }
+
+    #[test]
+    fn host_permissions_accept_ip_and_cidr_only() {
+        for host in ["192.168.1.0/24", "10.0.0.1", "::1", "fe80::/10"] {
+            let toml = format!(
+                "[[network.host_permissions]]\nhost = \"{host}\"\npermissions = [\"read\"]\n"
+            );
+            assert!(load_str(&toml).is_ok(), "{host} should be accepted");
+        }
+        for host in [
+            "myhost.lan",
+            "192.168.1.0/33",
+            "::1/129",
+            "1.2.3.4/x",
+            "",
+            "1.2.3.4/",
+        ] {
+            let toml = format!(
+                "[[network.host_permissions]]\nhost = \"{host}\"\npermissions = [\"read\"]\n"
+            );
+            assert!(load_str(&toml).is_err(), "{host:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn misspelled_or_misplaced_auth_keys_are_hard_errors() {
+        for toml in [
+            "password = \"secret\"\n",
+            "[network]\npasswrd = \"secret\"\n",
+            "[network]\ndefualt_permissions = [\"read\"]\n",
+            "bind_to_address = \"127.0.0.1\"\n",
+            "[network]\nbind_adress = \"127.0.0.1\"\n",
+            "[general]\npassword = \"x\"\n",
+        ] {
+            let err = load_str(toml).unwrap_err().to_string();
+            assert!(err.contains("unprotected"), "{toml:?} -> {err}");
+        }
+        // Unrelated unknown keys stay warnings.
+        let (_, diags) = load_str("[network]\nfoo = 1\n").unwrap();
+        assert!(diags.iter().any(|d| d.message.contains("network.foo")));
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_config_dir() {
+        let base = unique_temp_dir("relpaths");
+        let (c, _) = Config::load_content(
+            "[general]\ndb_file = \"db/rmpd.db\"\nstate_file = \"/abs/state\"\n[network]\nunix_socket = \"sock\"\n",
+            "test",
+            Some(base.as_std_path()),
+        )
+        .unwrap();
+        assert_eq!(c.general.db_file, base.join("db/rmpd.db"));
+        assert_eq!(c.general.state_file, "/abs/state");
+        assert_eq!(
+            c.network.unix_socket.as_deref(),
+            Some(base.join("sock").as_path())
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

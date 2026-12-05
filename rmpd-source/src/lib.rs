@@ -326,6 +326,7 @@ mod tests {
     /// Mock `MusicSource` for `sync_source` tests: `list_all` returns a fixed
     /// set of songs.
     struct MockSource {
+        name: &'static str,
         songs: Vec<Song>,
     }
 
@@ -335,7 +336,7 @@ mod tests {
             "mock"
         }
         fn name(&self) -> &str {
-            "mock"
+            self.name
         }
         async fn ping(&self) -> SourceResult<()> {
             Ok(())
@@ -384,6 +385,7 @@ mod tests {
         let db_path = db_path.to_str().expect("utf8 path").to_owned();
 
         let first = MockSource {
+            name: "mock",
             songs: vec![
                 make_song("mock/a/one.mp3"),
                 make_song("mock/a/two.mp3"),
@@ -394,6 +396,7 @@ mod tests {
         assert_eq!(count, 3);
 
         let second = MockSource {
+            name: "mock",
             songs: vec![make_song("mock/a/one.mp3")],
         };
         let count = sync_source(&second, &db_path).await.expect("second sync");
@@ -425,6 +428,7 @@ mod tests {
         let db_path = db_path.to_str().expect("utf8 path").to_owned();
 
         let tags = MockSource {
+            name: "mock",
             songs: vec![
                 make_song("mock/Artist/Album/s1.flac"),
                 make_song("mock/Artist/Album/s2.flac"),
@@ -433,6 +437,7 @@ mod tests {
         sync_source(&tags, &db_path).await.expect("tags sync");
 
         let folders = MockSource {
+            name: "mock",
             songs: vec![
                 make_song("mock/Rock/Live/s1.flac"),
                 make_song("mock/Rock/Live/s2.flac"),
@@ -465,6 +470,42 @@ mod tests {
         SourceRegistry {
             sources: vec![source],
         }
+    }
+
+    /// Registry with one `Full`-synced source named `home`.
+    fn make_full_registry_with_home() -> SourceRegistry {
+        SourceRegistry {
+            sources: vec![Box::new(MockSource {
+                name: "home",
+                songs: Vec::new(),
+            }) as Box<dyn MusicSource>],
+        }
+    }
+
+    /// Syncing a `filesystem` source must leave the local rows it reports
+    /// untouched: re-inserting them as remote rows would tag them
+    /// `source = 'file:home'` (so scan pruning ignores them) and the next
+    /// resync's `clear_source` would delete them.
+    #[tokio::test]
+    async fn sync_source_never_mirrors_filesystem_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let db_path = db_path.to_str().expect("utf8 path").to_owned();
+        {
+            let db = rmpd_library::Database::open(&db_path).expect("open db");
+            db.add_song(&make_song("Album/a.flac")).expect("add local");
+        }
+
+        let source = FilesystemSource {
+            name: "home".to_owned(),
+            music_dir: Utf8PathBuf::from(dir.path().to_str().expect("utf8 path")),
+            db_path: db_path.clone(),
+        };
+        assert_eq!(sync_source(&source, &db_path).await.expect("sync"), 0);
+
+        let db = rmpd_library::Database::open(&db_path).expect("reopen db");
+        let local = db.list_local_song_paths_under("").expect("list local");
+        assert_eq!(local, vec!["Album/a.flac".to_owned()]);
     }
 
     #[test]
@@ -571,7 +612,7 @@ mod tests {
         assert!(matches!(reg.lookup_on_demand("od/a").await, Some(Ok(None))));
         assert!(reg.lookup_on_demand("zzz/x").await.is_none());
         assert!(
-            make_registry_with_home()
+            make_full_registry_with_home()
                 .lookup_on_demand("home/x")
                 .await
                 .is_none()

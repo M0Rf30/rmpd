@@ -46,11 +46,12 @@ symphonia = { git = "https://github.com/M0Rf30/Symphonia", branch = "rmpd-next",
 symphonia-codec-opus = { git = "https://github.com/M0Rf30/Symphonia", branch = "rmpd-next", features = ["encoder", "ogg"] }
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "79275c2313da30e9f8b1ad8168385d091a2c9ada", default-features = false }
 # Shared playback core (decoder, DoP, conversion, crossfade, DSP, resampler)
-playcore = { git = "https://github.com/M0Rf30/playcore", tag = "v0.1.0" }
+playcore = { git = "https://github.com/M0Rf30/playcore", tag = "v0.2.0" }
 
 # Networking & Protocol
 reqwest = { version = "0.13", features = ["stream"] }
 winnow = "1.0"
+tokio-util = { version = "0.7", default-features = false, features = ["io"] }  # file streaming for the `http-api` integration
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }  # HTTP/WebSocket server (pure Rust; `http-api` integration)
 
 # Database & Storage

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::bounded_send::ChunkPool;
 /// DoP-specific audio output using integer samples
 /// DoP requires exact bit patterns, so we use I32 format instead of F32
 use crate::cpal_utils::CpalDeviceConfig;
@@ -45,10 +46,29 @@ fn send_bounded(
     }
 }
 
+/// Wait until the real-time callback has played `primer_frames` of priming
+/// silence, then zero the played-frame counter so the primer does not count
+/// as playback. Only valid before any song audio was written (nothing else
+/// can be counted then). Returns `false`, leaving the counter alone, when the
+/// primer was not fully consumed within `timeout`.
+fn settle_primer(control: &OutputControl, primer_frames: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while control.played_frames() < primer_frames {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    control.reset_played_frames();
+    true
+}
+
 pub struct DopOutput {
     device: Device,
     stream: Option<Stream>,
     sample_sender: Option<SyncSender<Chunk<i32>>>,
+    /// Spent chunk buffers coming back from the real-time callback.
+    pool: Option<ChunkPool<i32>>,
     config: StreamConfig,
     is_paused: bool,
     /// Shared, lock-free pause/flush state read directly by the real-time
@@ -71,6 +91,7 @@ impl DopOutput {
             device: device_config.device,
             stream: None,
             sample_sender: None,
+            pool: None,
             config: device_config.config,
             is_paused: false,
             control,
@@ -92,12 +113,13 @@ impl DopOutput {
         tracing::info!("requested channels: {}", self.config.channels);
 
         let (tx, rx) = sync_channel::<Chunk<i32>>(32);
+        let (recycle_tx, pool) = ChunkPool::new(32 + 2);
         let channels = self.config.channels as usize;
         let control = self.control.clone();
 
         let stream = match sample_format {
             SampleFormat::I32 | SampleFormat::I24 => {
-                let mut buf = SampleBuffer::new(rx, control, channels);
+                let mut buf = SampleBuffer::new(rx, control, channels).with_recycler(recycle_tx);
                 self.device
                     .build_output_stream(
                         self.config,
@@ -115,7 +137,7 @@ impl DopOutput {
             }
             _ => {
                 tracing::warn!("no I32 format available, using fallback conversion");
-                let mut buf = SampleBuffer::new(rx, control, channels);
+                let mut buf = SampleBuffer::new(rx, control, channels).with_recycler(recycle_tx);
                 self.device
                     .build_output_stream(
                         self.config,
@@ -140,6 +162,7 @@ impl DopOutput {
 
         self.stream = Some(stream);
         self.sample_sender = Some(tx.clone());
+        self.pool = Some(pool);
         self.is_paused = false;
 
         tracing::info!("DoP output started");
@@ -169,6 +192,8 @@ impl DopOutput {
 
         let generation = self.control.generation();
         let chunk_size = self.config.sample_rate as usize / 50 * self.config.channels as usize;
+        let channels = self.config.channels as usize;
+        let mut primer_sent_frames: u64 = 0;
         for chunk in primer_samples.chunks(chunk_size) {
             // Bounded wait so a stalled callback can't hang priming forever.
             if !matches!(
@@ -182,6 +207,17 @@ impl DopOutput {
                 tracing::warn!("DoP primer send stalled; continuing");
                 break;
             }
+            primer_sent_frames += (chunk.len() / channels.max(1)) as u64;
+        }
+
+        // The callback counts the primer's silence as played audio; take it
+        // back out so elapsed time and the end-of-song wait start at the song.
+        if !settle_primer(
+            &self.control,
+            primer_sent_frames,
+            Duration::from_millis(primer_duration_ms as u64 + 500),
+        ) {
+            tracing::warn!("DoP primer was not fully played; elapsed time may run ahead");
         }
 
         tracing::info!(
@@ -206,7 +242,12 @@ impl DopOutput {
         // to playback rate). If the output callback stalls (device xrun or
         // disconnect), don't block forever — drop this buffer so the playback
         // loop stays responsive to stop/seek and the device can be released.
-        let chunk = Chunk::new(self.control.generation(), samples.to_vec());
+        let chunk = Chunk::new(
+            self.control.generation(),
+            self.pool
+                .as_ref()
+                .map_or_else(|| samples.to_vec(), |p| p.filled(samples)),
+        );
         match send_bounded(sender, chunk, Duration::from_millis(500)) {
             SendOutcome::Sent => Ok(samples.len()),
             SendOutcome::TimedOut => Ok(0),
@@ -256,6 +297,7 @@ impl DopOutput {
             std::thread::sleep(std::time::Duration::from_millis(80));
         }
         self.sample_sender = None;
+        self.pool = None;
         self.is_paused = false;
         Ok(())
     }
@@ -268,5 +310,39 @@ impl DopOutput {
 impl Drop for DopOutput {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The primer's frames are consumed progressively by the callback; once
+    /// they are, the counter starts from zero, and later song frames count.
+    #[test]
+    fn primer_frames_do_not_count_as_played() {
+        let control = Arc::new(OutputControl::new());
+        let callback = {
+            let control = Arc::clone(&control);
+            std::thread::spawn(move || {
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    control.add_played_frames(control.generation(), 10);
+                }
+            })
+        };
+        assert!(settle_primer(&control, 100, Duration::from_secs(5)));
+        callback.join().unwrap();
+        assert_eq!(control.played_frames(), 0);
+        control.add_played_frames(control.generation(), 48);
+        assert_eq!(control.played_frames(), 48);
+    }
+
+    #[test]
+    fn unplayed_primer_is_left_counted() {
+        let control = OutputControl::new();
+        control.add_played_frames(control.generation(), 30);
+        assert!(!settle_primer(&control, 100, Duration::from_millis(30)));
+        assert_eq!(control.played_frames(), 30);
     }
 }

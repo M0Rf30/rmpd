@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
 use rmpd_core::error::{Result, RmpdError};
@@ -234,6 +235,22 @@ async fn handle_fs_event(
                 }
                 if !is_audio_file(path) {
                     prune_if_vanished_directory(path, music_dir, db, event_bus).await?;
+                    // A directory that appeared (created, or renamed/moved in) has
+                    // no per-file events for its contents: scan it, as MPD's inotify
+                    // schedules an update for the destination of a move.
+                    if matches!(
+                        event.kind,
+                        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+                    ) {
+                        rescan_appeared_directory(
+                            path,
+                            music_dir,
+                            db,
+                            event_bus,
+                            embedded_cue_as_directory,
+                        )
+                        .await?;
+                    }
                     continue;
                 }
 
@@ -261,14 +278,42 @@ async fn handle_fs_event(
                 debug!("file created/modified: {}", path_str);
 
                 // Extract metadata off the async runtime: file I/O and tag parsing block.
-                let path_buf = camino::Utf8PathBuf::from(path.to_string_lossy().to_string());
+                // Embedded-cue container tracks (see `crate::embedded_cue`) are only
+                // worth checking for FLAC files, mirroring the scanner's own gate; their
+                // sources come from the same probe as the tags, so the file opens once.
+                let abs_path = camino::Utf8PathBuf::from(path.to_string_lossy().to_string());
+                // Store the same music-dir-relative path the scanner uses, so
+                // get_song_by_path lookups (lsinfo/add/playlistinfo/stickers) find it.
+                let stored_path = camino::Utf8PathBuf::from(path_str.clone());
+                let wants_cue = embedded_cue_as_directory
+                    && Path::new(&path_str)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"));
                 let extraction = tokio::task::spawn_blocking(move || {
-                    MetadataExtractor::extract_from_file(&path_buf)
+                    let (mut song, cue_sources) = if wants_cue {
+                        let (song, sources) =
+                            MetadataExtractor::extract_with_cue_sources(&abs_path)?;
+                        (song, Some(sources))
+                    } else {
+                        (MetadataExtractor::extract_from_file(&abs_path)?, None)
+                    };
+                    song.path = stored_path;
+                    let container_tracks = cue_sources
+                        .and_then(|sources| {
+                            crate::embedded_cue::embedded_cue_tracks_from_sources(
+                                &abs_path,
+                                song.duration,
+                                &sources,
+                            )
+                        })
+                        .map(|tracks| crate::embedded_cue::build_container_tracks(&song, &tracks))
+                        .unwrap_or_default();
+                    Ok::<_, RmpdError>((song, container_tracks))
                 })
                 .await;
 
-                let mut song = match extraction {
-                    Ok(Ok(song)) => song,
+                let (song, container_tracks) = match extraction {
+                    Ok(Ok(extracted)) => extracted,
                     Ok(Err(e)) => {
                         // The file may have vanished between the `is_file` check
                         // above and the extraction: then it is a removal, not an
@@ -285,35 +330,6 @@ async fn handle_fs_event(
                         warn!("metadata extraction task panicked for {}: {}", path_str, e);
                         continue;
                     }
-                };
-
-                // Store the same music-dir-relative path the scanner uses, so
-                // get_song_by_path lookups (lsinfo/add/playlistinfo/stickers) find it.
-                song.path = camino::Utf8PathBuf::from(path_str.clone());
-
-                // Embedded-cue container tracks (see `crate::embedded_cue`): only
-                // worth checking FLAC files, mirroring the scanner's own gate.
-                let container_tracks = if embedded_cue_as_directory
-                    && Path::new(&path_str)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
-                {
-                    let abs_path = camino::Utf8PathBuf::from(path.to_string_lossy().to_string());
-                    let container_song = song.clone();
-                    tokio::task::spawn_blocking(move || {
-                        crate::embedded_cue::read_embedded_cue_tracks(
-                            &abs_path,
-                            container_song.duration,
-                        )
-                        .map(|tracks| {
-                            crate::embedded_cue::build_container_tracks(&container_song, &tracks)
-                        })
-                        .unwrap_or_default()
-                    })
-                    .await
-                    .unwrap_or_default()
-                } else {
-                    Vec::new()
                 };
 
                 // Database operations run synchronous rusqlite I/O; do them on a
@@ -437,6 +453,47 @@ async fn prune_if_vanished_directory(
 
     debug!("directory vanished, pruning rows under: {}", rel_str);
     remove_rows_under(db, event_bus, &rel_str).await
+}
+
+/// If `path` is an existing directory strictly below `music_dir` (and not
+/// hidden), scan that subtree so its audio files are added to the database.
+/// Handles a directory created with content already inside it and a directory
+/// moved/renamed into the library, neither of which yields per-file events.
+async fn rescan_appeared_directory(
+    path: &Path,
+    music_dir: &Path,
+    db: &Arc<Mutex<Database>>,
+    event_bus: &EventBus,
+    embedded_cue_as_directory: bool,
+) -> Result<()> {
+    let Ok(rel) = path.strip_prefix(music_dir) else {
+        return Ok(());
+    };
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        || !path.is_dir()
+    {
+        return Ok(());
+    }
+
+    debug!("directory appeared, scanning: {}", rel.display());
+    let db_for_task = Arc::clone(db);
+    let event_bus = event_bus.clone();
+    let music_dir = music_dir.to_path_buf();
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let scanner = crate::scanner::Scanner::new(event_bus, true)
+            .with_embedded_cue_as_directory(embedded_cue_as_directory);
+        let db_guard = db_for_task.blocking_lock();
+        scanner.scan_subtree(&db_guard, &music_dir, &path)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| RmpdError::Library(format!("scan task panicked: {e}")))??;
+
+    Ok(())
 }
 
 /// Delete every local row whose path is `rel` itself or starts with `rel/`,

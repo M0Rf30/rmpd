@@ -96,6 +96,15 @@ impl EventMapper {
         }
     }
 
+    /// Re-adopt `current` after bus events were dropped and return the
+    /// synthetic events that tell clients to refetch their view.
+    pub fn resync(&mut self, current: PlayerState) -> Vec<MopidyEvent> {
+        let old = std::mem::replace(&mut self.state, current);
+        // The position baseline is stale; avoid a spurious `seeked`.
+        self.last_position = None;
+        resync_events(old, current)
+    }
+
     /// Whether [`map`](Self::map) needs a fresh [`EventContext`] for `event`.
     #[must_use]
     pub fn needs_context(event: &Event) -> bool {
@@ -241,6 +250,20 @@ impl EventMapper {
     }
 }
 
+/// Synthetic events asking clients to refetch tracklist, options and playback
+/// state after some events were dropped.
+#[must_use]
+pub fn resync_events(old: PlayerState, new: PlayerState) -> Vec<MopidyEvent> {
+    vec![
+        MopidyEvent::new("tracklist_changed", json!({})),
+        MopidyEvent::new("options_changed", json!({})),
+        MopidyEvent::new(
+            "playback_state_changed",
+            json!({ "old_state": state_name(old), "new_state": state_name(new) }),
+        ),
+    ]
+}
+
 /// Fetch the player facts [`EventMapper::map`] needs for `event`.
 pub async fn context_for(player: &dyn PlayerHandle, event: &Event) -> EventContext {
     if !EventMapper::needs_context(event) {
@@ -259,7 +282,8 @@ pub async fn context_for(player: &dyn PlayerHandle, event: &Event) -> EventConte
 }
 
 /// Translate bus events until shutdown and broadcast the JSON messages.
-/// Lagging receivers skip ahead; a closed bus ends the loop.
+/// A lagging receiver skips ahead, resyncs the mapper with the player and
+/// tells clients to refetch; a closed bus ends the loop.
 pub async fn run_pump(
     mut events: broadcast::Receiver<Event>,
     player: Arc<dyn PlayerHandle>,
@@ -273,7 +297,13 @@ pub async fn run_pump(
             () = shutdown.cancelled() => return,
             received = events.recv() => match received {
                 Ok(event) => event,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let state = player.status().await.state;
+                    for mapped in mapper.resync(state) {
+                        let _ = out.send(Arc::from(mapped.to_json()));
+                    }
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
@@ -452,6 +482,54 @@ mod tests {
             PlayerState::Play
         )));
         assert!(!EventMapper::needs_context(&Event::VolumeChanged(1)));
+    }
+
+    #[test]
+    fn resync_adopts_state_and_signals_refetch() {
+        let mut m = EventMapper::new(PlayerState::Play);
+        let out = m.resync(PlayerState::Stop);
+        assert_eq!(
+            names(&out),
+            [
+                "tracklist_changed",
+                "options_changed",
+                "playback_state_changed"
+            ]
+        );
+        assert_eq!(out[2].data["old_state"], "playing");
+        assert_eq!(out[2].data["new_state"], "stopped");
+        // The mapper now treats Stop as current: no duplicate state event.
+        assert!(
+            m.map(&Event::PlayerStateChanged(PlayerState::Stop), &ctx(1, 0), 0)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_resyncs_after_lag() {
+        use crate::http_api::testutil::MockPlayer;
+        use rmpd_plugin::integration::shutdown_channel;
+
+        let player: Arc<dyn PlayerHandle> = Arc::new(MockPlayer::with_queue());
+        let (bus_tx, bus_rx) = broadcast::channel::<Event>(2);
+        let (out_tx, mut out_rx) = broadcast::channel::<Arc<str>>(16);
+        let (trigger, signal) = shutdown_channel();
+        // Overflow the bus before the pump starts reading.
+        for _ in 0..8 {
+            bus_tx.send(Event::QueueOptionsChanged).ok();
+        }
+        let task = tokio::spawn(run_pump(bus_rx, player, out_tx, signal));
+        let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(v["event"], "tracklist_changed");
+        trigger.trigger();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

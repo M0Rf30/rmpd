@@ -45,12 +45,29 @@ impl StateFile {
     /// Save current state to file. Returns `Ok(true)` if the file was
     /// actually rewritten, `Ok(false)` if the serialized content was
     /// identical to the last save and the write was skipped.
+    ///
+    /// Holds `status` and `queue` borrowed across the (blocking) write; a
+    /// caller that owns locks on them should [`Self::render`] under the
+    /// locks, drop them, then [`Self::save_rendered`].
     pub async fn save(
         &self,
         status: &PlayerStatus,
         queue: &Queue,
         disabled_outputs: &[String],
     ) -> Result<bool> {
+        self.save_rendered(self.render(status, queue, disabled_outputs))
+            .await
+    }
+
+    /// Serialize the state file content. Pure and non-blocking, so it can run
+    /// while the status and queue locks are held.
+    #[must_use]
+    pub fn render(
+        &self,
+        status: &PlayerStatus,
+        queue: &Queue,
+        disabled_outputs: &[String],
+    ) -> String {
         let mut content = String::new();
 
         // Volume (sw_volume for software volume)
@@ -121,6 +138,18 @@ impl StateFile {
         content.push_str("playlist_begin\n");
         for item in queue.items() {
             content.push_str(&format!("{}:{}\n", item.position, item.song.path));
+            // MPD's per-song state lines (queue_save.cxx / SongSave.cxx).
+            if item.priority != 0 {
+                content.push_str(&format!("{PRIO_LABEL}{}\n", item.priority));
+            }
+            if let Some((start, end)) = item.range {
+                // Whole milliseconds; an end of 0 means "no upper bound".
+                content.push_str(&format!(
+                    "{RANGE_LABEL}{}-{}\n",
+                    (start * 1000.0).round() as u64,
+                    (end * 1000.0).round() as u64
+                ));
+            }
         }
         content.push_str("playlist_end\n");
 
@@ -132,6 +161,12 @@ impl StateFile {
             }
         }
 
+        content
+    }
+
+    /// Write already-[`render`](Self::render)ed content. Returns `Ok(false)`
+    /// when it is identical to the last successful write.
+    pub async fn save_rendered(&self, content: String) -> Result<bool> {
         // Hold the lock across the whole check-and-write so saves are
         // serialized end-to-end: a periodic tick and a shutdown save
         // sharing this StateFile can never interleave their writes in
@@ -147,9 +182,26 @@ impl StateFile {
         let path = self.path.clone();
         let write_content = content.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
+            use std::io::Write;
             let temp_path = format!("{path}.tmp");
-            fs::write(&temp_path, write_content)?;
+            // fsync the data before the rename, and the directory after it,
+            // so a power loss cannot leave an empty or missing state file.
+            let mut file = fs::File::create(&temp_path)?;
+            file.write_all(write_content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
             fs::rename(&temp_path, &path)?;
+            #[cfg(unix)]
+            if let Some(dir) = Path::new(&path).parent() {
+                let dir = if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir
+                };
+                if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+                    debug!("could not fsync state directory {}: {e}", dir.display());
+                }
+            }
             Ok(())
         })
         .await
@@ -172,12 +224,10 @@ impl StateFile {
 
         let content = fs::read_to_string(path)?;
 
-        let mut state = SavedState {
-            replay_gain_mode: ReplayGainMode::Off,
-            ..Default::default()
-        };
+        let mut state = SavedState::default();
         let mut in_playlist = false;
-        let mut playlist_items = Vec::new();
+        let mut playlist_items: Vec<String> = Vec::new();
+        let mut playlist_meta: Vec<SavedItemMeta> = Vec::new();
 
         for line in content.lines() {
             let line = line.trim();
@@ -194,9 +244,25 @@ impl StateFile {
             }
 
             if in_playlist {
+                // Per-song attributes follow the item they belong to.
+                if let Some(value) = line.strip_prefix(PRIO_LABEL.trim_end()) {
+                    match (value.trim().parse::<u8>(), playlist_meta.last_mut()) {
+                        (Ok(prio), Some(meta)) => meta.priority = prio,
+                        _ => warn!("ignoring invalid Prio line in state file: {line:?}"),
+                    }
+                    continue;
+                }
+                if let Some(value) = line.strip_prefix(RANGE_LABEL.trim_end()) {
+                    match (parse_range_ms(value.trim()), playlist_meta.last_mut()) {
+                        (Some(range), Some(meta)) => meta.range = Some(range),
+                        _ => warn!("ignoring invalid Range line in state file: {line:?}"),
+                    }
+                    continue;
+                }
                 // Parse playlist item: "position:path"
                 if let Some((_pos_str, path)) = line.split_once(':') {
                     playlist_items.push(path.to_string());
+                    playlist_meta.push(SavedItemMeta::default());
                 }
             } else {
                 // Parse key: value pairs
@@ -206,10 +272,10 @@ impl StateFile {
 
                     match key {
                         "sw_volume" => {
-                            state.volume = value.parse().unwrap_or_else(|_| {
+                            state.volume = Some(value.parse().unwrap_or_else(|_| {
                                 warn!("invalid sw_volume value in state file: {value:?}");
                                 100
-                            });
+                            }));
                         }
                         "state" => {
                             state.state = match value {
@@ -270,7 +336,7 @@ impl StateFile {
                             });
                         }
                         "replay_gain_mode" => {
-                            state.replay_gain_mode = ReplayGainMode::parse_mode(value);
+                            state.replay_gain_mode = Some(ReplayGainMode::parse_mode(value));
                         }
                         "lastloadedplaylist" => {
                             state.last_loaded_playlist = value.to_string();
@@ -299,15 +365,41 @@ impl StateFile {
         }
 
         state.playlist_paths = playlist_items;
+        state.playlist_meta = playlist_meta;
         info!("state loaded from {}", self.path);
         Ok(Some(state))
     }
 }
 
+/// `Prio: N` line following a playlist entry (MPD's `PRIO_LABEL`).
+const PRIO_LABEL: &str = "Prio: ";
+/// `Range: START_MS-END_MS` line following a playlist entry (MPD's song
+/// state; an end of 0 means "no upper bound").
+const RANGE_LABEL: &str = "Range: ";
+
+/// Parse `START_MS-END_MS` into seconds.
+fn parse_range_ms(s: &str) -> Option<(f64, f64)> {
+    let (start, end) = s.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    Some((start as f64 / 1000.0, end as f64 / 1000.0))
+}
+
+/// Per-song state saved after each playlist entry.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SavedItemMeta {
+    /// Queue priority (0 when no `Prio:` line was saved).
+    pub priority: u8,
+    /// Playback range in seconds from a `rangeid`/CUE override.
+    pub range: Option<(f64, f64)>,
+}
+
 /// State loaded from file
 #[derive(Debug, Default)]
 pub struct SavedState {
-    pub volume: u8,
+    /// Software volume; `None` when the file has no `sw_volume` line (the
+    /// current volume is then left alone rather than muted).
+    pub volume: Option<u8>,
     pub state: Option<PlayerState>,
     pub current_position: Option<u32>,
     pub elapsed_seconds: Option<f64>,
@@ -318,8 +410,12 @@ pub struct SavedState {
     pub crossfade: u32,
     pub mixramp_db: f32,
     pub mixramp_delay: f32,
-    pub replay_gain_mode: ReplayGainMode,
+    /// `None` when the file has no `replay_gain_mode` line (the configured
+    /// mode then stays in effect).
+    pub replay_gain_mode: Option<ReplayGainMode>,
     pub playlist_paths: Vec<String>,
+    /// Priority and range of each entry of `playlist_paths` (same length).
+    pub playlist_meta: Vec<SavedItemMeta>,
     pub disabled_outputs: Vec<String>,
     /// Last stored playlist loaded via `load` before the state was saved
     /// (MPD's `lastloadedplaylist`); empty when none had been loaded.
@@ -378,7 +474,7 @@ mod tests {
         statefile.save(&status, &queue, &[]).await.unwrap();
 
         let loaded = statefile.load().unwrap().unwrap();
-        assert_eq!(loaded.volume, 75);
+        assert_eq!(loaded.volume, Some(75));
         assert_eq!(loaded.state, Some(PlayerState::Play));
         assert_eq!(loaded.current_position, Some(0));
         assert_eq!(loaded.elapsed_seconds, Some(42.0));
@@ -756,7 +852,7 @@ mod tests {
 
         let statefile = StateFile::new(state_path);
         let loaded = statefile.load().unwrap().unwrap();
-        assert_eq!(loaded.volume, 100); // Should default to 100
+        assert_eq!(loaded.volume, Some(100)); // Should default to 100
     }
 
     #[test]
@@ -771,7 +867,7 @@ mod tests {
 
         let statefile = StateFile::new(state_path);
         let loaded = statefile.load().unwrap().unwrap();
-        assert_eq!(loaded.volume, 80);
+        assert_eq!(loaded.volume, Some(80));
         assert_eq!(loaded.state, Some(PlayerState::Play));
     }
 
@@ -810,7 +906,7 @@ mod tests {
 
         let statefile = StateFile::new(state_path);
         let loaded = statefile.load().unwrap().unwrap();
-        assert_eq!(loaded.volume, 90);
+        assert_eq!(loaded.volume, Some(90));
         assert_eq!(loaded.state, Some(PlayerState::Play));
     }
 
@@ -859,7 +955,8 @@ mod tests {
 
         let statefile = StateFile::new(state_path);
         let loaded = statefile.load().unwrap().unwrap();
-        assert_eq!(loaded.volume, 0);
+        assert_eq!(loaded.volume, None);
+        assert_eq!(loaded.replay_gain_mode, None);
         assert_eq!(loaded.state, None);
         assert_eq!(loaded.current_position, None);
         assert_eq!(loaded.elapsed_seconds, None);
@@ -920,6 +1017,49 @@ mod tests {
         statefile.save(&status, &queue, &[]).await.unwrap();
         let loaded = statefile.load().unwrap().unwrap();
         assert!(loaded.disabled_outputs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_priority_and_range_round_trip() {
+        let temp_dir = TempDir::new().unwrap();
+        let state_path = temp_dir.path().join("state").to_str().unwrap().to_string();
+        let statefile = StateFile::new(state_path.clone());
+
+        let mut queue = Queue::new();
+        let a = queue.add(make_test_song("/music/a.mp3", 0));
+        let b = queue.add(make_test_song("/music/b.mp3", 1));
+        queue.add(make_test_song("http://radio.example/stream", 2));
+        queue.set_priority_ids(7, &[b]);
+        queue.set_range_by_id(a, Some((1.5, 3.25)));
+        queue.set_range_by_id(b, Some((10.0, 0.0)));
+
+        statefile
+            .save(&PlayerStatus::default(), &queue, &[])
+            .await
+            .unwrap();
+        let loaded = statefile.load().unwrap().unwrap();
+
+        // Attribute lines are not mistaken for playlist entries.
+        assert_eq!(loaded.playlist_paths.len(), 3);
+        assert_eq!(loaded.playlist_meta.len(), 3);
+        assert_eq!(loaded.playlist_meta[0].priority, 0);
+        assert_eq!(loaded.playlist_meta[0].range, Some((1.5, 3.25)));
+        assert_eq!(loaded.playlist_meta[1].priority, 7);
+        assert_eq!(loaded.playlist_meta[1].range, Some((10.0, 0.0)));
+        assert_eq!(loaded.playlist_meta[2], SavedItemMeta::default());
+    }
+
+    #[tokio::test]
+    async fn test_save_rendered_matches_save() {
+        let temp_dir = TempDir::new().unwrap();
+        let state_path = temp_dir.path().join("state").to_str().unwrap().to_string();
+        let statefile = StateFile::new(state_path.clone());
+        let queue = Queue::new();
+        let status = PlayerStatus::default();
+        let content = statefile.render(&status, &queue, &[]);
+        assert!(statefile.save_rendered(content.clone()).await.unwrap());
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), content);
+        assert!(!statefile.save(&status, &queue, &[]).await.unwrap());
     }
 }
 

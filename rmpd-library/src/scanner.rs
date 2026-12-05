@@ -238,6 +238,46 @@ impl Scanner {
         Ok(stats)
     }
 
+    /// Scan one subtree (or single file) of `music_dir`, as for MPD's `update <path>`.
+    ///
+    /// Only rows at or under `subtree` are added, refreshed or pruned; the rest of the
+    /// library is untouched. `subtree` must be `music_dir` itself or a path beneath it
+    /// (absolute, e.g. `music_dir.join(uri)`). A `subtree` that no longer exists is
+    /// not an error: its stale rows (and emptied directory rows) are pruned, which is
+    /// what a deleted or renamed directory needs. Emits the same
+    /// `DatabaseUpdateStarted`/`DatabaseUpdateFinished` events as `scan_directory`.
+    pub fn scan_subtree(
+        &self,
+        db: &Database,
+        music_dir: &Path,
+        subtree: &Path,
+    ) -> Result<ScanStats> {
+        let utf8_music_dir = Utf8PathBuf::try_from(music_dir.to_path_buf())
+            .map_err(|_| RmpdError::Library("Music directory path is not valid UTF-8".into()))?;
+        if !subtree.starts_with(music_dir) {
+            return Err(RmpdError::Library(format!(
+                "{} is outside the music directory",
+                subtree.display()
+            )));
+        }
+        let scanner = self.with_music_dir(utf8_music_dir);
+
+        if subtree.exists() {
+            return scanner.scan_directory(db, subtree);
+        }
+
+        // Vanished subtree: nothing to read, only stale rows to drop.
+        let utf8_subtree = Utf8PathBuf::try_from(subtree.to_path_buf())
+            .map_err(|_| RmpdError::Library("Path is not valid UTF-8".into()))?;
+        self.event_bus.emit(Event::DatabaseUpdateStarted);
+        let mut stats = ScanStats::default();
+        let prefix = scanner.make_relative_path(&utf8_subtree)?;
+        scanner.prune_missing(db, prefix.as_str(), &mut stats);
+        scanner.prune_empty_directories(db, &mut stats);
+        self.event_bus.emit(Event::DatabaseUpdateFinished);
+        Ok(stats)
+    }
+
     /// Delete local song rows at or under `prefix` whose file is no longer present on disk.
     ///
     /// `prefix` is the scanned subtree's database-relative path (`""` for a whole-library
@@ -419,44 +459,57 @@ impl Scanner {
         if let Ok(root_meta) = fs::metadata(path) {
             visited_dirs.insert((root_meta.dev(), root_meta.ino()));
         }
-        self.collect_audio_files(
-            db,
-            path,
-            &mut files_to_process,
-            stats,
-            &mut visited_dirs,
-            &[],
-        )?;
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                self.collect_file(db, path, &meta, &mut files_to_process, stats);
+            }
+            _ => self.collect_audio_files(
+                db,
+                path,
+                &mut files_to_process,
+                stats,
+                &mut visited_dirs,
+                &[],
+            )?,
+        }
 
         // Step 2: Extract metadata in parallel
         let extracted: Vec<ExtractedMetadata> = files_to_process
             .into_par_iter()
             .map(|file_info| {
-                match MetadataExtractor::extract_from_file(&file_info.absolute_path) {
-                    Ok(mut song) => {
+                // Embedded-cue container tracks: only worth checking FLAC files (the
+                // only format with an embedded-cue convention this fork supports — see
+                // `crate::embedded_cue`). The cue sources come from the same probe that
+                // reads the tags, so a FLAC is opened once.
+                let wants_cue = self.embedded_cue_as_directory
+                    && file_info
+                        .absolute_path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"));
+                let extraction = if wants_cue {
+                    MetadataExtractor::extract_with_cue_sources(&file_info.absolute_path)
+                        .map(|(song, sources)| (song, Some(sources)))
+                } else {
+                    MetadataExtractor::extract_from_file(&file_info.absolute_path)
+                        .map(|song| (song, None))
+                };
+                match extraction {
+                    Ok((mut song, cue_sources)) => {
                         // Replace absolute path with relative path for storage
                         song.path = file_info.relative_path.clone();
 
-                        // Embedded-cue container tracks: only worth checking FLAC
-                        // files (the only format with an embedded-cue convention
-                        // this fork supports — see `crate::embedded_cue`).
-                        let container_tracks = if self.embedded_cue_as_directory
-                            && file_info
-                                .absolute_path
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
-                        {
-                            crate::embedded_cue::read_embedded_cue_tracks(
-                                &file_info.absolute_path,
-                                song.duration,
-                            )
+                        let container_tracks = cue_sources
+                            .and_then(|sources| {
+                                crate::embedded_cue::embedded_cue_tracks_from_sources(
+                                    &file_info.absolute_path,
+                                    song.duration,
+                                    &sources,
+                                )
+                            })
                             .map(|tracks| {
                                 crate::embedded_cue::build_container_tracks(&song, &tracks)
                             })
-                            .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
+                            .unwrap_or_default();
 
                         ExtractedMetadata {
                             file_info,
@@ -662,88 +715,101 @@ impl Scanner {
                     stats.errors += 1;
                 }
             } else if metadata.is_file() {
-                // Convert to Utf8PathBuf
-                let utf8_path = match Utf8PathBuf::try_from(entry_path.clone()) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        warn!("skipping non-UTF8 path: {:?}", entry_path);
-                        stats.errors += 1;
-                        continue;
-                    }
-                };
-
-                // Check if this is a supported audio file
-                if !MetadataExtractor::is_supported_file(&utf8_path) {
-                    continue;
-                }
-
-                stats.scanned += 1;
-
-                // Emit progress every 100 files
-                if stats.scanned.is_multiple_of(100) {
-                    self.event_bus.emit(Event::DatabaseUpdateProgress {
-                        scanned: stats.scanned,
-                        total: 0, // Unknown total
-                    });
-                }
-
-                // Convert to relative path for database storage
-                let relative_path = match self.make_relative_path(&utf8_path) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!("failed to convert path to relative: {}", e);
-                        stats.errors += 1;
-                        continue;
-                    }
-                };
-
-                // Check if file already exists in database (using relative path)
-                let existing_song = match db.get_song_by_path(relative_path.as_str()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!("database error checking {}: {}", relative_path, e);
-                        stats.errors += 1;
-                        continue;
-                    }
-                };
-
-                let mtime = system_time_to_unix_secs(
-                    metadata
-                        .modified()
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                );
-                let file_size = metadata.size();
-
-                // Skip if file hasn't been modified (unless a forced rescan). A same/newer
-                // mtime with a changed size (e.g. `cp -p`, a backup restore, some taggers
-                // that preserve mtime) still counts as modified — mtime alone would miss it.
-                if !self.force_rescan
-                    && let Some(existing) = &existing_song
-                    && existing.last_modified >= mtime
-                {
-                    let size_changed = match db.get_song_size_by_path(relative_path.as_str()) {
-                        Ok(stored_size) => stored_size.is_some_and(|s| s != file_size),
-                        Err(e) => {
-                            warn!("database error checking size for {}: {}", relative_path, e);
-                            false
-                        }
-                    };
-                    if !size_changed {
-                        continue;
-                    }
-                }
-
-                // Add to files to process
-                files.push(FileInfo {
-                    absolute_path: utf8_path,
-                    relative_path,
-                    existing_song,
-                    file_size,
-                });
+                self.collect_file(db, &entry_path, &metadata, files, stats);
             }
         }
 
         Ok(())
+    }
+
+    /// Queue one regular file for (re)scanning: skips unsupported formats and
+    /// files the database already holds unchanged (unless a forced rescan).
+    fn collect_file(
+        &self,
+        db: &Database,
+        path: &Path,
+        metadata: &fs::Metadata,
+        files: &mut Vec<FileInfo>,
+        stats: &mut ScanStats,
+    ) {
+        // Convert to Utf8PathBuf
+        let utf8_path = match Utf8PathBuf::try_from(path.to_path_buf()) {
+            Ok(p) => p,
+            Err(_) => {
+                warn!("skipping non-UTF8 path: {:?}", path);
+                stats.errors += 1;
+                return;
+            }
+        };
+
+        // Check if this is a supported audio file
+        if !MetadataExtractor::is_supported_file(&utf8_path) {
+            return;
+        }
+
+        stats.scanned += 1;
+
+        // Emit progress every 100 files
+        if stats.scanned.is_multiple_of(100) {
+            self.event_bus.emit(Event::DatabaseUpdateProgress {
+                scanned: stats.scanned,
+                total: 0, // Unknown total
+            });
+        }
+
+        // Convert to relative path for database storage
+        let relative_path = match self.make_relative_path(&utf8_path) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("failed to convert path to relative: {}", e);
+                stats.errors += 1;
+                return;
+            }
+        };
+
+        // Check if file already exists in database (using relative path)
+        let existing_song = match db.get_song_by_path(relative_path.as_str()) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("database error checking {}: {}", relative_path, e);
+                stats.errors += 1;
+                return;
+            }
+        };
+
+        let mtime = system_time_to_unix_secs(
+            metadata
+                .modified()
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        );
+        let file_size = metadata.size();
+
+        // Skip if file hasn't been modified (unless a forced rescan). A same/newer
+        // mtime with a changed size (e.g. `cp -p`, a backup restore, some taggers
+        // that preserve mtime) still counts as modified — mtime alone would miss it.
+        if !self.force_rescan
+            && let Some(existing) = &existing_song
+            && existing.last_modified >= mtime
+        {
+            let size_changed = match db.get_song_size_by_path(relative_path.as_str()) {
+                Ok(stored_size) => stored_size.is_some_and(|s| s != file_size),
+                Err(e) => {
+                    warn!("database error checking size for {}: {}", relative_path, e);
+                    false
+                }
+            };
+            if !size_changed {
+                return;
+            }
+        }
+
+        // Add to files to process
+        files.push(FileInfo {
+            absolute_path: utf8_path,
+            relative_path,
+            existing_song,
+            file_size,
+        });
     }
 }
 

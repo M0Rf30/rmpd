@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::audio_output::{AudioOutput, PauseState};
+use crate::bounded_send::{ChunkPool, STALL_TIMEOUT, StreamError, new_stream_error, send_chunk};
 use crate::cpal_utils::CpalDeviceConfig;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
@@ -18,9 +19,17 @@ pub struct CpalOutput {
     device: Device,
     stream: Option<Stream>,
     sample_sender: Option<SyncSender<Chunk<f32>>>,
+    /// Spent chunk buffers coming back from the real-time callback.
+    pool: Option<ChunkPool<f32>>,
     config: StreamConfig,
     pause_state: PauseState,
     resampler: Option<StreamResampler>,
+    /// Channel count of the decoded stream; differs from `config.channels`
+    /// when the device only offers another layout (see [`remap_channels`]).
+    source_channels: usize,
+    /// Last error reported by the stream's error callback; a dead stream
+    /// fails `write` instead of letting it wait on a channel nobody drains.
+    stream_error: StreamError,
     /// Output buffer time in milliseconds; sizes the sync-channel depth.
     buffer_time_ms: u32,
     /// Shared, lock-free pause/flush/gain state. The real-time callback
@@ -80,14 +89,13 @@ impl CpalOutput {
                 format.channels as usize,
                 crate::audio_output::resampler_quality(quality),
             );
-            if rs.is_none() {
-                tracing::error!(
-                    "failed to build resampler {} -> {} Hz; audio may play at the wrong speed",
-                    format.sample_rate,
-                    device_rate
-                );
-            }
-            rs
+            // Playing without it would run at the wrong speed: fail the output.
+            Some(rs.ok_or_else(|| {
+                RmpdError::Player(format!(
+                    "failed to build resampler {} -> {} Hz",
+                    format.sample_rate, device_rate
+                ))
+            })?)
         } else {
             None
         };
@@ -96,9 +104,12 @@ impl CpalOutput {
             device: device_config.device,
             stream: None,
             sample_sender: None,
+            pool: None,
             config: device_config.config,
             pause_state: PauseState::new(),
             resampler,
+            source_channels: format.channels as usize,
+            stream_error: new_stream_error(),
             buffer_time_ms,
             control,
         })
@@ -126,9 +137,12 @@ impl CpalOutput {
             device: device_config.device,
             stream: None,
             sample_sender: None,
+            pool: None,
             config: device_config.config,
             pause_state: PauseState::new(),
             resampler: None,
+            source_channels: format.channels as usize,
+            stream_error: new_stream_error(),
             buffer_time_ms,
             control,
         })
@@ -145,9 +159,12 @@ impl CpalOutput {
             device: device_config.device,
             stream: None,
             sample_sender: None,
+            pool: None,
             config: device_config.config,
             pause_state: PauseState::new(),
             resampler: None,
+            source_channels: format.channels as usize,
+            stream_error: new_stream_error(),
             buffer_time_ms,
             control,
         })
@@ -181,13 +198,18 @@ impl CpalOutput {
             samples_needed.div_ceil(SAMPLES_PER_CHUNK).max(4) as usize
         };
         let (tx, rx) = sync_channel::<Chunk<f32>>(channel_depth);
+        // Queue plus the chunk in the callback's hands and one being built.
+        let (recycle_tx, pool) = ChunkPool::new(channel_depth + 2);
         let channels = self.config.channels as usize;
         let control = self.control.clone();
+        *self.stream_error.lock() = None;
+        let stream_error = self.stream_error.clone();
 
         let stream = match sample_format {
             SampleFormat::F32 => {
-                let mut buf = SampleBuffer::new(rx, control.clone(), channels);
-                let mut ramp = GainRamp::new(self.config.sample_rate, channels);
+                let mut buf =
+                    SampleBuffer::new(rx, control.clone(), channels).with_recycler(recycle_tx);
+                let mut ramp = GainRamp::new(self.config.sample_rate, channels, control.gain());
                 self.device
                     .build_output_stream(
                         self.config,
@@ -197,16 +219,18 @@ impl CpalOutput {
                                 *sample = ramp.apply(raw, control.gain());
                             }
                         },
-                        |err| {
+                        move |err| {
                             tracing::error!("pcm output error: {}", err);
+                            *stream_error.lock() = Some(err.to_string());
                         },
                         None,
                     )
                     .map_err(|e| RmpdError::Player(format!("Failed to build F32 stream: {e}")))?
             }
             SampleFormat::I16 => {
-                let mut buf = SampleBuffer::new(rx, control.clone(), channels);
-                let mut ramp = GainRamp::new(self.config.sample_rate, channels);
+                let mut buf =
+                    SampleBuffer::new(rx, control.clone(), channels).with_recycler(recycle_tx);
+                let mut ramp = GainRamp::new(self.config.sample_rate, channels, control.gain());
                 self.device
                     .build_output_stream(
                         self.config,
@@ -216,16 +240,18 @@ impl CpalOutput {
                                 *sample = convert::f32_to_i16(ramp.apply(raw, control.gain()));
                             }
                         },
-                        |err| {
+                        move |err| {
                             tracing::error!("pcm output error: {}", err);
+                            *stream_error.lock() = Some(err.to_string());
                         },
                         None,
                     )
                     .map_err(|e| RmpdError::Player(format!("Failed to build I16 stream: {e}")))?
             }
             SampleFormat::I32 => {
-                let mut buf = SampleBuffer::new(rx, control.clone(), channels);
-                let mut ramp = GainRamp::new(self.config.sample_rate, channels);
+                let mut buf =
+                    SampleBuffer::new(rx, control.clone(), channels).with_recycler(recycle_tx);
+                let mut ramp = GainRamp::new(self.config.sample_rate, channels, control.gain());
                 self.device
                     .build_output_stream(
                         self.config,
@@ -235,8 +261,9 @@ impl CpalOutput {
                                 *sample = convert::f32_to_i32(ramp.apply(raw, control.gain()));
                             }
                         },
-                        |err| {
+                        move |err| {
                             tracing::error!("pcm output error: {}", err);
+                            *stream_error.lock() = Some(err.to_string());
                         },
                         None,
                     )
@@ -255,6 +282,7 @@ impl CpalOutput {
 
         self.stream = Some(stream);
         self.sample_sender = Some(tx);
+        self.pool = Some(pool);
         self.pause_state.set_paused(false);
 
         tracing::info!(
@@ -273,10 +301,31 @@ impl CpalOutput {
         // flowing so post-seek/pre-fill audio decoded while paused is ready
         // the instant playback resumes (see `SampleBuffer::next_sample`).
 
-        // Resample to the device rate when required (bridges unsupported rates).
-        let out = match &mut self.resampler {
-            Some(rs) => rs.process(samples),
-            None => samples.to_vec(),
+        // Resample to the device rate when required (bridges unsupported
+        // rates), then map the decoded layout onto the device's when they
+        // differ. Only the plain pass-through builds its chunk from a recycled
+        // buffer; the others allocate theirs, so they still take (and free,
+        // here, off the audio thread) one spent buffer to keep the pool from
+        // filling up with buffers nothing reuses.
+        let device_channels = self.config.channels as usize;
+        let same_layout = self.source_channels == device_channels;
+        let resampled = self.resampler.as_mut().map(|rs| rs.process(samples));
+        let out = match (resampled, same_layout) {
+            (None, true) => match &self.pool {
+                Some(pool) => pool.filled(samples),
+                None => samples.to_vec(),
+            },
+            (resampled, _) => {
+                if let Some(pool) = &self.pool {
+                    drop(pool.take());
+                }
+                let input = resampled.as_deref().unwrap_or(samples);
+                if same_layout {
+                    resampled.unwrap_or_default()
+                } else {
+                    remap_channels(input, self.source_channels, device_channels)
+                }
+            }
         };
         let n = out.len();
 
@@ -284,9 +333,16 @@ impl CpalOutput {
             Some(sender) => {
                 if n > 0 {
                     let chunk = Chunk::new(self.control.generation(), out);
-                    sender.send(chunk).map_err(|_| {
-                        RmpdError::Player("Failed to send samples to output".to_owned())
-                    })?;
+                    // Stop-aware: a device that stopped draining must fail the
+                    // write, not hang the output worker (and with it `stop`).
+                    send_chunk(
+                        sender,
+                        chunk,
+                        &self.control,
+                        Some(&self.stream_error),
+                        STALL_TIMEOUT,
+                        "audio output",
+                    )?;
                 }
                 Ok(n)
             }
@@ -318,6 +374,7 @@ impl CpalOutput {
             drop(stream);
         }
         self.sample_sender = None;
+        self.pool = None;
         self.pause_state.set_paused(false);
         Ok(())
     }
@@ -325,6 +382,42 @@ impl CpalOutput {
     pub fn is_paused(&self) -> bool {
         self.pause_state.is_paused()
     }
+}
+
+/// Convert interleaved `input` of `from` channels to `to` channels.
+///
+/// Mono is replicated to every output channel; 5.1 (SMPTE order) folds to
+/// stereo with the ITU coefficients; anything else folds by averaging the
+/// input channels that map onto each output channel (`i % to`), and widens by
+/// copying the shared channels and leaving the extra ones silent.
+pub(crate) fn remap_channels(input: &[f32], from: usize, to: usize) -> Vec<f32> {
+    let from = from.max(1);
+    let to = to.max(1);
+    let frames = input.len() / from;
+    let mut out = Vec::with_capacity(frames * to);
+    for frame in input.chunks_exact(from) {
+        if from == 1 {
+            out.extend(std::iter::repeat_n(frame[0], to));
+        } else if from == 6 && to == 2 {
+            const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            let norm = 1.0 + 2.0 * K;
+            out.push((frame[0] + K * frame[2] + K * frame[4]) / norm);
+            out.push((frame[1] + K * frame[2] + K * frame[5]) / norm);
+        } else if from > to {
+            for o in 0..to {
+                let (sum, n) = frame
+                    .iter()
+                    .skip(o)
+                    .step_by(to)
+                    .fold((0.0f32, 0u32), |(s, n), &v| (s + v, n + 1));
+                out.push(sum / n as f32);
+            }
+        } else {
+            out.extend_from_slice(frame);
+            out.extend(std::iter::repeat_n(0.0, to - from));
+        }
+    }
+    out
 }
 
 impl Drop for CpalOutput {
@@ -358,10 +451,50 @@ impl AudioOutput for CpalOutput {
     fn is_paused(&self) -> bool {
         CpalOutput::is_paused(self)
     }
+    fn played_frame_rate(&self) -> Option<u32> {
+        // The callback counts frames of the (possibly resampled) device stream.
+        Some(self.config.sample_rate)
+    }
     fn self_managed(&self) -> bool {
         // The real-time callback (via SampleBuffer + GainRamp) owns
         // pause-hold, flush-generation dropping, and gain directly from
         // `control`; MultiOutput must forward chunks unconditionally.
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remap_channels;
+
+    #[test]
+    fn mono_is_replicated_to_every_device_channel() {
+        assert_eq!(
+            remap_channels(&[0.5, -0.5], 1, 2),
+            vec![0.5, 0.5, -0.5, -0.5]
+        );
+    }
+
+    #[test]
+    fn surround_folds_to_stereo_without_clipping() {
+        // L R C LFE Ls Rs at full scale in every channel: the fold must stay
+        // within [-1, 1] for the channels that feed each side.
+        let out = remap_channels(&[1.0; 6], 6, 2);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|&v| (v - 1.0).abs() < 1e-5), "{out:?}");
+        // Only the left channel set: right stays silent.
+        let out = remap_channels(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 6, 2);
+        assert!(out[0] > 0.0 && out[1] == 0.0, "{out:?}");
+    }
+
+    #[test]
+    fn generic_fold_and_widen_keep_frame_count() {
+        // 4 -> 2: averages channels 0,2 and 1,3.
+        assert_eq!(remap_channels(&[1.0, 0.0, 0.0, 1.0], 4, 2), vec![0.5, 0.5]);
+        // 2 -> 4: extra channels silent.
+        assert_eq!(
+            remap_channels(&[0.25, 0.75], 2, 4),
+            vec![0.25, 0.75, 0.0, 0.0]
+        );
     }
 }

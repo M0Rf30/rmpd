@@ -8,6 +8,61 @@
 
 use rmpd_core::config::HostPermission;
 use std::collections::HashSet;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Every tag type the server supports. Order and membership must match
+/// MPD's tag/Names.cxx table.
+pub const ALL_TAG_TYPES: &[&str] = &[
+    "Artist",
+    "ArtistSort",
+    "Album",
+    "AlbumSort",
+    "AlbumArtist",
+    "AlbumArtistSort",
+    "Title",
+    "TitleSort",
+    "Track",
+    "Name",
+    "Genre",
+    "Mood",
+    "Date",
+    "OriginalDate",
+    "Composer",
+    "ComposerSort",
+    "Performer",
+    "Conductor",
+    "Work",
+    "Movement",
+    "MovementNumber",
+    "ShowMovement",
+    "Ensemble",
+    "Location",
+    "Grouping",
+    "Comment",
+    "Disc",
+    "DiscSubtitle",
+    "Label",
+    "MUSICBRAINZ_ARTISTID",
+    "MUSICBRAINZ_ALBUMID",
+    "MUSICBRAINZ_ALBUMARTISTID",
+    "MUSICBRAINZ_TRACKID",
+    "MUSICBRAINZ_RELEASETRACKID",
+    "MUSICBRAINZ_WORKID",
+    "MUSICBRAINZ_RELEASEGROUPID",
+];
+
+/// Resolve a client-supplied tag name (any case) to its canonical spelling
+/// in [`ALL_TAG_TYPES`], like MPD's case-insensitive `tag_name_parse_i`.
+pub fn canonical_tag_type(name: &str) -> Option<&'static str> {
+    ALL_TAG_TYPES
+        .iter()
+        .copied()
+        .find(|t| t.eq_ignore_ascii_case(name))
+}
+
+/// Monotonic source of per-connection ids (see `ConnectionState::id`).
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Permission level constants matching MPD's permission system.
 pub const PERMISSION_NONE: u8 = 0;
@@ -54,22 +109,99 @@ pub fn permission_bits_from_names<S: AsRef<str>>(names: &[S]) -> u8 {
     bits
 }
 
+/// A parsed `host_permissions` entry: an IP literal, optionally with a CIDR
+/// prefix length (`192.168.1.0/24`, `fd00::/8`, `10.0.0.5`).
+///
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to IPv4 on
+/// both sides, so a dual-stack listener's IPv4 clients match IPv4 entries.
+/// Hostnames are not supported: a name would need a DNS lookup per
+/// connection, and trusting it would let whoever controls the reverse zone
+/// pick the permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMatcher {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl HostMatcher {
+    /// Parse a `host_permissions` entry. The error string names the problem
+    /// and is suitable for a config-validation message.
+    pub fn parse(entry: &str) -> Result<Self, String> {
+        let entry = entry.trim();
+        let (addr_str, prefix_str) = match entry.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (entry, None),
+        };
+        let addr_str = addr_str
+            .strip_prefix('[')
+            .and_then(|a| a.strip_suffix(']'))
+            .unwrap_or(addr_str);
+        let parsed: IpAddr = addr_str.parse().map_err(|_| {
+            format!("'{entry}' is not an IP address or CIDR range (hostnames are not supported)")
+        })?;
+        let mapped_v6 = matches!(parsed, IpAddr::V6(_)) && parsed.to_canonical().is_ipv4();
+        let network = parsed.to_canonical();
+        let max_prefix: u8 = if network.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix_str {
+            None => max_prefix,
+            Some(p) => {
+                let n: u8 = p
+                    .parse()
+                    .map_err(|_| format!("'{entry}' has an invalid prefix length '{p}'"))?;
+                // A prefix written against the IPv6 form of a mapped address
+                // covers 96 extra leading bits.
+                let n = if mapped_v6 {
+                    n.checked_sub(96).ok_or_else(|| {
+                        format!("'{entry}': prefix too short for an IPv4-mapped address")
+                    })?
+                } else {
+                    n
+                };
+                if n > max_prefix {
+                    return Err(format!("'{entry}' has a prefix length out of range"));
+                }
+                n
+            }
+        };
+        Ok(Self { network, prefix })
+    }
+
+    /// Whether `ip` falls inside this entry. IPv4-mapped IPv6 peers are
+    /// matched as IPv4.
+    pub fn matches(&self, ip: IpAddr) -> bool {
+        match (self.network, ip.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(peer)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u32::from(net) & mask == u32::from(peer) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(peer)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u128::from(net) & mask == u128::from(peer) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Resolve the pre-auth (no `password` command issued yet) permission bits
 /// for a newly accepted connection, in MPD's precedence order:
 ///
 /// 1. `local_permissions`, if the connection came in over the local Unix
 ///    domain socket (`is_local`).
-/// 2. A `host_permissions` entry whose `host` exactly matches the peer's
-///    address, for remote (TCP) connections. Only exact IP-literal matches
-///    are supported — no CIDR/subnet matching, since that would need a new
-///    dependency; see `HostPermission` in `rmpd_core::config`.
+/// 2. The first `host_permissions` entry containing the peer's address (see
+///    [`HostMatcher`]: IP literal or CIDR range), for remote (TCP)
+///    connections. Entries that don't parse never match.
 /// 3. `default_permissions`, if configured.
 /// 4. `PERMISSION_ALL` when no password is configured at all (rmpd's
 ///    historical "wide open" default); otherwise `PERMISSION_NONE`, forcing
 ///    the client to authenticate via `password`.
 pub fn resolve_initial_permissions(
     is_local: bool,
-    peer_host: Option<&str>,
+    peer_ip: Option<IpAddr>,
     local_permissions: Option<&[String]>,
     host_permissions: &[HostPermission],
     default_permissions: Option<&[String]>,
@@ -79,8 +211,10 @@ pub fn resolve_initial_permissions(
         return permission_bits_from_names(names);
     }
     if !is_local
-        && let Some(host) = peer_host
-        && let Some(entry) = host_permissions.iter().find(|h| h.host == host)
+        && let Some(ip) = peer_ip
+        && let Some(entry) = host_permissions
+            .iter()
+            .find(|h| HostMatcher::parse(&h.host).is_ok_and(|m| m.matches(ip)))
     {
         return permission_bits_from_names(&entry.permissions);
     }
@@ -103,6 +237,10 @@ pub fn resolve_initial_permissions(
 /// - Current partition (for multi-partition support)
 #[derive(Debug, Clone)]
 pub struct ConnectionState {
+    /// Process-unique id of this connection. Keys the connection's entry in
+    /// the `PartitionManager` client table.
+    pub id: u64,
+
     /// Set of enabled tag types for this connection
     /// None means all tags are enabled (default)
     /// Some(set) means only tags in the set are enabled
@@ -146,6 +284,7 @@ impl ConnectionState {
     /// starts in the "default" partition
     pub fn new() -> Self {
         Self {
+            id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             enabled_tags: None,                           // All tags enabled
             enabled_features: Some(HashSet::new()),       // No protocol features enabled by default
             enabled_normalizations: Some(HashSet::new()), // None enabled by default
@@ -177,11 +316,6 @@ impl ConnectionState {
     /// Check whether the connection holds at least `required` permission bits.
     pub fn has_permission(&self, required: u8) -> bool {
         required == PERMISSION_NONE || (self.permissions & required) != 0
-    }
-
-    /// Grant all permissions (called after successful password auth or when no password configured).
-    pub fn grant_all_permissions(&mut self) {
-        self.permissions = PERMISSION_ALL;
     }
 
     /// OR-in additional permission bits. For backwards compatibility with
@@ -290,34 +424,11 @@ impl ConnectionState {
     /// Get the default set of tag types
     fn default_tags() -> HashSet<String> {
         // MPD default = All tags EXCEPT Comment (see Settings.cxx: All & ~TAG_COMMENT)
-        let mut tags = HashSet::new();
-        tags.insert("Artist".to_string());
-        tags.insert("ArtistSort".to_string());
-        tags.insert("Album".to_string());
-        tags.insert("AlbumSort".to_string());
-        tags.insert("AlbumArtist".to_string());
-        tags.insert("AlbumArtistSort".to_string());
-        tags.insert("Title".to_string());
-        tags.insert("Track".to_string());
-        tags.insert("Name".to_string());
-        tags.insert("Genre".to_string());
-        tags.insert("Date".to_string());
-        tags.insert("OriginalDate".to_string());
-        tags.insert("Composer".to_string());
-        tags.insert("Performer".to_string());
-        tags.insert("Grouping".to_string());
-        // Comment is excluded by default (matches MPD's global_tag_mask)
-        tags.insert("Disc".to_string());
-        tags.insert("DiscSubtitle".to_string());
-        tags.insert("Label".to_string());
-        tags.insert("MUSICBRAINZ_ARTISTID".to_string());
-        tags.insert("MUSICBRAINZ_ALBUMID".to_string());
-        tags.insert("MUSICBRAINZ_ALBUMARTISTID".to_string());
-        tags.insert("MUSICBRAINZ_TRACKID".to_string());
-        tags.insert("MUSICBRAINZ_RELEASETRACKID".to_string());
-        tags.insert("MUSICBRAINZ_WORKID".to_string());
-        tags.insert("MUSICBRAINZ_RELEASEGROUPID".to_string());
-        tags
+        ALL_TAG_TYPES
+            .iter()
+            .filter(|t| **t != "Comment")
+            .map(|t| (*t).to_string())
+            .collect()
     }
 
     /// Enable all protocol features
@@ -553,7 +664,7 @@ mod tests {
         assert_eq!(
             resolve_initial_permissions(
                 false,
-                Some("10.0.0.5"),
+                Some("10.0.0.5".parse().unwrap()),
                 Some(local_perms.as_slice()),
                 &host_perms,
                 Some(default_perms.as_slice()),
@@ -567,7 +678,7 @@ mod tests {
         assert_eq!(
             resolve_initial_permissions(
                 false,
-                Some("10.0.0.9"),
+                Some("10.0.0.9".parse().unwrap()),
                 Some(local_perms.as_slice()),
                 &host_perms,
                 Some(default_perms.as_slice()),
@@ -589,5 +700,85 @@ mod tests {
             resolve_initial_permissions(false, None, None, &[], None, true),
             PERMISSION_NONE
         );
+    }
+
+    #[test]
+    fn test_host_matcher_cidr_and_literal() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let lan = HostMatcher::parse("192.168.1.0/24").unwrap();
+        assert!(lan.matches(ip("192.168.1.77")));
+        assert!(!lan.matches(ip("192.168.2.77")));
+        assert!(!lan.matches(ip("::1")));
+
+        let single = HostMatcher::parse("10.0.0.5").unwrap();
+        assert!(single.matches(ip("10.0.0.5")));
+        assert!(!single.matches(ip("10.0.0.6")));
+
+        let v6 = HostMatcher::parse("fd00::/8").unwrap();
+        assert!(v6.matches(ip("fd12:3456::1")));
+        assert!(!v6.matches(ip("fe80::1")));
+
+        let all = HostMatcher::parse("0.0.0.0/0").unwrap();
+        assert!(all.matches(ip("203.0.113.9")));
+    }
+
+    #[test]
+    fn test_host_matcher_ipv4_mapped_peer_matches_ipv4_entry() {
+        // A dual-stack `::` listener reports IPv4 clients as ::ffff:a.b.c.d.
+        let lan = HostMatcher::parse("192.168.1.0/24").unwrap();
+        assert!(lan.matches("::ffff:192.168.1.9".parse().unwrap()));
+        assert!(!lan.matches("::ffff:10.0.0.1".parse().unwrap()));
+
+        // A mapped entry matches plain IPv4 peers, with /96+n meaning /n.
+        let mapped = HostMatcher::parse("::ffff:192.168.1.0/120").unwrap();
+        assert!(mapped.matches("192.168.1.200".parse().unwrap()));
+        assert!(!mapped.matches("192.168.2.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_host_matcher_rejects_bad_entries() {
+        for bad in ["example.com", "192.168.1.0/33", "::1/129", "10.0.0.0/x", ""] {
+            assert!(HostMatcher::parse(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn test_resolve_initial_permissions_cidr_host_entry() {
+        let host_perms = vec![HostPermission {
+            host: "192.168.1.0/24".to_string(),
+            permissions: vec!["read".to_string()],
+        }];
+        let default_perms = vec!["admin".to_string()];
+        // The restricting CIDR entry applies to a mapped IPv4 peer too, so it
+        // can't be bypassed by the more permissive default.
+        assert_eq!(
+            resolve_initial_permissions(
+                false,
+                Some("::ffff:192.168.1.50".parse().unwrap()),
+                None,
+                &host_perms,
+                Some(default_perms.as_slice()),
+                false,
+            ),
+            PERMISSION_READ
+        );
+    }
+
+    #[test]
+    fn test_default_tags_cover_every_tag_but_comment() {
+        let mut state = ConnectionState::new();
+        state.disable_tags(vec!["Artist".to_string()]);
+        for tag in ALL_TAG_TYPES {
+            assert_eq!(
+                state.is_tag_enabled(tag),
+                *tag != "Comment" && *tag != "Artist",
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_connection_ids_are_unique() {
+        assert_ne!(ConnectionState::new().id, ConnectionState::new().id);
     }
 }

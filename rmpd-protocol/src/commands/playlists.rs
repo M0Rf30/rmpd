@@ -162,6 +162,46 @@ fn read_m3u_playlist(playlist_dir: &str, name: &str) -> Result<Vec<String>, Stri
     read_parsed_playlist(playlist_dir, name, "m3u")
 }
 
+/// Serialize `paths` as a plain `.m3u` body (one entry per line).
+fn m3u_content(paths: &[String]) -> String {
+    let mut content = paths.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    content
+}
+
+/// Replace `pl_path` with `paths` atomically: write a sibling temp file, then
+/// rename it over the target, so a crash never leaves a truncated playlist.
+fn write_m3u_atomic(pl_path: &Path, paths: &[String]) -> std::io::Result<()> {
+    let file_name = pl_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = pl_path.with_file_name(format!(".{file_name}.tmp"));
+    let result =
+        std::fs::write(&tmp, m3u_content(paths)).and_then(|()| std::fs::rename(&tmp, pl_path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Existing entries of the `.m3u` stored playlist at `pl_path` (empty when it
+/// does not exist yet). A playlist that exists but cannot be read is an error
+/// rather than "empty", so an edit never overwrites it with only the new entries.
+fn read_m3u_for_edit(
+    playlist_dir: &str,
+    name: &str,
+    pl_path: &Path,
+) -> Result<Vec<String>, String> {
+    if pl_path.exists() {
+        read_m3u_playlist(playlist_dir, name)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn read_cue_playlist(playlist_dir: &str, name: &str) -> Result<Vec<String>, String> {
     let cue_path = std::path::Path::new(playlist_dir).join(format!("{name}.cue"));
     let content = std::fs::read_to_string(&cue_path).map_err(|_| "No such playlist".to_string())?;
@@ -417,25 +457,16 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
     let result = tokio::task::spawn_blocking(move || {
         // For append mode, prepend existing paths
         let paths_to_write: Vec<String> = if matches!(mode, SaveMode::Append) {
-            let mut existing = read_m3u_playlist(&playlist_dir, &name_owned).unwrap_or_default();
+            let mut existing = read_m3u_for_edit(&playlist_dir, &name_owned, &pl_path)
+                .map_err(|e| format!("Error reading playlist: {e}"))?;
             existing.extend(new_paths);
             existing
         } else {
             new_paths
         };
 
-        // Write the .m3u file
-        let content = paths_to_write
-            .iter()
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let content = if content.is_empty() {
-            content
-        } else {
-            content + "\n"
-        };
-        std::fs::write(&pl_path, &content)
+        write_m3u_atomic(&pl_path, &paths_to_write)
+            .map_err(|e| format!("Error writing playlist: {e}"))
     })
     .await;
 
@@ -444,12 +475,7 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
             notify_stored_playlist(state);
             ResponseBuilder::new().ok()
         }
-        Ok(Err(e)) => ResponseBuilder::error(
-            ACK_ERROR_SYS,
-            0,
-            "save",
-            &format!("Error writing playlist: {e}"),
-        ),
+        Ok(Err(msg)) => ResponseBuilder::error(ACK_ERROR_SYS, 0, "save", &msg),
         Err(_) => internal_error("save"),
     }
 }
@@ -616,8 +642,9 @@ pub async fn handle_load_command(
                 found
                     .or_else(|| on_demand.get(path.as_str()).cloned())
                     .or_else(|| {
-                        is_on_demand_path(&state_clone.sources, path)
-                            .then(|| crate::helpers::create_stream_song(path))
+                        (is_on_demand_path(&state_clone.sources, path)
+                            || crate::helpers::is_stream_uri(path))
+                        .then(|| crate::helpers::create_stream_song(path))
                     })
             })
             .collect();
@@ -720,13 +747,16 @@ fn read_embedded_cue_flac_tracks(
     music_dir: Option<&str>,
     name: &str,
 ) -> Result<Vec<(rmpd_core::song::Song, (f64, f64))>, String> {
-    let file_path = Path::new(name);
-    let resolved = if file_path.is_absolute() {
-        file_path.to_path_buf()
-    } else {
-        let dir = music_dir.ok_or_else(|| "No such playlist".to_string())?;
-        Path::new(dir).join(file_path)
-    };
+    // Confined to `music_directory`: an absolute name is accepted only when
+    // it lies inside it, and `..` or symlink escapes are rejected.
+    let dir = music_dir.ok_or_else(|| "No such playlist".to_string())?;
+    let rel = Path::new(name)
+        .strip_prefix(dir)
+        .ok()
+        .and_then(|p| p.to_str())
+        .unwrap_or(name);
+    let resolved = super::database::resolve_safe_music_path(dir, rel)
+        .map_err(|()| "No such playlist".to_string())?;
     if !resolved.is_file() {
         return Err("No such playlist".to_string());
     }
@@ -837,10 +867,16 @@ pub async fn handle_searchaddpl_command(
             }
         };
         let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
-        let mut paths = if pl_path.exists() {
-            read_m3u_playlist(&playlist_dir, &name).unwrap_or_default()
-        } else {
-            vec![]
+        let mut paths = match read_m3u_for_edit(&playlist_dir, &name, &pl_path) {
+            Ok(p) => p,
+            Err(e) => {
+                return ResponseBuilder::error(
+                    ACK_ERROR_SYS,
+                    0,
+                    "searchaddpl",
+                    &format!("Error reading playlist: {e}"),
+                );
+            }
         };
 
         if let Some(pos) = position
@@ -857,17 +893,7 @@ pub async fn handle_searchaddpl_command(
             paths.extend(new_paths);
         }
 
-        let content = paths
-            .iter()
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let content = if content.is_empty() {
-            content
-        } else {
-            content + "\n"
-        };
-        match std::fs::write(&pl_path, &content) {
+        match write_m3u_atomic(&pl_path, &paths) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()
@@ -1124,10 +1150,16 @@ pub async fn handle_playlistadd_command(
         };
 
         let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
-        let mut paths = if pl_path.exists() {
-            read_m3u_playlist(&playlist_dir, &name).unwrap_or_default()
-        } else {
-            vec![]
+        let mut paths = match read_m3u_for_edit(&playlist_dir, &name, &pl_path) {
+            Ok(p) => p,
+            Err(e) => {
+                return ResponseBuilder::error(
+                    ACK_ERROR_SYS,
+                    0,
+                    "playlistadd",
+                    &format!("Error reading playlist: {e}"),
+                );
+            }
         };
 
         // Bound-check POSITION against the playlist's current size ahead of
@@ -1147,6 +1179,10 @@ pub async fn handle_playlistadd_command(
         // Look up songs matching the URI in the database (song or directory prefix)
         let songs = if let Some(songs) = on_demand_songs {
             songs
+        } else if crate::helpers::is_stream_uri(&uri) {
+            // A network stream (radio) is not in the database: store the URL
+            // itself, as `add` queues it.
+            vec![crate::helpers::create_stream_song(&uri)]
         } else {
             match db.find_songs_by_prefix(&uri) {
                 Ok(s) if !s.is_empty() => s,
@@ -1175,17 +1211,7 @@ pub async fn handle_playlistadd_command(
             paths.extend(new_paths);
         }
 
-        let content = paths
-            .iter()
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let content = if content.is_empty() {
-            content
-        } else {
-            content + "\n"
-        };
-        match std::fs::write(&pl_path, &content) {
+        match write_m3u_atomic(&pl_path, &paths) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()
@@ -1228,7 +1254,7 @@ pub async fn handle_playlistclear_command(state: &AppState, name: &str) -> Strin
                 "No such playlist",
             );
         }
-        match std::fs::write(&pl_path, "") {
+        match write_m3u_atomic(&pl_path, &[]) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()
@@ -1287,18 +1313,8 @@ pub async fn handle_playlistdelete_command(
         }
         let end = (end as usize).min(paths.len());
         paths.drain(start..end);
-        let content = paths
-            .iter()
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let content = if content.is_empty() {
-            content
-        } else {
-            content + "\n"
-        };
         let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
-        match std::fs::write(&pl_path, &content) {
+        match write_m3u_atomic(&pl_path, &paths) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()
@@ -1380,18 +1396,8 @@ pub async fn handle_playlistmove_command(
         }
         let moved: Vec<String> = paths.drain(start..end).collect();
         paths.splice(to..to, moved);
-        let content = paths
-            .iter()
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let content = if content.is_empty() {
-            content
-        } else {
-            content + "\n"
-        };
         let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
-        match std::fs::write(&pl_path, &content) {
+        match write_m3u_atomic(&pl_path, &paths) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()

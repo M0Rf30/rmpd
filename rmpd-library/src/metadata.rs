@@ -21,7 +21,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatId, FormatReader, MediaInfo, Track, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{
-    Metadata, MetadataOptions, MetadataRevision, RawValue, StandardTag, Tag, Visual,
+    ChapterGroup, Metadata, MetadataOptions, MetadataRevision, RawValue, StandardTag, Tag, Visual,
 };
 use symphonia::core::units::Duration as SymDuration;
 
@@ -87,6 +87,20 @@ struct Probed {
     channels: Option<u8>,
     bit_depth: Option<u8>,
     bitrate: Option<u32>,
+    /// The container's chapter tree; only collected when the caller asks for it (it carries
+    /// FLAC's binary `CUESHEET` block).
+    chapters: Option<ChapterGroup>,
+}
+
+/// Embedded cue-sheet sources read from the same probe pass as a song's tags (see
+/// `MetadataExtractor::extract_with_cue_sources`), so a FLAC is opened once per scan rather
+/// than once per source.
+#[derive(Debug, Clone, Default)]
+pub struct CueSources {
+    /// The `CUESHEET` Vorbis comment (raw cue-sheet text), when present and non-blank.
+    pub cuesheet: Option<String>,
+    /// The container's chapters, which hold FLAC's binary `CUESHEET` metadata block.
+    pub chapters: Option<ChapterGroup>,
 }
 
 /// Open `path` once, probe it with `symphonia`, and collect everything callers need: the
@@ -95,6 +109,15 @@ struct Probed {
 /// by `extract_from_file`, `extract_artwork_from_file`, and `read_raw_comments` so none of
 /// them re-open or re-probe the file.
 fn probe_file(path: &Utf8PathBuf, want_visuals: bool) -> Result<Probed> {
+    probe_file_with_chapters(path, want_visuals, false)
+}
+
+/// `probe_file`, additionally collecting the container's chapter tree when `want_chapters`.
+fn probe_file_with_chapters(
+    path: &Utf8PathBuf,
+    want_visuals: bool,
+    want_chapters: bool,
+) -> Result<Probed> {
     let file = fs::File::open(path.as_str())
         .map_err(|e| RmpdError::Library(format!("Failed to open file: {e}")))?;
     let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -179,6 +202,11 @@ fn probe_file(path: &Utf8PathBuf, want_visuals: bool) -> Result<Probed> {
 
     let (tags, visuals, visual_bytes) =
         drain_metadata(&mut reader.metadata(), want_visuals, track_id);
+    let chapters = if want_chapters {
+        reader.chapters().cloned()
+    } else {
+        None
+    };
 
     // AAC's container-declared format can differ from what the decoder outputs:
     // HE-AAC (SBR) doubles the core rate and HE-AAC v2 (PS) turns a mono core into
@@ -209,6 +237,7 @@ fn probe_file(path: &Utf8PathBuf, want_visuals: bool) -> Result<Probed> {
         channels,
         bit_depth,
         bitrate,
+        chapters,
     })
 }
 
@@ -567,12 +596,32 @@ pub struct MetadataExtractor;
 
 impl MetadataExtractor {
     pub fn extract_from_file(path: &Utf8PathBuf) -> Result<Song> {
+        Ok(Self::extract_probed(path, false)?.0)
+    }
+
+    /// `extract_from_file`, plus the embedded cue-sheet sources (`CUESHEET` comment and
+    /// chapters) taken from the very same probe, for callers that go on to build
+    /// embedded-cue virtual tracks.
+    pub fn extract_with_cue_sources(path: &Utf8PathBuf) -> Result<(Song, CueSources)> {
+        let (song, probed) = Self::extract_probed(path, true)?;
+        Ok((song, cue_sources_from_probed(path, probed)))
+    }
+
+    /// Embedded cue-sheet sources of `path` alone (one probe, no `Song` built).
+    pub fn read_cue_sources(path: &Utf8PathBuf) -> Result<CueSources> {
+        Ok(cue_sources_from_probed(
+            path,
+            probe_file_with_chapters(path, false, true)?,
+        ))
+    }
+
+    fn extract_probed(path: &Utf8PathBuf, want_chapters: bool) -> Result<(Song, Probed)> {
         let metadata = fs::metadata(path.as_str())
             .map_err(|e| RmpdError::Library(format!("Failed to read file metadata: {e}")))?;
 
         let mtime = system_time_to_unix_secs(metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH));
 
-        let probed = probe_file(path, false)?;
+        let probed = probe_file_with_chapters(path, false, want_chapters)?;
 
         tracing::debug!("extracting metadata from: {}", path);
         let mut tags: Vec<(Cow<'static, str>, String)> = Vec::new();
@@ -684,7 +733,7 @@ impl MetadataExtractor {
         let (rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak) =
             replay_gain(&probed.tags);
 
-        Ok(Song {
+        let song = Song {
             id: 0,
             path: path.clone(),
             duration: probed.duration,
@@ -705,7 +754,8 @@ impl MetadataExtractor {
             last_modified: mtime,
             range: None,
             tags,
-        })
+        };
+        Ok((song, probed))
     }
 
     pub fn extract_artwork_from_file(path: &Utf8PathBuf) -> Result<Vec<Artwork>> {
@@ -731,76 +781,93 @@ impl MetadataExtractor {
     /// Used by the `readcomments` MPD command.
     pub fn read_raw_comments(path: &Utf8PathBuf) -> Result<Vec<(String, String)>> {
         let probed = probe_file(path, false)?;
-        let ext = path
-            .extension()
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-
-        let mut pairs = Vec::new();
-        // Adjacent tags with an identical raw key/value pair but a DIFFERENT `StandardTag`
-        // come from symphonia splitting one physical raw tag (e.g. "3/12") into two `Tag`s,
-        // one per standard tag (track number and track total): collapse those back into a
-        // single raw-comment entry. Genuinely repeated, identical comment lines (same key,
-        // same value, same std shape) are kept, matching MPD printing every line.
-        let mut last: Option<(String, String, Option<StandardTag>)> = None;
-
-        for tag in &probed.tags {
-            let candidate: Option<(String, String)> = match ext.as_str() {
-                "mp3" => {
-                    if tag.raw.key != "TXXX" {
-                        None
-                    } else {
-                        tag.raw
-                            .sub_fields
-                            .as_ref()
-                            .and_then(|subs| subs.iter().find(|f| f.field == "DESCRIPTION"))
-                            .and_then(|desc| match &desc.value {
-                                RawValue::String(s) if !s.is_empty() => Some(s.to_string()),
-                                _ => None,
-                            })
-                            .and_then(|key| {
-                                raw_value_to_comment_string(&tag.raw.value).map(|v| (key, v))
-                            })
-                    }
-                }
-                "m4a" | "aac" => {
-                    // trkn/disk emit a "number" tag and a "total" tag sharing one raw key with
-                    // different values; only the number half should surface as a raw comment.
-                    if matches!(
-                        tag.std,
-                        Some(StandardTag::TrackTotal(_)) | Some(StandardTag::DiscTotal(_))
-                    ) {
-                        None
-                    } else {
-                        let key = if let Some((_, name)) = tag.raw.key.rsplit_once(':') {
-                            Some(name.to_string())
-                        } else {
-                            fourcc_to_key(&tag.raw.key).map(str::to_string)
-                        };
-                        key.and_then(|k| {
-                            raw_value_to_comment_string(&tag.raw.value).map(|v| (k, v))
-                        })
-                    }
-                }
-                _ => raw_value_to_comment_string(&tag.raw.value).map(|v| (tag.raw.key.clone(), v)),
-            };
-
-            match candidate {
-                Some(pair) => {
-                    let collapse = last.as_ref().is_some_and(|(k, v, prev_std)| {
-                        *k == pair.0 && *v == pair.1 && !same_std_shape(prev_std, &tag.std)
-                    });
-                    if !collapse {
-                        pairs.push(pair.clone());
-                    }
-                    last = Some((pair.0, pair.1, tag.std.clone()));
-                }
-                None => last = None,
-            }
-        }
-
-        Ok(pairs)
+        Ok(raw_comments_from_tags(path, &probed.tags))
     }
+}
+
+/// Pick the cue-sheet sources out of a probe that collected chapters.
+fn cue_sources_from_probed(path: &Utf8PathBuf, probed: Probed) -> CueSources {
+    let cuesheet = raw_comments_from_tags(path, &probed.tags)
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cuesheet"))
+        .map(|(_, v)| v)
+        .filter(|v| !v.trim().is_empty());
+    CueSources {
+        cuesheet,
+        chapters: probed.chapters,
+    }
+}
+
+/// Raw format-specific comment pairs of `path`'s probed `tags` (see
+/// `MetadataExtractor::read_raw_comments`).
+fn raw_comments_from_tags(path: &Utf8PathBuf, tags: &[Tag]) -> Vec<(String, String)> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_lowercase())
+        .unwrap_or_default();
+
+    let mut pairs = Vec::new();
+    // Adjacent tags with an identical raw key/value pair but a DIFFERENT `StandardTag`
+    // come from symphonia splitting one physical raw tag (e.g. "3/12") into two `Tag`s,
+    // one per standard tag (track number and track total): collapse those back into a
+    // single raw-comment entry. Genuinely repeated, identical comment lines (same key,
+    // same value, same std shape) are kept, matching MPD printing every line.
+    let mut last: Option<(String, String, Option<StandardTag>)> = None;
+
+    for tag in tags {
+        let candidate: Option<(String, String)> = match ext.as_str() {
+            "mp3" => {
+                if tag.raw.key != "TXXX" {
+                    None
+                } else {
+                    tag.raw
+                        .sub_fields
+                        .as_ref()
+                        .and_then(|subs| subs.iter().find(|f| f.field == "DESCRIPTION"))
+                        .and_then(|desc| match &desc.value {
+                            RawValue::String(s) if !s.is_empty() => Some(s.to_string()),
+                            _ => None,
+                        })
+                        .and_then(|key| {
+                            raw_value_to_comment_string(&tag.raw.value).map(|v| (key, v))
+                        })
+                }
+            }
+            "m4a" | "aac" => {
+                // trkn/disk emit a "number" tag and a "total" tag sharing one raw key with
+                // different values; only the number half should surface as a raw comment.
+                if matches!(
+                    tag.std,
+                    Some(StandardTag::TrackTotal(_)) | Some(StandardTag::DiscTotal(_))
+                ) {
+                    None
+                } else {
+                    let key = if let Some((_, name)) = tag.raw.key.rsplit_once(':') {
+                        Some(name.to_string())
+                    } else {
+                        fourcc_to_key(&tag.raw.key).map(str::to_string)
+                    };
+                    key.and_then(|k| raw_value_to_comment_string(&tag.raw.value).map(|v| (k, v)))
+                }
+            }
+            _ => raw_value_to_comment_string(&tag.raw.value).map(|v| (tag.raw.key.clone(), v)),
+        };
+
+        match candidate {
+            Some(pair) => {
+                let collapse = last.as_ref().is_some_and(|(k, v, prev_std)| {
+                    *k == pair.0 && *v == pair.1 && !same_std_shape(prev_std, &tag.std)
+                });
+                if !collapse {
+                    pairs.push(pair.clone());
+                }
+                last = Some((pair.0, pair.1, tag.std.clone()));
+            }
+            None => last = None,
+        }
+    }
+
+    pairs
 }
 
 #[cfg(test)]

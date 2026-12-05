@@ -3,6 +3,7 @@
 
 // Audio player engine
 pub mod audio_output;
+mod bounded_send;
 pub mod cpal_utils;
 pub mod decoder;
 pub mod dop_output;

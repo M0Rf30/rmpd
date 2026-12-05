@@ -296,27 +296,35 @@ impl PlaylistParser for AsxParser {
 
     fn parse(&self, _base_uri: &str, content: &str) -> Vec<PlaylistEntry> {
         let mut out = Vec::new();
-        let mut remaining = content;
-        while let Some(pos) = remaining.to_ascii_lowercase().find("<ref ") {
-            let chunk = &remaining[pos..];
-            if let Some(href_pos) = chunk.to_ascii_lowercase().find("href=") {
-                let after_href = &chunk[href_pos + 5..];
-                let trimmed = after_href.trim_start_matches(|c: char| c.is_ascii_whitespace());
-                let (quote, rest) = if let Some(s) = trimmed.strip_prefix('"') {
-                    ('"', s)
-                } else if let Some(s) = trimmed.strip_prefix('\'') {
-                    ('\'', s)
-                } else {
-                    remaining = &remaining[pos + 5..];
-                    continue;
-                };
-                if let Some(end) = rest.find(quote) {
-                    out.push(PlaylistEntry::bare(strip_file_uri_prefix(
-                        &decode_xml_entities(&rest[..end]),
-                    )));
-                }
+        // ASCII lowercasing keeps every byte offset, so positions found in
+        // `lower` index `content` directly; one pass keeps parsing linear
+        // however many `<ref` tags a hostile playlist carries.
+        let lower = content.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find("<ref ") {
+            let pos = from + rel;
+            // A tag runs to the next `<`; its `href` must be inside it.
+            let tag_end = lower[pos + 1..]
+                .find('<')
+                .map_or(lower.len(), |i| pos + 1 + i);
+            from = tag_end;
+            let Some(href_pos) = lower[pos..tag_end].find("href=") else {
+                continue;
+            };
+            let after_href = &content[pos + href_pos + 5..tag_end];
+            let trimmed = after_href.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let (quote, rest) = if let Some(s) = trimmed.strip_prefix('"') {
+                ('"', s)
+            } else if let Some(s) = trimmed.strip_prefix('\'') {
+                ('\'', s)
+            } else {
+                continue;
+            };
+            if let Some(end) = rest.find(quote) {
+                out.push(PlaylistEntry::bare(strip_file_uri_prefix(
+                    &decode_xml_entities(&rest[..end]),
+                )));
             }
-            remaining = &remaining[pos + 5..];
         }
         out
     }
@@ -392,6 +400,22 @@ mod tests {
         );
         let uris: Vec<_> = e.iter().map(|x| x.uri.as_str()).collect();
         assert_eq!(uris, ["http://h/a", "b.mp3"]);
+    }
+
+    #[test]
+    fn asx_ref_without_href_does_not_borrow_the_next_ones() {
+        let e = AsxParser.parse("", r#"<ref title="x"/><ref href="http://h/a"/>"#);
+        let uris: Vec<_> = e.iter().map(|x| x.uri.as_str()).collect();
+        assert_eq!(uris, ["http://h/a"]);
+    }
+
+    #[test]
+    fn asx_many_refs_parse_in_linear_time() {
+        let content = r#"<ref href="http://h/a"/>"#.repeat(100_000);
+        let start = std::time::Instant::now();
+        let e = AsxParser.parse("", &content);
+        assert_eq!(e.len(), 100_000);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

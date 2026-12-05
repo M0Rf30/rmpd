@@ -34,6 +34,10 @@ pub(crate) struct Pacer {
 }
 
 impl Pacer {
+    /// How far the playback position may trail the wall clock before the
+    /// pacer re-anchors itself.
+    const MAX_LAG: Duration = Duration::from_millis(500);
+
     pub(crate) fn new(format: AudioFormat) -> Self {
         Self {
             frames_per_second: f64::from(format.sample_rate.max(1)),
@@ -48,8 +52,16 @@ impl Pacer {
         let start = *self.started.get_or_insert_with(Instant::now);
         self.frames += (samples / self.channels) as u64;
         let target = Duration::from_secs_f64(self.frames as f64 / self.frames_per_second);
-        if let Some(remaining) = target.checked_sub(start.elapsed()) {
-            std::thread::sleep(remaining);
+        let elapsed = start.elapsed();
+        match target.checked_sub(elapsed) {
+            Some(remaining) => std::thread::sleep(remaining),
+            // Far behind the wall clock (nothing arrived for a while, e.g. a
+            // flush dropped the queued audio): re-anchor instead of letting
+            // the next stretch of audio burst through unpaced.
+            None if elapsed - target > Self::MAX_LAG => {
+                self.started = Instant::now().checked_sub(target);
+            }
+            None => {}
         }
     }
 
@@ -160,6 +172,26 @@ mod tests {
     /// real-time budget: without resync (PLAY-09), `add` after a pause would
     /// see almost no `remaining` time and race ahead instead of pacing
     /// normally.
+    #[test]
+    fn pacer_reanchors_after_a_long_gap_instead_of_bursting() {
+        let format = AudioFormat {
+            sample_rate: 1000,
+            channels: 1,
+            bits_per_sample: 16,
+        };
+        let mut pacer = Pacer::new(format);
+        pacer.add(1);
+        // Nothing written for well over MAX_LAG.
+        std::thread::sleep(Duration::from_millis(700));
+        pacer.add(1); // detects the lag and re-anchors
+        let start = Instant::now();
+        pacer.add(40);
+        assert!(
+            start.elapsed() >= Duration::from_millis(30),
+            "audio after a gap must be paced again, not delivered in a burst"
+        );
+    }
+
     #[test]
     fn pacer_resumes_without_drift_after_pause() {
         let format = AudioFormat {

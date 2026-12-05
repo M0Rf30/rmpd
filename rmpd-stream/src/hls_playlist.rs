@@ -28,7 +28,7 @@ impl ByteRange {
         format!(
             "bytes={}-{}",
             self.offset,
-            self.offset + self.len.saturating_sub(1)
+            self.offset.saturating_add(self.len.saturating_sub(1))
         )
     }
 }
@@ -81,10 +81,15 @@ pub struct Segment {
     pub discontinuity: bool,
 }
 
+/// Upper bound applied to `#EXT-X-TARGETDURATION`, so reload timing derived
+/// from untrusted playlists cannot overflow or stall for hours.
+pub const MAX_TARGET_DURATION: u64 = 3600;
+
 /// A parsed media playlist.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaPlaylist {
-    /// `#EXT-X-TARGETDURATION` in seconds (0 when absent).
+    /// `#EXT-X-TARGETDURATION` in seconds (0 when absent, at most
+    /// [`MAX_TARGET_DURATION`]).
     pub target_duration: u64,
     /// Sequence number of the first segment.
     pub media_sequence: u64,
@@ -379,7 +384,10 @@ pub fn parse_media(text: &str, base: &str) -> MediaPlaylist {
         }
         if let Some(tag) = line.strip_prefix('#') {
             if let Some(v) = tag.strip_prefix("EXT-X-TARGETDURATION:") {
-                pl.target_duration = v.trim().parse::<f64>().map_or(0, |d| d.ceil() as u64);
+                pl.target_duration = v
+                    .trim()
+                    .parse::<f64>()
+                    .map_or(0, |d| (d.ceil() as u64).min(MAX_TARGET_DURATION));
             } else if let Some(v) = tag.strip_prefix("EXT-X-MEDIA-SEQUENCE:") {
                 pl.media_sequence = v.trim().parse().unwrap_or(0);
             } else if tag.starts_with("EXT-X-ENDLIST") {
@@ -428,8 +436,8 @@ pub fn parse_media(text: &str, base: &str) -> MediaPlaylist {
             })?;
             Some(ByteRange { len, offset })
         });
-        prev_range_end = range.map(|r| (uri.clone(), r.offset + r.len));
-        let sequence = pl.media_sequence + pl.segments.len() as u64;
+        prev_range_end = range.map(|r| (uri.clone(), r.offset.saturating_add(r.len)));
+        let sequence = pl.media_sequence.saturating_add(pl.segments.len() as u64);
         pl.segments.push(Segment {
             uri,
             duration: d,
@@ -703,6 +711,23 @@ video_360/index.m3u8\n";
         assert_eq!(
             p.segments[1].range.expect("range").header_value(),
             "bytes=1000-1499"
+        );
+    }
+
+    #[test]
+    fn hostile_numbers_do_not_overflow() {
+        let p = media(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:99999999999999999999\n\
+#EXT-X-MEDIA-SEQUENCE:18446744073709551615\n\
+#EXT-X-BYTERANGE:18446744073709551615@18446744073709551615\n#EXTINF:6,\na.ts\n\
+#EXT-X-BYTERANGE:10\n#EXTINF:6,\na.ts\n",
+            "https://h/x.m3u8",
+        );
+        assert_eq!(p.target_duration, MAX_TARGET_DURATION);
+        assert_eq!(p.segments[1].sequence, u64::MAX);
+        assert_eq!(
+            p.segments[0].range.expect("range").header_value(),
+            format!("bytes={}-{}", u64::MAX, u64::MAX)
         );
     }
 

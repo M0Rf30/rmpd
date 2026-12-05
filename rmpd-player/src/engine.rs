@@ -38,6 +38,10 @@ enum PlaybackCommand {
     /// answering OK before the decode thread has even looked at it.
     Seek {
         position: f64,
+        /// Audible elapsed (seconds) just before the engine flushed for this
+        /// seek; restored when the decoder refuses the seek, so a failed seek
+        /// does not zero the reported position.
+        elapsed_before: Option<f64>,
         reply: Option<tokio::sync::oneshot::Sender<Result<()>>>,
     },
     /// No-op wake-up: unblocks a decode thread parked in a blocking
@@ -140,6 +144,74 @@ fn error_text(e: &RmpdError) -> String {
         .map_or_else(|| e.to_string(), str::to_owned)
 }
 
+/// Audible position in seconds: `base` plus the frames the device has played
+/// (at `rate`), never negative (before a gapless/crossfade successor becomes
+/// audible the sum is negative: the old song's tail is still draining).
+fn audible_elapsed(base: f64, played_frames: u64, rate: u32) -> f64 {
+    (base + played_frames as f64 / f64::from(rate.max(1))).max(0.0)
+}
+
+/// Base for [`audible_elapsed`] given where the decoder is in the current song
+/// (`decoded_samples`, interleaved, at `samples_per_second`) and how many
+/// frames were handed to the outputs since the last flush (`written_frames` at
+/// the decoded `rate`): the position audible now trails the decoder by exactly
+/// the audio still queued, so `played == written` lands on the decoder position.
+fn position_base(
+    decoded_samples: u64,
+    samples_per_second: u64,
+    written_frames: u64,
+    rate: u32,
+) -> f64 {
+    decoded_samples as f64 / samples_per_second.max(1) as f64
+        - written_frames as f64 / f64::from(rate.max(1))
+}
+
+fn replay_gain_mode_to_u8(mode: ReplayGainMode) -> u8 {
+    match mode {
+        ReplayGainMode::Off => 0,
+        ReplayGainMode::Track => 1,
+        ReplayGainMode::Album => 2,
+        ReplayGainMode::Auto => 3,
+    }
+}
+
+fn replay_gain_mode_from_u8(value: u8) -> ReplayGainMode {
+    match value {
+        1 => ReplayGainMode::Track,
+        2 => ReplayGainMode::Album,
+        3 => ReplayGainMode::Auto,
+        _ => ReplayGainMode::Off,
+    }
+}
+
+/// Text of a caught panic payload.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_owned())
+}
+
+/// How long [`PlaybackEngine::drain_output`] waits without the device making
+/// progress before it stops waiting (a resampler holds back a few ms of tail,
+/// a stalled device never finishes).
+const DRAIN_STALL: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How the wait for the outputs to play out the last decoded audio ended.
+enum Drained {
+    /// Everything decoded has been played.
+    Done,
+    /// The song was stopped/replaced meanwhile.
+    Stopped,
+    /// A seek arrived while the song was ending: honour it instead.
+    Seek {
+        position: f64,
+        elapsed_before: Option<f64>,
+        reply: Option<tokio::sync::oneshot::Sender<Result<()>>>,
+    },
+}
+
 /// Remove the `user:password@` part of a URL so credentials never reach a
 /// client-visible error message (MPD `uri_remove_auth`).
 fn strip_uri_auth(uri: &str) -> String {
@@ -172,6 +244,9 @@ pub struct PlaybackEngine {
     command_tx: Option<mpsc::Sender<PlaybackCommand>>,
     outputs: Vec<OutputConfig>,
     replay_gain_mode: ReplayGainMode,
+    /// `replay_gain_mode` as seen by the decode thread, which recomputes the
+    /// gain of every song it advances to (see `set_replay_gain_mode`).
+    live_replay_gain_mode: Arc<AtomicU8>,
     replay_gain_preamp: f32,
     replay_gain_missing_preamp: f32,
     volume_normalization: bool,
@@ -260,6 +335,9 @@ impl PlaybackEngine {
             command_tx: None,
             outputs,
             replay_gain_mode: ReplayGainMode::default(),
+            live_replay_gain_mode: Arc::new(AtomicU8::new(replay_gain_mode_to_u8(
+                ReplayGainMode::default(),
+            ))),
             replay_gain_preamp: 0.0,
             replay_gain_missing_preamp: 0.0,
             volume_normalization: false,
@@ -341,8 +419,19 @@ impl PlaybackEngine {
 
     pub fn set_replay_gain(&mut self, mode: ReplayGainMode, preamp: f32, missing_preamp: f32) {
         self.replay_gain_mode = mode;
+        self.live_replay_gain_mode
+            .store(replay_gain_mode_to_u8(mode), Ordering::Relaxed);
         self.replay_gain_preamp = preamp;
         self.replay_gain_missing_preamp = missing_preamp;
+    }
+
+    /// Change only the replay-gain mode, keeping the configured pre-amps.
+    /// Takes effect for songs started (or advanced to in-thread) after the
+    /// call; the song already playing keeps its current gain.
+    pub fn set_replay_gain_mode(&mut self, mode: ReplayGainMode) {
+        self.replay_gain_mode = mode;
+        self.live_replay_gain_mode
+            .store(replay_gain_mode_to_u8(mode), Ordering::Relaxed);
     }
 
     /// Set random (shuffle) mode. Mirrors `set_replay_gain` above but uses
@@ -409,6 +498,8 @@ impl PlaybackEngine {
         let Some(tx) = &self.command_tx else {
             return Err(RmpdError::InvalidState("Not playing".to_owned()));
         };
+        // Audible position before the flush below zeroes it.
+        let elapsed_before = self.get_elapsed_live().map(|d| d.as_secs_f64());
         // Bump the flush generation BEFORE the decode thread even sees
         // the seek: every backend's real-time callback starts dropping
         // stale (pre-seek) queued/in-flight audio immediately, instead
@@ -418,6 +509,7 @@ impl PlaybackEngine {
         if tx
             .send(PlaybackCommand::Seek {
                 position,
+                elapsed_before,
                 reply: Some(reply_tx),
             })
             .is_err()
@@ -500,7 +592,7 @@ impl PlaybackEngine {
         let crossfade_secs = self.crossfade;
         let current_song = self.current_song.clone();
         let random = self.random.clone();
-        let replay_gain_mode = self.replay_gain_mode;
+        let live_replay_gain_mode = self.live_replay_gain_mode.clone();
         let replay_gain_preamp = self.replay_gain_preamp;
         let replay_gain_missing_preamp = self.replay_gain_missing_preamp;
         let volume_normalization = self.volume_normalization;
@@ -524,37 +616,58 @@ impl PlaybackEngine {
         let handle = thread::spawn(move || {
             let atomic_state_err = atomic_state_clone.clone();
             let event_bus_err = event_bus.clone();
-            if let Err(failure) = Self::playback_thread(
-                song_path.as_std_path(),
-                status_clone,
-                atomic_state_clone,
-                event_bus,
-                stop_flag,
-                volume,
-                output_gains,
-                &command_rx,
-                outputs,
-                resampler_quality,
-                dop_mode,
-                gain_scale,
-                output_slot,
-                next_song,
-                crossfade_secs,
-                current_song,
-                replay_gain_mode,
-                replay_gain_preamp,
-                replay_gain_missing_preamp,
-                volume_normalization,
-                random,
-                mixramp_db,
-                mixramp_delay,
-                range,
-                buffer_time_ms,
-                control,
-                live_position_base_bits,
-                live_sample_rate,
-                play_time_ns,
-            ) {
+            // The decode/output path runs on a child thread so that a panic
+            // anywhere in it (a device that vanishes mid-query, a decoder bug)
+            // comes back as a failed `join` instead of leaving the player
+            // reporting "play" forever with no event: it is reported like an
+            // output failure. The command receiver travels with the child and
+            // comes back with its result.
+            let (result, command_rx) = match thread::spawn(move || {
+                let result = Self::playback_thread(
+                    song_path.as_std_path(),
+                    status_clone,
+                    atomic_state_clone,
+                    event_bus,
+                    stop_flag,
+                    volume,
+                    output_gains,
+                    &command_rx,
+                    outputs,
+                    resampler_quality,
+                    dop_mode,
+                    gain_scale,
+                    output_slot,
+                    next_song,
+                    crossfade_secs,
+                    current_song,
+                    live_replay_gain_mode,
+                    replay_gain_preamp,
+                    replay_gain_missing_preamp,
+                    volume_normalization,
+                    random,
+                    mixramp_db,
+                    mixramp_delay,
+                    range,
+                    buffer_time_ms,
+                    control,
+                    live_position_base_bits,
+                    live_sample_rate,
+                    play_time_ns,
+                );
+                (result, command_rx)
+            })
+            .join()
+            {
+                Ok((result, command_rx)) => (result, Some(command_rx)),
+                Err(payload) => (
+                    Err(PlaybackFailure::Output(RmpdError::Player(format!(
+                        "playback thread panicked: {}",
+                        panic_text(payload.as_ref())
+                    )))),
+                    None,
+                ),
+            };
+            if let Err(failure) = result {
                 // The song was torn down by `stop`/`play` (which set the stop
                 // flag before joining this thread): whatever made it fail
                 // afterwards — a still-pending open, a closed output — is
@@ -580,7 +693,7 @@ impl PlaybackEngine {
                 *last_failure.lock() = Some(message.clone());
                 // A seek already queued behind the failure would otherwise
                 // be dropped unanswered: give it the real reason.
-                while let Ok(cmd) = command_rx.try_recv() {
+                while let Some(Ok(cmd)) = command_rx.as_ref().map(|rx| rx.try_recv()) {
                     if let PlaybackCommand::Seek {
                         reply: Some(reply), ..
                     } = cmd
@@ -812,7 +925,7 @@ impl PlaybackEngine {
         next_song: Arc<Mutex<Option<rmpd_core::playback::PlaybackSong>>>,
         crossfade_secs: u32,
         current_song: Arc<Mutex<Option<Song>>>,
-        replay_gain_mode: ReplayGainMode,
+        live_replay_gain_mode: Arc<AtomicU8>,
         replay_gain_preamp: f32,
         replay_gain_missing_preamp: f32,
         volume_normalization: bool,
@@ -1007,14 +1120,24 @@ impl PlaybackEngine {
                         }
                     }
                 }
-                Ok(Arc::new(
-                    crate::multi_output::MultiOutput::spawn_with_filters(
-                        boxes,
-                        chains,
-                        16,
-                        control.clone(),
-                    )?,
-                ))
+                let primary = &effective_outputs[0];
+                let multi = crate::multi_output::MultiOutput::spawn_with_filters(
+                    boxes,
+                    chains,
+                    16,
+                    format.channels,
+                    control.clone(),
+                )
+                .map_err(|e| {
+                    // The primary's own start error, in MPD's wording.
+                    RmpdError::Player(format!(
+                        "Failed to open \"{}\" ({}): {}",
+                        primary.name,
+                        primary.output_type,
+                        error_text(&e)
+                    ))
+                })?;
+                Ok(Arc::new(multi))
             })
             .map_err(PlaybackFailure::Output)?;
 
@@ -1022,6 +1145,16 @@ impl PlaybackEngine {
         let mut buffer = vec![0.0f32; BUFFER_SIZE];
         let mut total_samples_played: u64 = 0;
         let samples_per_second = format.sample_rate as u64 * format.channels as u64;
+        // Frames handed to the outputs since the last flush, at the decoded
+        // rate; with `control.played_frames()` it tells how much audio is
+        // still queued (see `position_base`).
+        let mut frames_written: u64 = 0;
+        // Size of the latest chunk handed to the outputs (see `drain_output`).
+        let mut last_chunk_frames: u64 = 0;
+        // Rate of the frames `control.played_frames()` counts: the device rate
+        // when an output resamples, else the decoded rate.
+        let played_rate = multi.played_frame_rate().unwrap_or(format.sample_rate);
+        let channels = u64::from(format.channels).max(1);
         // Track whether we have sent pause/resume to the workers to avoid
         // spamming the same message every 100 ms.
         let mut multi_paused = false;
@@ -1031,8 +1164,10 @@ impl PlaybackEngine {
         // natural (non-flushing) song transition below, alongside a soft
         // `control.reset_played_frames()`. Immune to however deep the
         // output queues are, unlike the old decoded-sample-count elapsed.
-        let mut position_base_secs: f64 = range.map(|(start, _)| start).unwrap_or(0.0);
-        live_sample_rate.store(format.sample_rate, Ordering::Release);
+        // Track-relative (a range / CUE track starts at 0, not at its offset in
+        // the file), like the positions clients seek to.
+        let mut position_base_secs: f64 = 0.0;
+        live_sample_rate.store(played_rate, Ordering::Release);
         live_position_base_bits.store(position_base_secs.to_bits(), Ordering::Release);
         // Last ICY "now playing" title emitted, to avoid re-emitting it every
         // throttle tick while it is unchanged (remote streams only).
@@ -1042,24 +1177,9 @@ impl PlaybackEngine {
         // and compute the sample count after which the song ends. `None` plays
         // the whole file. Range honoring is purely additive — when `range` is
         // None nothing below changes.
-        let range_limit_samples: Option<u64> = match range {
-            Some((start, end)) => {
-                if start > 0.0
-                    && let Err(e) = decoder.seek(start)
-                {
-                    warn!("failed to seek to range start {start}s: {e}");
-                }
-                // An end at or before the start means "play to EOF" (CUE last
-                // track, or `rangeid id START:` with no end) — seek only.
-                let span = end - start;
-                if span > 0.0 {
-                    Some((span * samples_per_second as f64).round() as u64)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
+        let mut range = range;
+        Self::seek_to_range_start(&mut decoder, range);
+        let mut range_limit_samples = Self::range_limit(range, samples_per_second);
         // ── Outer song loop ───────────────────────────────────────────────────
         // Each iteration decodes one song.  An in-thread advance (gapless or
         // crossfade) breaks the inner buffer loop, updates `decoder`, and loops
@@ -1074,14 +1194,20 @@ impl PlaybackEngine {
                 // ── Commands ──────────────────────────────────────────────────
                 if let Ok(cmd) = command_rx.try_recv() {
                     match cmd {
-                        PlaybackCommand::Seek { position, reply } => {
+                        PlaybackCommand::Seek {
+                            position,
+                            elapsed_before,
+                            reply,
+                        } => {
                             debug!("seeking to position: {:.2}s", position);
-                            let (result, position) = Self::seek_decoder(&mut decoder, position);
-                            Self::apply_seek_result(
-                                result,
-                                "",
+                            Self::perform_seek(
+                                &mut decoder,
+                                range,
                                 position,
+                                elapsed_before,
+                                "",
                                 &mut total_samples_played,
+                                &mut frames_written,
                                 samples_per_second,
                                 &mut position_base_secs,
                                 &live_position_base_bits,
@@ -1109,14 +1235,20 @@ impl PlaybackEngine {
                     // decode thread from spinning while nothing can be
                     // played anyway.
                     match command_rx.recv() {
-                        Ok(PlaybackCommand::Seek { position, reply }) => {
+                        Ok(PlaybackCommand::Seek {
+                            position,
+                            elapsed_before,
+                            reply,
+                        }) => {
                             debug!("seeking to position: {:.2}s (while paused)", position);
-                            let (result, position) = Self::seek_decoder(&mut decoder, position);
-                            Self::apply_seek_result(
-                                result,
-                                " (while paused)",
+                            Self::perform_seek(
+                                &mut decoder,
+                                range,
                                 position,
+                                elapsed_before,
+                                " (while paused)",
                                 &mut total_samples_played,
+                                &mut frames_written,
                                 samples_per_second,
                                 &mut position_base_secs,
                                 &live_position_base_bits,
@@ -1165,25 +1297,26 @@ impl PlaybackEngine {
                     if cf_eligible && total_samples_played >= cf_start {
                         // Claim the pre-fetched next song (destructive take —
                         // only the first crossing of cf_start ever finds a value).
-                        let cf_next = next_song.lock().take().and_then(|ps| {
-                            // Same rule applied to the incoming track: mpd
-                            // requires both songs to individually satisfy
-                            // `CanCrossFadeSong`. Unknown duration is treated
-                            // as ineligible, matching the current-track arm
-                            // above (`decoder.duration()` being `None` also
-                            // disables crossfade entirely).
-                            let next_ok = ps
-                                .song
-                                .duration
-                                .map(|d| {
+                        // Same rule applied to the incoming track: mpd requires
+                        // both songs to individually satisfy
+                        // `CanCrossFadeSong`. Unknown duration is treated as
+                        // ineligible, matching the current-track arm above
+                        // (`decoder.duration()` being `None` also disables
+                        // crossfade entirely). The song is only taken once it
+                        // is eligible: an ineligible one stays in the slot for
+                        // the gapless advance at end of stream.
+                        let cf_claimed = {
+                            let mut slot = next_song.lock();
+                            let next_ok = slot.as_ref().is_some_and(|ps| {
+                                ps.song.duration.is_some_and(|d| {
                                     let next_samples =
                                         (d.as_secs_f64() * samples_per_second as f64) as u64;
                                     can_cross_fade_song(next_samples, cf_window, samples_per_second)
                                 })
-                                .unwrap_or(false);
-                            if !next_ok {
-                                return None;
-                            }
+                            });
+                            if next_ok { slot.take() } else { None }
+                        };
+                        let cf_next = cf_claimed.and_then(|ps| {
                             crate::decoder::open(ps.resolved_path.as_std_path())
                                 .ok()
                                 .filter(|dec| {
@@ -1191,7 +1324,11 @@ impl PlaybackEngine {
                                         && dec.format().sample_rate == format.sample_rate
                                         && dec.format().channels == format.channels
                                 })
-                                .map(|dec| (dec, ps))
+                                .map(|mut dec| {
+                                    // The incoming track may be a range of its file.
+                                    Self::seek_to_range_start(&mut dec, ps.range);
+                                    (dec, ps)
+                                })
                         });
 
                         if let Some((mut next_dec, ps)) = cf_next {
@@ -1199,7 +1336,9 @@ impl PlaybackEngine {
                             // Compute per-song gain for the incoming track.
                             let next_gain_scale = Self::compute_gain_scale(
                                 &ps.song,
-                                replay_gain_mode,
+                                replay_gain_mode_from_u8(
+                                    live_replay_gain_mode.load(Ordering::Relaxed),
+                                ),
                                 replay_gain_preamp,
                                 replay_gain_missing_preamp,
                                 volume_normalization,
@@ -1260,15 +1399,17 @@ impl PlaybackEngine {
                                     match command_rx.recv() {
                                         Ok(PlaybackCommand::Seek {
                                             position: pos,
+                                            elapsed_before,
                                             reply,
                                         }) => {
-                                            let (result, pos) =
-                                                Self::seek_decoder(&mut decoder, pos);
-                                            Self::apply_seek_result(
-                                                result,
-                                                " during crossfade (while paused)",
+                                            Self::perform_seek(
+                                                &mut decoder,
+                                                range,
                                                 pos,
+                                                elapsed_before,
+                                                " during crossfade (while paused)",
                                                 &mut total_samples_played,
+                                                &mut frames_written,
                                                 samples_per_second,
                                                 &mut position_base_secs,
                                                 &live_position_base_bits,
@@ -1293,15 +1434,18 @@ impl PlaybackEngine {
                                 // position without the incoming track underneath.
                                 if let Ok(PlaybackCommand::Seek {
                                     position: pos,
+                                    elapsed_before,
                                     reply,
                                 }) = command_rx.try_recv()
                                 {
-                                    let (result, pos) = Self::seek_decoder(&mut decoder, pos);
-                                    Self::apply_seek_result(
-                                        result,
-                                        " during crossfade",
+                                    Self::perform_seek(
+                                        &mut decoder,
+                                        range,
                                         pos,
+                                        elapsed_before,
+                                        " during crossfade",
                                         &mut total_samples_played,
+                                        &mut frames_written,
                                         samples_per_second,
                                         &mut position_base_secs,
                                         &live_position_base_bits,
@@ -1350,6 +1494,7 @@ impl PlaybackEngine {
                                         samples_per_second,
                                     );
                                     total_samples_played += n_cur as u64;
+                                    frames_written += n_cur as u64 / channels;
                                     // Continue with current decoder; next_dec dropped.
                                     break 'cf;
                                 }
@@ -1398,12 +1543,15 @@ impl PlaybackEngine {
                                 overlap_done += n_mix;
                                 next_pos += n_mix as u64;
                                 total_samples_played += n_cur as u64;
+                                frames_written += n_cur as u64 / channels;
 
                                 // Position/bitrate events (~1 s throttle)
                                 if total_samples_played % samples_per_second < (n_mix as u64) {
-                                    let elapsed = position_base_secs
-                                        + control.played_frames() as f64
-                                            / format.sample_rate as f64;
+                                    let elapsed = audible_elapsed(
+                                        position_base_secs,
+                                        control.played_frames(),
+                                        played_rate,
+                                    );
                                     event_bus.emit(Event::PositionChanged(
                                         std::time::Duration::from_secs_f64(elapsed),
                                     ));
@@ -1419,14 +1567,24 @@ impl PlaybackEngine {
                                 event_bus.emit(Event::AdvancedToNext);
                                 // Update gain for the now-active next song.
                                 gain_scale = next_gain_scale;
-                                // Natural (non-flushing) transition: restart the
-                                // audible-elapsed base at 0 for the new song
-                                // without discarding any queued audio (a
-                                // `control.flush()` would audibly interrupt the
-                                // crossfade that just played).
-                                position_base_secs = 0.0;
-                                live_position_base_bits.store(0.0f64.to_bits(), Ordering::Release);
-                                control.reset_played_frames();
+                                range = ps.range;
+                                range_limit_samples = Self::range_limit(range, samples_per_second);
+                                // Natural (non-flushing) transition: nothing
+                                // queued is discarded (a `control.flush()` would
+                                // audibly interrupt the crossfade that just
+                                // played). The new song becomes audible only once
+                                // the queue ahead of it has played, so the base
+                                // starts negative instead of resetting
+                                // `played_frames` while the old tail is still
+                                // being consumed.
+                                position_base_secs = position_base(
+                                    total_samples_played,
+                                    samples_per_second,
+                                    frames_written,
+                                    format.sample_rate,
+                                );
+                                live_position_base_bits
+                                    .store(position_base_secs.to_bits(), Ordering::Release);
                                 // Break inner loop; 'song iterates with new decoder.
                                 break 'buf;
                             }
@@ -1472,12 +1630,19 @@ impl PlaybackEngine {
                             // open, audio is continuous with no gap.
                             decoder = next_dec;
                             total_samples_played = 0;
+                            // The successor may be a range (CUE track) of its
+                            // file; the previous song's range no longer applies.
+                            range = ps.range;
+                            Self::seek_to_range_start(&mut decoder, range);
+                            range_limit_samples = Self::range_limit(range, samples_per_second);
                             *current_song.lock() = Some((*ps.song).clone());
                             event_bus.emit(Event::AdvancedToNext);
                             // Recompute gain for the new song (it has its own tags).
                             gain_scale = Self::compute_gain_scale(
                                 &ps.song,
-                                replay_gain_mode,
+                                replay_gain_mode_from_u8(
+                                    live_replay_gain_mode.load(Ordering::Relaxed),
+                                ),
                                 replay_gain_preamp,
                                 replay_gain_missing_preamp,
                                 volume_normalization,
@@ -1485,15 +1650,58 @@ impl PlaybackEngine {
                             );
                             // Natural (non-flushing) transition: see the
                             // crossfade transition above for rationale.
-                            position_base_secs = 0.0;
-                            live_position_base_bits.store(0.0f64.to_bits(), Ordering::Release);
-                            control.reset_played_frames();
+                            position_base_secs = position_base(
+                                0,
+                                samples_per_second,
+                                frames_written,
+                                format.sample_rate,
+                            );
+                            live_position_base_bits
+                                .store(position_base_secs.to_bits(), Ordering::Release);
                             break 'buf; // continue 'song
                         }
                         None => {
-                            // Default (dormant) path — identical to today.
-                            event_bus.emit(Event::SongFinished);
-                            break 'song;
+                            // Decoding is done but the outputs still hold up
+                            // to a second of this song: let it play out before
+                            // announcing the end, since the protocol layer
+                            // reacts to `SongFinished` by flushing the outputs
+                            // (stop / next song) and would cut the tail off.
+                            match Self::drain_output(
+                                &control,
+                                frames_written,
+                                last_chunk_frames,
+                                format.sample_rate,
+                                played_rate,
+                                &stop_flag,
+                                command_rx,
+                            ) {
+                                Drained::Done => {
+                                    event_bus.emit(Event::SongFinished);
+                                    break 'song;
+                                }
+                                Drained::Stopped => break 'song,
+                                Drained::Seek {
+                                    position,
+                                    elapsed_before,
+                                    reply,
+                                } => {
+                                    Self::perform_seek(
+                                        &mut decoder,
+                                        range,
+                                        position,
+                                        elapsed_before,
+                                        " (at end of song)",
+                                        &mut total_samples_played,
+                                        &mut frames_written,
+                                        samples_per_second,
+                                        &mut position_base_secs,
+                                        &live_position_base_bits,
+                                        &event_bus,
+                                        reply,
+                                    );
+                                    continue 'buf;
+                                }
+                            }
                         }
                     }
                 }
@@ -1536,17 +1744,54 @@ impl PlaybackEngine {
 
                 // Update elapsed time
                 total_samples_played += samples_read as u64;
+                last_chunk_frames = samples_read as u64 / channels;
+                frames_written += last_chunk_frames;
 
                 if reached_range_end {
                     debug!("reached range end at {total_samples_played} samples");
-                    event_bus.emit(Event::SongFinished);
-                    break 'song;
+                    // As at end of stream: play out the queued tail first.
+                    match Self::drain_output(
+                        &control,
+                        frames_written,
+                        last_chunk_frames,
+                        format.sample_rate,
+                        played_rate,
+                        &stop_flag,
+                        command_rx,
+                    ) {
+                        Drained::Done => {
+                            event_bus.emit(Event::SongFinished);
+                            break 'song;
+                        }
+                        Drained::Stopped => break 'song,
+                        Drained::Seek {
+                            position,
+                            elapsed_before,
+                            reply,
+                        } => {
+                            Self::perform_seek(
+                                &mut decoder,
+                                range,
+                                position,
+                                elapsed_before,
+                                " (at end of range)",
+                                &mut total_samples_played,
+                                &mut frames_written,
+                                samples_per_second,
+                                &mut position_base_secs,
+                                &live_position_base_bits,
+                                &event_bus,
+                                reply,
+                            );
+                            continue 'buf;
+                        }
+                    }
                 }
 
                 // Emit position update event every ~1 second of audio (throttled)
                 if total_samples_played % samples_per_second < (samples_read as u64) {
-                    let elapsed_seconds = position_base_secs
-                        + control.played_frames() as f64 / format.sample_rate as f64;
+                    let elapsed_seconds =
+                        audible_elapsed(position_base_secs, control.played_frames(), played_rate);
                     event_bus.emit(Event::PositionChanged(std::time::Duration::from_secs_f64(
                         elapsed_seconds,
                     )));
@@ -1578,19 +1823,170 @@ impl PlaybackEngine {
         Ok(())
     }
 
-    /// Seek `decoder` to `position` seconds, clamped to the song's duration
-    /// when known. Returns the outcome together with the position actually
-    /// targeted.
+    /// Seek the first decoder to the start of its playback range, if any.
+    fn seek_to_range_start(decoder: &mut SymphoniaDecoder, range: Option<(f64, f64)>) {
+        if let Some((start, _)) = range
+            && start > 0.0
+            && let Err(e) = decoder.seek(start)
+        {
+            warn!("failed to seek to range start {start}s: {e}");
+        }
+    }
+
+    /// Samples after which a range song ends. An end at or before the start
+    /// means "play to EOF" (CUE last track, or `rangeid id START:` with no
+    /// end), as does no range at all.
+    fn range_limit(range: Option<(f64, f64)>, samples_per_second: u64) -> Option<u64> {
+        let (start, end) = range?;
+        let span = end - start;
+        (span > 0.0).then(|| (span * samples_per_second as f64).round() as u64)
+    }
+
+    /// Seek `decoder` to `position` seconds of the song, clamped to its end
+    /// (the range's end for a CUE track). `position` and the returned value
+    /// are track-relative; a range song's file offset is added here. Returns
+    /// the outcome together with the (clamped) track-relative position.
     ///
     /// MPD clamps an out-of-range seek to the end of the song
     /// (`Player::SeekDecoder`: `if (seek_time > total_time) seek_time =
     /// total_time`) — the song then simply ends — rather than failing.
-    fn seek_decoder(decoder: &mut SymphoniaDecoder, position: f64) -> (Result<()>, f64) {
-        let position = match decoder.duration() {
-            Some(duration) if position > duration => duration,
+    fn seek_decoder(
+        decoder: &mut SymphoniaDecoder,
+        range: Option<(f64, f64)>,
+        position: f64,
+    ) -> (Result<()>, f64) {
+        let start = range.map_or(0.0, |(start, _)| start);
+        let mut limit = decoder
+            .duration()
+            .map(|duration| (duration - start).max(0.0));
+        if let Some((start, end)) = range
+            && end > start
+        {
+            limit = Some(limit.map_or(end - start, |l| l.min(end - start)));
+        }
+        let position = match limit {
+            Some(limit) if position > limit => limit,
             _ => position,
         };
-        (decoder.seek(position).map_err(Into::into), position)
+        // A negative position stays negative so the decoder rejects it, rather
+        // than landing inside the previous track of the file.
+        let target = if position < 0.0 {
+            position
+        } else {
+            start + position
+        };
+        (decoder.seek(target).map_err(Into::into), position)
+    }
+
+    /// Carry out a `PlaybackCommand::Seek` (see [`Self::seek_decoder`]) and
+    /// apply the outcome to the position bookkeeping.
+    #[allow(clippy::too_many_arguments)]
+    fn perform_seek(
+        decoder: &mut SymphoniaDecoder,
+        range: Option<(f64, f64)>,
+        position: f64,
+        elapsed_before: Option<f64>,
+        log_suffix: &str,
+        counter: &mut u64,
+        frames_written: &mut u64,
+        units_per_second: u64,
+        position_base_secs: &mut f64,
+        live_position_base_bits: &Arc<AtomicU64>,
+        event_bus: &EventBus,
+        reply: Option<tokio::sync::oneshot::Sender<Result<()>>>,
+    ) {
+        let (result, position) = Self::seek_decoder(decoder, range, position);
+        Self::apply_seek_result(
+            result,
+            log_suffix,
+            position,
+            elapsed_before,
+            counter,
+            frames_written,
+            units_per_second,
+            position_base_secs,
+            live_position_base_bits,
+            event_bus,
+            reply,
+        );
+    }
+
+    /// Wait for the outputs to play everything handed to them
+    /// (`written_frames` at `source_rate`; `control.played_frames()` counts at
+    /// `played_rate`), so a song's last queued second is heard before the end
+    /// is announced.
+    ///
+    /// Gives up when the song is stopped, when the device makes no progress
+    /// for [`DRAIN_STALL`] plus a chunk's duration (`chunk_frames`; a resampler keeps back a few ms; a dead device
+    /// never finishes) — time spent paused does not count — and hands a seek
+    /// that arrives meanwhile back to the caller.
+    fn drain_output(
+        control: &OutputControl,
+        written_frames: u64,
+        chunk_frames: u64,
+        source_rate: u32,
+        played_rate: u32,
+        stop_flag: &AtomicBool,
+        command_rx: &mpsc::Receiver<PlaybackCommand>,
+    ) -> Drained {
+        const POLL: std::time::Duration = std::time::Duration::from_millis(5);
+        let target_secs = written_frames as f64 / f64::from(source_rate.max(1));
+        // A paced output (null, httpd, fifo) only counts a chunk once it has
+        // slept it out, so progress comes in steps as long as one chunk.
+        let stall_limit = DRAIN_STALL
+            + std::time::Duration::from_secs_f64(
+                chunk_frames as f64 / f64::from(source_rate.max(1)),
+            );
+        let generation = control.generation();
+        let mut flushed_for = std::time::Duration::ZERO;
+        let mut last_played = control.played_frames();
+        let mut stalled = std::time::Duration::ZERO;
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                return Drained::Stopped;
+            }
+            match command_rx.try_recv() {
+                Ok(PlaybackCommand::Seek {
+                    position,
+                    elapsed_before,
+                    reply,
+                }) => {
+                    return Drained::Seek {
+                        position,
+                        elapsed_before,
+                        reply,
+                    };
+                }
+                Ok(PlaybackCommand::Wake) => {}
+                // `stop` dropped the sender.
+                Err(mpsc::TryRecvError::Disconnected) => return Drained::Stopped,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if control.generation() != generation {
+                // Flushed by a seek/stop/play whose command or stop flag is
+                // about to arrive; do not announce an end meanwhile.
+                flushed_for += POLL;
+                if flushed_for > std::time::Duration::from_secs(1) {
+                    return Drained::Stopped;
+                }
+                std::thread::sleep(POLL);
+                continue;
+            }
+            let played = control.played_frames();
+            if played as f64 / f64::from(played_rate.max(1)) >= target_secs {
+                return Drained::Done;
+            }
+            if played != last_played {
+                last_played = played;
+                stalled = std::time::Duration::ZERO;
+            } else if !control.is_paused() {
+                stalled += POLL;
+                if stalled >= stall_limit {
+                    return Drained::Done;
+                }
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
     /// The failure reported when the output stopped accepting audio while the
@@ -1610,47 +2006,54 @@ impl PlaybackEngine {
         }
     }
 
-    /// Apply a `PlaybackCommand::Seek` outcome to the running sample counter
-    /// and (re)broadcast the resulting position.
+    /// Apply a `PlaybackCommand::Seek` outcome to the running position
+    /// bookkeeping and (re)broadcast the resulting position.
     ///
-    /// On success, `counter` is resynchronised to `target_secs`. On failure,
-    /// `counter` is left untouched: `Decoder` exposes no position/timestamp
-    /// getter to recover the decoder's actual read position, and a failed
-    /// accurate seek can leave the underlying stream scanned past its
-    /// pre-seek location without rewinding it, so guessing a new value would
-    /// just trade one wrong position for another. Either way
-    /// `Event::PositionChanged` is (re)emitted with whatever `counter` now
-    /// says, so a client that already assumed the seek succeeded is
-    /// corrected immediately instead of drifting until the next throttled
-    /// tick. The outcome is also sent to `reply` (if any) so the `seek`
-    /// command can answer with the decoder's actual error.
+    /// The engine flushed the outputs before sending the command, so the
+    /// played-frame counter is back at 0 and nothing is queued either way:
+    /// `frames_written` restarts at 0.
+    ///
+    /// On success the decoded-sample `counter` and the audible-position base
+    /// resynchronise to `target_secs`. On failure `counter` is left untouched
+    /// (`Decoder` exposes no position getter, and a failed accurate seek can
+    /// leave the stream scanned past its pre-seek location, so guessing would
+    /// just trade one wrong position for another) and the base returns to the
+    /// position that was audible before the flush (`elapsed_before`) rather
+    /// than collapsing to the pre-seek base. Either way
+    /// `Event::PositionChanged` is (re)emitted, so a client that already
+    /// assumed the seek succeeded is corrected immediately. The outcome is
+    /// also sent to `reply` (if any) so the `seek` command can answer with the
+    /// decoder's actual error.
     #[allow(clippy::too_many_arguments)]
     fn apply_seek_result(
         result: Result<()>,
         log_suffix: &str,
         target_secs: f64,
+        elapsed_before: Option<f64>,
         counter: &mut u64,
+        frames_written: &mut u64,
         units_per_second: u64,
         position_base_secs: &mut f64,
         live_position_base_bits: &Arc<AtomicU64>,
         event_bus: &EventBus,
         reply: Option<tokio::sync::oneshot::Sender<Result<()>>>,
     ) {
+        *frames_written = 0;
         match &result {
             Ok(()) => {
                 *counter = (target_secs * units_per_second as f64) as u64;
-                // Audible-elapsed base resynchronises to the seek target;
-                // the flush the engine issued before sending this command
-                // already reset `control.played_frames()` to 0, so the two
-                // stay in lockstep from here.
                 *position_base_secs = target_secs;
-                live_position_base_bits.store(target_secs.to_bits(), Ordering::Release);
             }
-            Err(e) => error!("seek failed{log_suffix}: {e}"),
+            Err(e) => {
+                error!("seek failed{log_suffix}: {e}");
+                if let Some(before) = elapsed_before {
+                    *position_base_secs = before;
+                }
+            }
         }
-        let elapsed = *counter as f64 / units_per_second as f64;
+        live_position_base_bits.store(position_base_secs.to_bits(), Ordering::Release);
         event_bus.emit(Event::PositionChanged(std::time::Duration::from_secs_f64(
-            elapsed,
+            position_base_secs.max(0.0),
         )));
         if let Some(reply) = reply {
             let _ = reply.send(result);
@@ -1776,6 +2179,9 @@ impl PlaybackEngine {
         // SAME `control`), so it reflects frames actually handed to the
         // device, immune to the DoP channel's queue depth.
         let mut position_base_secs: f64 = 0.0;
+        // Frames handed to the output since the last flush (see the PCM path).
+        let mut frames_written: u64 = 0;
+        let mut last_chunk_frames: u64 = 0;
         live_sample_rate.store(pcm_sample_rate, Ordering::Release);
         live_position_base_bits.store(0.0f64.to_bits(), Ordering::Release);
 
@@ -1783,22 +2189,26 @@ impl PlaybackEngine {
             // Check for commands
             if let Ok(cmd) = command_rx.try_recv() {
                 match cmd {
-                    PlaybackCommand::Seek { position, reply } => {
+                    PlaybackCommand::Seek {
+                        position,
+                        elapsed_before,
+                        reply,
+                    } => {
                         debug!("seeking to position: {:.2}s", position);
-                        let (result, position) = Self::seek_decoder(&mut decoder, position);
-                        if let Err(e) = &result {
-                            error!("seek failed: {}", e);
-                        } else {
-                            total_dsd_bytes = (position * dsd_bytes_per_second as f64) as u64;
-                            position_base_secs = position;
-                            live_position_base_bits.store(position.to_bits(), Ordering::Release);
-                            event_bus.emit(Event::PositionChanged(
-                                std::time::Duration::from_secs_f64(position),
-                            ));
-                        }
-                        if let Some(reply) = reply {
-                            let _ = reply.send(result);
-                        }
+                        Self::perform_seek(
+                            &mut decoder,
+                            None,
+                            position,
+                            elapsed_before,
+                            "",
+                            &mut total_dsd_bytes,
+                            &mut frames_written,
+                            dsd_bytes_per_second,
+                            &mut position_base_secs,
+                            &live_position_base_bits,
+                            &event_bus,
+                            reply,
+                        );
                     }
                     PlaybackCommand::Wake => {}
                 }
@@ -1818,22 +2228,26 @@ impl PlaybackEngine {
                 // The audible pause is already instant: `output`'s
                 // real-time callback reads `control.paused` directly.
                 match command_rx.recv() {
-                    Ok(PlaybackCommand::Seek { position, reply }) => {
+                    Ok(PlaybackCommand::Seek {
+                        position,
+                        elapsed_before,
+                        reply,
+                    }) => {
                         debug!("seeking to position: {:.2}s (while paused)", position);
-                        let (result, position) = Self::seek_decoder(&mut decoder, position);
-                        if let Err(e) = &result {
-                            error!("seek failed (while paused): {}", e);
-                        } else {
-                            total_dsd_bytes = (position * dsd_bytes_per_second as f64) as u64;
-                            position_base_secs = position;
-                            live_position_base_bits.store(position.to_bits(), Ordering::Release);
-                            event_bus.emit(Event::PositionChanged(
-                                std::time::Duration::from_secs_f64(position),
-                            ));
-                        }
-                        if let Some(reply) = reply {
-                            let _ = reply.send(result);
-                        }
+                        Self::perform_seek(
+                            &mut decoder,
+                            None,
+                            position,
+                            elapsed_before,
+                            " (while paused)",
+                            &mut total_dsd_bytes,
+                            &mut frames_written,
+                            dsd_bytes_per_second,
+                            &mut position_base_secs,
+                            &live_position_base_bits,
+                            &event_bus,
+                            reply,
+                        );
                     }
                     Ok(PlaybackCommand::Wake) | Err(_) => {}
                 }
@@ -1848,8 +2262,43 @@ impl PlaybackEngine {
 
             if bytes_read == 0 {
                 debug!("end of DSD stream reached");
-                event_bus.emit(Event::SongFinished);
-                break;
+                // Let the queued tail play out before announcing the end.
+                match Self::drain_output(
+                    &control,
+                    frames_written,
+                    last_chunk_frames,
+                    pcm_sample_rate,
+                    pcm_sample_rate,
+                    &stop_flag,
+                    command_rx,
+                ) {
+                    Drained::Done => {
+                        event_bus.emit(Event::SongFinished);
+                        break;
+                    }
+                    Drained::Stopped => break,
+                    Drained::Seek {
+                        position,
+                        elapsed_before,
+                        reply,
+                    } => {
+                        Self::perform_seek(
+                            &mut decoder,
+                            None,
+                            position,
+                            elapsed_before,
+                            " (at end of song)",
+                            &mut total_dsd_bytes,
+                            &mut frames_written,
+                            dsd_bytes_per_second,
+                            &mut position_base_secs,
+                            &live_position_base_bits,
+                            &event_bus,
+                            reply,
+                        );
+                        continue 'dsd;
+                    }
+                }
             }
 
             // Encode to DoP
@@ -1859,6 +2308,8 @@ impl PlaybackEngine {
             output
                 .write(&dop_i32_buffer)
                 .map_err(PlaybackFailure::Output)?;
+            last_chunk_frames = dop_i32_buffer.len() as u64 / u64::from(channels).max(1);
+            frames_written += last_chunk_frames;
             play_time_ns.fetch_add(
                 (bytes_read as u64).saturating_mul(1_000_000_000) / dsd_bytes_per_second.max(1),
                 Ordering::Relaxed,
@@ -1871,7 +2322,7 @@ impl PlaybackEngine {
             // Emit position update every ~1 second
             if total_dsd_bytes % dsd_bytes_per_second < (bytes_read as u64) {
                 let elapsed_seconds =
-                    position_base_secs + control.played_frames() as f64 / pcm_sample_rate as f64;
+                    audible_elapsed(position_base_secs, control.played_frames(), pcm_sample_rate);
                 event_bus.emit(Event::PositionChanged(std::time::Duration::from_secs_f64(
                     elapsed_seconds,
                 )));
@@ -2101,6 +2552,75 @@ mod tests {
             "unexpected message: {message}"
         );
         assert!(output, "an output failure must be flagged as such");
+    }
+
+    /// `SongFinished` is only announced once the last queued audio has been
+    /// played: the protocol layer flushes the outputs on it, which would cut
+    /// the tail off.
+    #[tokio::test]
+    async fn song_finished_waits_for_the_tail_to_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("short.wav");
+        write_silent_wav(&wav, 2);
+
+        let (mut engine, bus, _) = test_engine("null");
+        let mut rx = bus.subscribe();
+        let started = std::time::Instant::now();
+        engine.play(playback_song("short.wav", &wav)).await.unwrap();
+        wait_event(&mut rx, |e| matches!(e, Event::SongFinished).then_some(())).await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1800),
+            "finished after {:?}, before the 2 s song played out",
+            started.elapsed()
+        );
+    }
+
+    /// Elapsed time of a range (CUE) song is relative to the track, for both
+    /// the position after a seek and the target of that seek.
+    #[tokio::test]
+    async fn range_song_elapsed_is_track_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("album.wav");
+        write_silent_wav(&wav, 10);
+
+        let (mut engine, _bus, _) = test_engine("null");
+        let mut song = playback_song("album.wav", &wav);
+        song.range = Some((4.0, 8.0));
+        engine.play(song).await.unwrap();
+        engine.seek(1.0).await.expect("seek inside the track");
+        let elapsed = engine.get_elapsed_live().expect("playing").as_secs_f64();
+        assert!(
+            (1.0..2.0).contains(&elapsed),
+            "elapsed {elapsed} is not 1 s into the track"
+        );
+        // Seeking past the track's end clamps to the track, not the file.
+        engine.seek(100.0).await.expect("clamped seek");
+        let elapsed = engine.get_elapsed_live().expect("playing").as_secs_f64();
+        assert!(
+            (4.0..5.0).contains(&elapsed),
+            "elapsed {elapsed} is not at the 4 s track end"
+        );
+        engine.stop().await.unwrap();
+    }
+
+    /// A seek the decoder rejects leaves the reported position where it was
+    /// instead of snapping back to the start of the song.
+    #[tokio::test]
+    async fn failed_seek_keeps_the_elapsed_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("long.wav");
+        write_silent_wav(&wav, 60);
+
+        let (mut engine, _bus, _) = test_engine("null");
+        engine.play(playback_song("long.wav", &wav)).await.unwrap();
+        engine.seek(20.0).await.expect("valid seek");
+        assert!(engine.seek(-1.0).await.is_err());
+        let elapsed = engine.get_elapsed_live().expect("playing").as_secs_f64();
+        assert!(
+            (20.0..21.5).contains(&elapsed),
+            "elapsed {elapsed} lost the 20 s position"
+        );
+        engine.stop().await.unwrap();
     }
 
     #[tokio::test]
