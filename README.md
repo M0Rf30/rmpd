@@ -14,6 +14,7 @@
   <a href="https://github.com/M0Rf30/rmpd/actions/workflows/security.yml"><img src="https://github.com/M0Rf30/rmpd/workflows/Security%20Audit/badge.svg" alt="Security Audit"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
   <a href="https://github.com/M0Rf30/rmpd/releases/latest"><img src="https://img.shields.io/github/v/release/M0Rf30/rmpd" alt="Latest release"></a>
+  <a href="https://ko-fi.com/W7W61U8IUL"><img src="https://img.shields.io/badge/Ko--fi-Support%20Me-ff5e5b?logo=ko-fi&logoColor=white" alt="Ko-fi"></a>
 </p>
 
 <p align="center">
@@ -75,6 +76,7 @@ The full index is in [docs/README.md](docs/README.md).
 
 - Contributing: fork, branch, make your change with tests, run `cargo fmt` and `cargo clippy`, open a pull request ([development guide](docs/development/contributing.md), [CI.md](CI.md))
 - Issues: <https://github.com/M0Rf30/rmpd/issues>
+- Support the project on [Ko-fi](https://ko-fi.com/W7W61U8IUL)
 - License: [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option
 
 Inspired by [MPD](https://www.musicpd.org/); built on [Symphonia](https://github.com/pdeljanov/Symphonia) and [cpal](https://github.com/RustAudio/cpal).
