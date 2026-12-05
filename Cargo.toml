@@ -78,8 +78,8 @@ cbc = "0.2"                       # CBC mode (pure Rust RustCrypto; HLS AES-128 
 # Advanced features
 mdns-sd = "0.22"                  # Network discovery
 mpris-server = { version = "0.11", features = ["tokio"] }  # MPRIS D-Bus media player interface
-# TODO: back to crates.io once attilagyorffy/chromaprint-next#2 is released
-chromaprint-next = { git = "https://github.com/M0Rf30/chromaprint-next", branch = "improvements/deps-and-review" }  # Audio fingerprinting (pure-Rust Chromaprint)
+# TODO: back to crates.io once upstream publishes a release with #2
+chromaprint-next = { git = "https://github.com/attilagyorffy/chromaprint-next", rev = "6eb8d2aba5ff171a2d54bd613e9342c26654d25c" }  # Audio fingerprinting (pure-Rust Chromaprint)
 base64 = "0.23"                   # Base64 encoding
 nix = { version = "0.32", features = ["process", "fs", "socket"] }  # daemonize: fork/setsid/dup2; systemd socket activation: getsockname
 
