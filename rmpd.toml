@@ -106,7 +106,7 @@ zeroconf_enabled = true
 # Last.fm / libre.fm. Get api_key + api_secret at
 # https://www.last.fm/api/account/create, then a permanent session_key via the
 # web auth flow (auth.getToken -> https://www.last.fm/api/auth/?api_key=KEY&token=TOKEN
-# -> auth.getSession signed with md5; see the README "Scrobbling" section).
+# -> auth.getSession signed with md5; see docs/integrations/scrobbling-webhooks.md).
 # [[integration]]
 # name = "lastfm"
 # type = "lastfm"

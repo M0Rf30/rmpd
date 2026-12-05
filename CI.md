@@ -67,14 +67,13 @@ Runs on pull requests and pushes that touch `.github/workflows/**`, `**.toml`, `
 
 #### Security Workflow (`.github/workflows/security.yml`)
 
-Runs on push/PR when `**/Cargo.toml` or `**/Cargo.lock` change, daily at 00:00 UTC, and via
-`workflow_dispatch`.
+Runs on push to `main` and on PRs targeting `main` when `**/Cargo.toml`, `**/Cargo.lock` or
+`deny.toml` change, and via `workflow_dispatch` (there is no schedule).
 
 **Jobs:**
 
-1. **Security Audit** - `cargo audit --deny warnings` (CVE scanning via `cargo-audit`)
-2. **Cargo Deny** - `cargo deny check` (licenses, advisories, bans, sources; see `deny.toml`)
-3. **Supply Chain Security** - `cargo vet --locked`, wrapped in `continue-on-error: true` so a
+1. **Cargo Deny** - `cargo deny check` (licenses, advisories, bans, sources; see `deny.toml`)
+2. **Supply Chain Security** - `cargo vet --locked`, wrapped in `continue-on-error: true` so a
    failure does not block the workflow
 
 #### Release Workflow (`.github/workflows/release.yml`)
@@ -163,8 +162,8 @@ cargo doc-check     # doc --workspace --no-deps --all-features
 
 ### Cargo Audit
 
-Scans dependencies for known security vulnerabilities. This is what the `Security Audit` job
-in `security.yml` runs:
+Scans dependencies for known security vulnerabilities. `security.yml` does not run it (the
+workflow's `Cargo Deny` job covers advisories); run it locally if wanted:
 
 ```bash
 # Install
@@ -173,7 +172,7 @@ cargo install cargo-audit
 # Run audit
 cargo audit
 
-# Deny warnings (matches CI)
+# Deny warnings
 cargo audit --deny warnings
 ```
 
@@ -280,7 +279,7 @@ Install recommended Rust tools:
 rustup component add rustfmt clippy
 
 # Additional tools used by CI jobs
-cargo install cargo-audit        # Security Audit job
+cargo install cargo-audit        # optional, local only
 cargo install cargo-deny         # Cargo Deny job
 cargo install cargo-machete      # Lint Dependencies job
 cargo install cargo-llvm-cov     # Coverage job
