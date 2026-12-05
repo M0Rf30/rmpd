@@ -46,5 +46,5 @@ alsa = { version = "0.12", optional = true }
 [dev-dependencies]
 rmpd-core = { workspace = true, features = ["test-utils"] }
 tempfile = "3"
-approx = "0.5"
+approx = "0.7"
 toml.workspace = true

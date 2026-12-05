@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use aes::Aes128;
 use cbc::cipher::block_padding::Pkcs7;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use parking_lot::Mutex;
 use reqwest::blocking::Client;
 use rmpd_core::config::StreamConfig;
@@ -199,7 +199,7 @@ fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> io::Result<
         .map_err(|_| invalid("invalid AES-128 key or IV length"))?;
     let mut buf = data.to_vec();
     let len = cipher
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .decrypt_padded::<Pkcs7>(&mut buf)
         .map_err(|_| invalid("HLS segment decryption failed (bad key or padding)"))?
         .len();
     buf.truncate(len);
@@ -717,7 +717,7 @@ pub(crate) fn open_hls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cbc::cipher::BlockEncryptMut;
+    use cbc::cipher::BlockModeEncrypt;
     use cbc::cipher::block_padding::NoPadding;
 
     fn hex(s: &str) -> Vec<u8> {
@@ -841,7 +841,7 @@ mod tests {
         let mut ct = hex("7649abac8119b246cee98e9b12e9197d");
         let plain = cbc::Decryptor::<Aes128>::new_from_slices(&key, &iv)
             .expect("key/iv")
-            .decrypt_padded_mut::<NoPadding>(&mut ct)
+            .decrypt_padded::<NoPadding>(&mut ct)
             .expect("decrypt")
             .to_vec();
         assert_eq!(plain, hex("6bc1bee22e409f96e93d7e117393172a"));
@@ -856,7 +856,7 @@ mod tests {
         buf[..100].copy_from_slice(&plain);
         let n = cbc::Encryptor::<Aes128>::new_from_slices(&key, &iv)
             .expect("key/iv")
-            .encrypt_padded_mut::<Pkcs7>(&mut buf, 100)
+            .encrypt_padded::<Pkcs7>(&mut buf, 100)
             .expect("encrypt")
             .len();
         assert_eq!(n, 112);

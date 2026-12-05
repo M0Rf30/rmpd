@@ -41,7 +41,7 @@ sha2.workspace = true
 chromaprint-next = { workspace = true, optional = true }
 base64.workspace = true
 rayon.workspace = true
-icu_collator = "2.3.1"
+icu_collator = "2.4.1"
 regex = "1"
 
 

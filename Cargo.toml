@@ -55,14 +55,14 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 
 # Database & Storage
 rusqlite = { version = "0.43", features = ["bundled"] }
-toml = "1.1"
-parking_lot = "0.12"
+toml = "1.2"
+parking_lot = "0.13"
 
 
 # Utilities
 clap = { version = "4", features = ["derive"] }
-notify = "8"
-notify-debouncer-full = "0.7"
+notify = "9"
+notify-debouncer-full = "0.8"
 camino = "1"
 serde = { version = "1", features = ["derive"] }
 bytes = "1"
@@ -71,16 +71,16 @@ dirs = "7"
 sha2 = "0.11"
 serde_json = "1"
 md-5 = "0.11"                    # MD5 (Last.fm API signatures; protocol-mandated)
-aes = "0.8"                       # AES-128 block cipher (pure Rust RustCrypto; HLS segment decryption)
-cbc = "0.1"                       # CBC mode (pure Rust RustCrypto; HLS AES-128 segments)
+aes = "0.9"                       # AES-128 block cipher (pure Rust RustCrypto; HLS segment decryption)
+cbc = "0.2"                       # CBC mode (pure Rust RustCrypto; HLS AES-128 segments)
 
 # Advanced features
-mdns-sd = "0.21"                  # Network discovery
-mpris-server = { version = "0.10", features = ["tokio"] }  # MPRIS D-Bus media player interface
+mdns-sd = "0.22"                  # Network discovery
+mpris-server = { version = "0.11", features = ["tokio"] }  # MPRIS D-Bus media player interface
 # TODO: back to crates.io once attilagyorffy/chromaprint-next#2 is released
 chromaprint-next = { git = "https://github.com/M0Rf30/chromaprint-next", branch = "improvements/deps-and-review" }  # Audio fingerprinting (pure-Rust Chromaprint)
 base64 = "0.23"                   # Base64 encoding
-nix = { version = "0.31", features = ["process", "fs", "socket"] }  # daemonize: fork/setsid/dup2; systemd socket activation: getsockname
+nix = { version = "0.32", features = ["process", "fs", "socket"] }  # daemonize: fork/setsid/dup2; systemd socket activation: getsockname
 
 # Shared workspace crates
 rmpd-core = { path = "rmpd-core" }
