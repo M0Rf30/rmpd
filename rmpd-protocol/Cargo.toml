@@ -48,7 +48,7 @@ mdns-sd.workspace = true
 # AppKit main-thread run loop). Must run on the main thread, so it stays here
 # rather than in rmpd-integrations. MPRIS (Linux) lives in rmpd-integrations.
 [target.'cfg(target_os = "macos")'.dependencies]
-souvlaki = "0.8"
+souvlaki = "0.9"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3", features = ["NSTimer"] }
