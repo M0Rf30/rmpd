@@ -612,7 +612,7 @@ impl SubsonicSource {
 
     /// Walk the whole server hierarchy breadth-first, one level of
     /// `getMusicDirectory` requests at a time with bounded concurrency. A
-    /// directory the server reports as gone ([`is_gone`]) is logged and
+    /// directory the server reports as gone (`is_gone`) is logged and
     /// skipped; any other failure aborts the walk, because the result feeds
     /// a full resync that deletes every song missing from it. Each directory
     /// id is visited once, so a server that links a directory under two
@@ -801,7 +801,7 @@ impl MusicSource for SubsonicSource {
     /// Albums are listed via paginated `getAlbumList2` (one cheap request per
     /// 500 albums, instead of a `getArtists` + per-artist `getArtist` walk),
     /// then each album's songs are fetched with bounded concurrency. An album
-    /// the server reports as gone ([`is_gone`]) is logged and skipped; any other
+    /// the server reports as gone (`is_gone`) is logged and skipped; any other
     /// failure aborts the listing, because the result feeds a full resync that
     /// deletes every song missing from it.
     ///
