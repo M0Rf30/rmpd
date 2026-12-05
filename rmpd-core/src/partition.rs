@@ -1,41 +1,25 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::event::EventBus;
-use crate::messaging::MessageBroker;
-use crate::queue::Queue;
-use crate::state::PlayerStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
-/// Represents a single partition with its own playback state
+/// Name of the partition that always exists and cannot be deleted.
+pub const DEFAULT_PARTITION: &str = "default";
+
+/// A named partition.
 ///
-/// Each partition has independent:
-/// - Queue (playlist)
-/// - Player status (playing, paused, stopped)
-/// - Playback engine
-/// - Output assignments
+/// rmpd partitions are *output groups*: a partition owns a set of audio
+/// outputs, and clients select which group `outputs`, `enableoutput`,
+/// `moveoutput`, ... act on. The queue, player and playback status are
+/// daemon-wide and shared by every partition; MPD's per-partition queues and
+/// players are not implemented.
 #[derive(Clone, Debug)]
 pub struct PartitionState {
     /// Partition name
     pub name: String,
-
-    /// Playback queue for this partition
-    pub queue: Arc<RwLock<Queue>>,
-
-    /// Player status (current song, position, state, etc.)
-    pub status: Arc<RwLock<PlayerStatus>>,
-
-    /// Lock-free state access for performance
-    pub atomic_state: Arc<std::sync::atomic::AtomicU8>,
-
-    /// Event bus for this partition
-    pub event_bus: EventBus,
-
-    /// Message broker for client messaging
-    pub message_broker: MessageBroker,
 
     /// Output IDs assigned to this partition
     pub assigned_outputs: Arc<RwLock<Vec<u32>>>,
@@ -44,19 +28,8 @@ pub struct PartitionState {
 impl PartitionState {
     /// Create a new partition with the given name
     pub fn new(name: String) -> Self {
-        let event_bus = EventBus::new();
-        let status = Arc::new(RwLock::new(PlayerStatus::default()));
-        let atomic_state = Arc::new(std::sync::atomic::AtomicU8::new(
-            crate::state::PlayerState::Stop as u8,
-        ));
-
         Self {
             name,
-            queue: Arc::new(RwLock::new(Queue::new())),
-            status,
-            atomic_state,
-            event_bus,
-            message_broker: MessageBroker::new(),
             assigned_outputs: Arc::new(RwLock::new(Vec::new())),
         }
     }
@@ -91,6 +64,10 @@ pub struct PartitionInfo {
 /// Manager for multiple partitions
 pub struct PartitionManager {
     partitions: RwLock<HashMap<String, Arc<PartitionState>>>,
+    /// Which partition each connected client (by connection id) is in.
+    /// Deleting a partition moves its clients back to "default". Held only
+    /// for short non-async critical sections.
+    clients: Mutex<HashMap<u64, String>>,
     /// Creation order of partition names, "default" always first. MPD lists
     /// `listpartitions` in creation order, not alphabetically; a plain
     /// `HashMap` iteration order would not match that.
@@ -103,16 +80,59 @@ const MAX_PARTITIONS: usize = 16;
 impl PartitionManager {
     /// Create a new partition manager with a default partition
     pub fn new() -> Arc<Self> {
-        let mut partitions = HashMap::new();
-        // Always pre-populate the "default" partition — MPD always has it
-        partitions.insert(
-            "default".to_string(),
-            Arc::new(PartitionState::new("default".to_string())),
-        );
-        Arc::new(Self {
-            partitions: RwLock::new(partitions),
-            order: RwLock::new(vec!["default".to_string()]),
-        })
+        Arc::new(Self::default())
+    }
+
+    /// Record that client `id` is connected, in the "default" partition.
+    pub fn register_client(&self, id: u64) {
+        self.clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, DEFAULT_PARTITION.to_string());
+    }
+
+    /// Forget a disconnected client.
+    pub fn unregister_client(&self, id: u64) {
+        self.clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    /// The partition client `id` is in, or `None` if it is not registered.
+    /// Reflects a deletion that moved the client back to "default".
+    pub fn client_partition(&self, id: u64) -> Option<String> {
+        self.clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+    }
+
+    /// Put client `id` into partition `name`. Fails if there is no such
+    /// partition. Registers the client if it was not yet known.
+    pub async fn set_client_partition(&self, id: u64, name: &str) -> Result<(), String> {
+        // Hold the partitions lock across the insert so a concurrent
+        // `delete_partition` cannot remove `name` between check and insert.
+        let partitions = self.partitions.read().await;
+        if !partitions.contains_key(name) {
+            return Err(format!("Partition not found: {}", name));
+        }
+        self.clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, name.to_string());
+        Ok(())
+    }
+
+    /// Number of clients currently in partition `name`.
+    pub fn client_count(&self, name: &str) -> usize {
+        self.clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|p| p.as_str() == name)
+            .count()
     }
 
     /// Create a new partition
@@ -137,7 +157,7 @@ impl PartitionManager {
     /// Delete a partition
     pub async fn delete_partition(&self, name: &str) -> Result<(), String> {
         // Cannot delete default partition
-        if name == "default" {
+        if name == DEFAULT_PARTITION {
             return Err("Cannot delete default partition".to_string());
         }
 
@@ -154,6 +174,17 @@ impl PartitionManager {
 
         partitions.remove(name);
         self.order.write().await.retain(|n| n != name);
+        // Clients of the deleted partition fall back to "default".
+        for p in self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            if p == name {
+                *p = DEFAULT_PARTITION.to_string();
+            }
+        }
         Ok(())
     }
 
@@ -235,10 +266,17 @@ impl PartitionManager {
 }
 
 impl Default for PartitionManager {
+    /// A manager holding only the always-present "default" partition.
     fn default() -> Self {
+        let mut partitions = HashMap::new();
+        partitions.insert(
+            DEFAULT_PARTITION.to_string(),
+            Arc::new(PartitionState::new(DEFAULT_PARTITION.to_string())),
+        );
         Self {
-            partitions: RwLock::new(HashMap::new()),
-            order: RwLock::new(Vec::new()),
+            partitions: RwLock::new(partitions),
+            clients: Mutex::new(HashMap::new()),
+            order: RwLock::new(vec![DEFAULT_PARTITION.to_string()]),
         }
     }
 }
@@ -387,5 +425,40 @@ mod tests {
         let result = manager.create_partition("one_too_many".to_string()).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Too many partitions"));
+    }
+
+    #[tokio::test]
+    async fn test_default_manager_contains_default_partition() {
+        let manager = PartitionManager::default();
+        assert!(manager.get_partition("default").await.is_some());
+        assert_eq!(manager.list_partitions().await, vec!["default".to_string()]);
+        assert!(manager.delete_partition("default").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_deleting_partition_moves_its_clients_to_default() {
+        let manager = PartitionManager::new();
+        manager.create_partition("room".to_string()).await.unwrap();
+        manager.register_client(1);
+        manager.register_client(2);
+        manager.set_client_partition(1, "room").await.unwrap();
+        assert_eq!(manager.client_count("room"), 1);
+        assert_eq!(manager.client_count("default"), 1);
+
+        manager.delete_partition("room").await.unwrap();
+
+        assert_eq!(manager.client_partition(1).as_deref(), Some("default"));
+        assert_eq!(manager.client_partition(2).as_deref(), Some("default"));
+        assert_eq!(manager.client_count("room"), 0);
+        assert!(manager.set_client_partition(1, "room").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_unregister_client() {
+        let manager = PartitionManager::new();
+        manager.register_client(7);
+        manager.unregister_client(7);
+        assert_eq!(manager.client_partition(7), None);
+        assert_eq!(manager.client_count("default"), 0);
     }
 }

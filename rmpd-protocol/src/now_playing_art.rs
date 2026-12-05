@@ -69,6 +69,12 @@ pub fn cache_artwork(dir: &Path, bytes: &[u8], mime: &str) -> std::io::Result<Pa
     );
     let path = dir.join(name);
     if path.exists() {
+        // Mark it fresh so pruning (oldest first) never evicts the picture
+        // that is on screen. Best effort.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return Ok(path);
     }
 
@@ -104,27 +110,46 @@ fn prune_cache(dir: &Path, keep: usize) {
     }
 }
 
-/// Last published picture: the song it belongs to, and the URL handed out.
+/// Identity of a published picture: music directory, song path and the cache
+/// directory it was written to.
+type PublishedKey = (Option<String>, String, PathBuf);
+
+/// Last published picture: its key, and the URL handed out.
 ///
 /// Artwork lookup reads and probes the file, and the media panel asks for a
 /// refresh on every position tick, so the answer is memoised per song.
-static PUBLISHED: std::sync::Mutex<Option<(String, Option<String>)>> = std::sync::Mutex::new(None);
+static PUBLISHED: std::sync::Mutex<Option<(PublishedKey, Option<String>)>> =
+    std::sync::Mutex::new(None);
 
 /// `file://` URL of the artwork for `song_path`, ready for the OS media surface.
 ///
 /// Returns `None` when the song has no embedded picture and no cover file next
 /// to it. Resolved paths are relative to the music directory.
 pub fn artwork_url_for_song(music_dir: Option<&str>, song_path: &str) -> Option<String> {
-    if let Ok(cache) = PUBLISHED.lock()
-        && let Some((path, url)) = cache.as_ref()
-        && path == song_path
+    artwork_url_for_song_in(&cache_dir(), music_dir, song_path)
+}
+
+/// [`artwork_url_for_song`] publishing into `cache` instead of [`cache_dir`].
+fn artwork_url_for_song_in(
+    cache: &Path,
+    music_dir: Option<&str>,
+    song_path: &str,
+) -> Option<String> {
+    let key: PublishedKey = (
+        music_dir.map(str::to_owned),
+        song_path.to_owned(),
+        cache.to_path_buf(),
+    );
+    if let Ok(published) = PUBLISHED.lock()
+        && let Some((cached_key, url)) = published.as_ref()
+        && *cached_key == key
     {
         return url.clone();
     }
 
-    let url = resolve_artwork_url(music_dir, song_path);
-    if let Ok(mut cache) = PUBLISHED.lock() {
-        *cache = Some((song_path.to_string(), url.clone()));
+    let url = resolve_artwork_url(cache, music_dir, song_path);
+    if let Ok(mut published) = PUBLISHED.lock() {
+        *published = Some((key, url.clone()));
     }
     url
 }
@@ -147,10 +172,10 @@ fn file_url(path: &Path) -> String {
     url
 }
 
-fn resolve_artwork_url(music_dir: Option<&str>, song_path: &str) -> Option<String> {
+fn resolve_artwork_url(cache: &Path, music_dir: Option<&str>, song_path: &str) -> Option<String> {
     let absolute = rmpd_core::path::resolve_path(song_path, music_dir);
     let (bytes, mime) = artwork_for_song(Path::new(&absolute))?;
-    let file = match cache_artwork(&cache_dir(), &bytes, &mime) {
+    let file = match cache_artwork(cache, &bytes, &mime) {
         Ok(file) => file,
         Err(error) => {
             debug!("now playing: could not cache artwork: {error}");
@@ -394,17 +419,56 @@ mod tests {
     #[test]
     fn song_with_embedded_art_yields_a_file_url() {
         let dir = tempdir();
+        let cache = tempdir();
         build_flac_with_picture(&dir);
-        let url = artwork_url_for_song(Some(dir.to_str().unwrap()), "with-art.flac")
+        let music = dir.to_str().unwrap();
+        let url = artwork_url_for_song_in(&cache, Some(music), "with-art.flac")
             .expect("embedded picture should produce a url");
 
         assert!(url.starts_with("file:///"), "unexpected url: {url}");
         let path = url.trim_start_matches("file://");
+        assert!(Path::new(path).starts_with(&cache));
         assert_eq!(std::fs::read(path).unwrap(), PICTURE_PAYLOAD);
         assert_eq!(
-            artwork_url_for_song(Some(dir.to_str().unwrap()), "with-art.flac"),
+            artwork_url_for_song_in(&cache, Some(music), "with-art.flac"),
             Some(url)
         );
+    }
+
+    #[test]
+    fn same_song_path_in_another_music_dir_is_not_served_from_the_memo() {
+        let with_art = tempdir();
+        let without_art = tempdir();
+        let cache = tempdir();
+        build_flac_with_picture(&with_art);
+        std::fs::copy(fixture("basic.flac"), without_art.join("with-art.flac")).unwrap();
+
+        assert!(
+            artwork_url_for_song_in(&cache, Some(with_art.to_str().unwrap()), "with-art.flac")
+                .is_some()
+        );
+        assert_eq!(
+            artwork_url_for_song_in(&cache, Some(without_art.to_str().unwrap()), "with-art.flac"),
+            None
+        );
+    }
+
+    #[test]
+    fn reusing_a_cached_picture_refreshes_its_mtime() {
+        let cache = tempdir();
+        let path = cache_artwork(&cache, b"picture", "image/png").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        cache_artwork(&cache, b"picture", "image/png").unwrap();
+
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(mtime > old + std::time::Duration::from_secs(60));
     }
 
     #[test]
@@ -413,7 +477,7 @@ mod tests {
         let flac = dir.join("plain.flac");
         std::fs::copy(fixture("basic.flac"), &flac).unwrap();
         assert_eq!(
-            artwork_url_for_song(Some(dir.to_str().unwrap()), "plain.flac"),
+            artwork_url_for_song_in(&tempdir(), Some(dir.to_str().unwrap()), "plain.flac"),
             None
         );
     }
@@ -424,7 +488,7 @@ mod tests {
         let flac = build_flac_with_picture(&dir);
         std::fs::copy(&flac, dir.join("with art.flac")).unwrap();
 
-        let url = artwork_url_for_song(Some(dir.to_str().unwrap()), "with art.flac")
+        let url = artwork_url_for_song_in(&tempdir(), Some(dir.to_str().unwrap()), "with art.flac")
             .expect("the picture should still be found");
 
         assert!(url.starts_with("file:///"), "unexpected url: {url}");

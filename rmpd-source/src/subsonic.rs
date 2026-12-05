@@ -33,15 +33,17 @@ fn enc(s: &str) -> String {
 }
 
 /// Derive a file extension for the virtual path so clients can infer the codec
-/// (e.g. rmpc shows "flac"). Prefer the server-reported `suffix`; when absent,
-/// map the MIME `content_type`. The extension MUST be one of
-/// `rmpd_source`'s known audio extensions so `resolve_stream_uri` can strip it
+/// (e.g. rmpc shows "flac"). Prefer the server-reported `suffix`; when absent
+/// or not a known audio extension, map the MIME `content_type`. The extension
+/// is always one of `rmpd_source`'s known audio extensions (an unknown suffix
+/// such as `m4b` is dropped, not appended) so `resolve_stream_uri` can strip it
 /// back off to recover the bare id.
 fn file_ext_for(c: &opensubsonic::data::Child) -> Option<String> {
-    if let Some(s) = c.suffix.as_deref()
-        && !s.is_empty()
-    {
-        return Some(s.to_ascii_lowercase());
+    if let Some(s) = c.suffix.as_deref() {
+        let ext = s.trim_start_matches('.').to_ascii_lowercase();
+        if crate::AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+            return Some(ext);
+        }
     }
     c.content_type
         .as_deref()
@@ -83,7 +85,9 @@ fn mime_to_ext(mime: &str) -> Option<&'static str> {
 /// `SourceError::Unreachable`; everything else to `SourceError::Protocol`.
 pub fn map_err(e: SubsonicError) -> SourceError {
     match e {
-        SubsonicError::Http(e) => SourceError::Unreachable(e.to_string()),
+        // reqwest's `Display` includes the request URL, whose query string carries the
+        // `apiKey` (or the token + salt): strip it so credentials never reach logs.
+        SubsonicError::Http(e) => SourceError::Unreachable(e.without_url().to_string()),
         SubsonicError::Api(SubsonicApiError { code, message, .. }) => match code {
             // 40 WrongCredentials, 41 TokenAuthNotSupported,
             // 42 AuthMechanismNotSupported, 43 ConflictingAuthentication,
@@ -237,6 +241,11 @@ pub struct SubsonicSource {
 
 // ─── Factory ─────────────────────────────────────────────────────────────────
 
+/// Time allowed to establish a connection to the server.
+const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Time allowed for one whole API request (including reading the response body).
+const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Setting keys accepted in a `[[source]] type = "subsonic"` block.
 pub const SETTINGS: &[&str] = &[
     "url",
@@ -256,14 +265,15 @@ pub fn subsonic_source_factory(cfg: &SourceConfig) -> Result<Box<dyn MusicSource
     // Build the HTTP client first so we can set TLS options before handing it to the
     // Subsonic client, avoiding the double-construction `with_danger_accept_invalid_certs`
     // would cause.
-    let http = if sc.accept_invalid_certs {
-        reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .map_err(|e| SourceError::Config(format!("cannot build HTTP client: {e}")))?
-    } else {
-        reqwest::Client::new()
-    };
+    // Bounded timeouts: a server that accepts the connection and then stalls must not hang
+    // `ping`/`list_all`/`browse` (and with them every later source sync) forever. Streaming
+    // never goes through this client (`stream_url` only builds a URL).
+    let http = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .danger_accept_invalid_certs(sc.accept_invalid_certs)
+        .build()
+        .map_err(|e| SourceError::Config(format!("cannot build HTTP client: {e}")))?;
 
     let auth = if let Some(key) = sc.api_key {
         Auth::api_key(key)
@@ -315,23 +325,33 @@ impl SubsonicSource {
         self.map_song_with_fallback(c, None, None)
     }
 
-    /// Like [`map_song`](Self::map_song), but fills in artist/album from
-    /// `fallback_artist`/`fallback_album` when `c` omits them (some servers
-    /// only populate those on `getSong`/`search3`, not on `getAlbum`
-    /// children). Resolves the fallback inline instead of cloning `c`.
+    /// Like [`map_song`](Self::map_song), with the containing album's
+    /// `album_artist`/`album` (from `getAlbum`) when known.
+    ///
+    /// The directory and the `albumartist` tag use the album artist, so every
+    /// track of a compilation (or a "feat." track) stays under one
+    /// `<artist>/<album>` directory, matching what `browse` lists; the track's
+    /// own artist only feeds the `artist` tag. Without album context
+    /// (`getSong`/`search3` results) the track artist stands in for it. The
+    /// album name fills in for a child that omits it (some servers only populate
+    /// it on `getSong`/`search3`, not on `getAlbum` children).
     fn map_song_with_fallback(
         &self,
         c: &opensubsonic::data::Child,
-        fallback_artist: Option<&str>,
+        album_artist: Option<&str>,
         fallback_album: Option<&str>,
     ) -> Song {
-        let artist_ref = c.artist.as_deref().or(fallback_artist);
+        let artist_ref = c.artist.as_deref().or(album_artist);
+        let album_artist_ref = album_artist.or(c.artist.as_deref());
         let album_ref = c.album.as_deref().or(fallback_album);
-        let artist = artist_ref.unwrap_or("Unknown Artist");
-        let album = album_ref.unwrap_or("Unknown Album");
 
-        let dir = format!("{}/{}/{}", self.name, enc(artist), enc(album));
-        build_song(c, &dir, artist_ref, album_ref)
+        let dir = format!(
+            "{}/{}/{}",
+            self.name,
+            enc(album_artist_ref.unwrap_or("Unknown Artist")),
+            enc(album_ref.unwrap_or("Unknown Album"))
+        );
+        build_song(c, &dir, artist_ref, album_artist_ref, album_ref)
     }
 
     /// Map a track found while walking the server's directory tree.
@@ -339,7 +359,13 @@ impl SubsonicSource {
     /// (`<name>/<folder>/...`); the tags are the server's, without the
     /// "Unknown Artist/Album" placeholders the tag layout needs for its path.
     fn map_folder_song(&self, c: &opensubsonic::data::Child, dir_path: &str) -> Song {
-        build_song(c, dir_path, c.artist.as_deref(), c.album.as_deref())
+        build_song(
+            c,
+            dir_path,
+            c.artist.as_deref(),
+            c.artist.as_deref(),
+            c.album.as_deref(),
+        )
     }
 }
 
@@ -352,6 +378,7 @@ fn build_song(
     c: &opensubsonic::data::Child,
     dir: &str,
     artist_ref: Option<&str>,
+    album_artist_ref: Option<&str>,
     album_ref: Option<&str>,
 ) -> Song {
     let leaf = match file_ext_for(c) {
@@ -367,7 +394,8 @@ fn build_song(
 
     if let Some(a) = artist_ref {
         tags.push((intern_tag_key("artist"), a.to_owned()));
-        // albumartist defaults to artist when no dedicated field is available
+    }
+    if let Some(a) = album_artist_ref {
         tags.push((intern_tag_key("albumartist"), a.to_owned()));
     }
     if let Some(alb) = album_ref {
@@ -408,16 +436,15 @@ fn build_song(
 }
 
 impl SubsonicSource {
-    /// Like [`map_song`](Self::map_song), but fills in artist/album from the
-    /// containing album when a `getAlbum` child omits them (some servers only
-    /// populate those on `getSong`/`search3`).
+    /// Map a `getAlbum` child using its containing album's artist and name
+    /// (see [`map_song_with_fallback`](Self::map_song_with_fallback)).
     fn map_album_song(
         &self,
         c: &opensubsonic::data::Child,
-        fallback_artist: Option<&str>,
-        fallback_album: Option<&str>,
+        album_artist: Option<&str>,
+        album: Option<&str>,
     ) -> Song {
-        self.map_song_with_fallback(c, fallback_artist, fallback_album)
+        self.map_song_with_fallback(c, album_artist, album)
     }
 }
 
@@ -585,9 +612,11 @@ impl SubsonicSource {
 
     /// Walk the whole server hierarchy breadth-first, one level of
     /// `getMusicDirectory` requests at a time with bounded concurrency. A
-    /// directory that fails to load is logged and skipped (like a failing
-    /// album in the tag layout); each directory id is visited once, so a
-    /// server that links a directory under two parents cannot loop.
+    /// directory the server reports as gone (`is_gone`) is logged and
+    /// skipped; any other failure aborts the walk, because the result feeds
+    /// a full resync that deletes every song missing from it. Each directory
+    /// id is visited once, so a server that links a directory under two
+    /// parents cannot loop.
     async fn list_folders(&self) -> SourceResult<Vec<Song>> {
         /// Concurrent in-flight `getMusicDirectory` requests.
         const CONCURRENCY: usize = 8;
@@ -623,11 +652,12 @@ impl SubsonicSource {
                                 .filter(|(_, id)| seen.insert(id.clone())),
                         );
                     }
-                    Err(e) => tracing::warn!(
+                    Err(e) if is_gone(&e) => tracing::warn!(
                         "subsonic source '{}': skipping directory {id} ({})",
                         self.name,
                         map_err(e)
                     ),
+                    Err(e) => return Err(map_err(e)),
                 }
             }
             frontier = next;
@@ -660,6 +690,14 @@ impl SubsonicSource {
         }
         Ok(level.into_entries())
     }
+}
+
+/// Whether `e` is the server's "requested data was not found" answer (code 70):
+/// the item vanished between listing and fetching, so omitting it from a catalog
+/// walk is accurate. Every other error (timeout, 5xx, auth, …) means the walk
+/// is incomplete and must not be mistaken for a smaller catalog.
+fn is_gone(e: &SubsonicError) -> bool {
+    matches!(e, SubsonicError::Api(SubsonicApiError { code: 70, .. }))
 }
 
 // ─── MusicSource impl ────────────────────────────────────────────────────────
@@ -762,9 +800,10 @@ impl MusicSource for SubsonicSource {
     ///
     /// Albums are listed via paginated `getAlbumList2` (one cheap request per
     /// 500 albums, instead of a `getArtists` + per-artist `getArtist` walk),
-    /// then each album's songs are fetched with bounded concurrency. A single
-    /// album that fails to load is logged and skipped rather than aborting the
-    /// whole sync.
+    /// then each album's songs are fetched with bounded concurrency. An album
+    /// the server reports as gone (`is_gone`) is logged and skipped; any other
+    /// failure aborts the listing, because the result feeds a full resync that
+    /// deletes every song missing from it.
     ///
     /// With `layout = "folders"` the catalog is instead the server's directory
     /// tree, walked through `getIndexes` + `getMusicDirectory`.
@@ -806,38 +845,36 @@ impl MusicSource for SubsonicSource {
         }
 
         // 2. Fetch each album's songs concurrently, mapping to rmpd songs.
-        let songs: Vec<Song> = futures::stream::iter(albums)
+        let results = futures::stream::iter(albums)
             .map(|album| async move {
                 match self.client.get_album(&album.id).await {
-                    Ok(detail) => {
-                        let fb_artist = detail.artist.clone();
-                        let fb_album = Some(detail.name.clone());
-                        detail
-                            .song
-                            .iter()
-                            .map(|c| {
-                                self.map_album_song(c, fb_artist.as_deref(), fb_album.as_deref())
-                            })
-                            .collect::<Vec<Song>>()
-                    }
-                    Err(e) => {
+                    Ok(detail) => Ok(detail
+                        .song
+                        .iter()
+                        .map(|c| {
+                            self.map_album_song(c, detail.artist.as_deref(), Some(&detail.name))
+                        })
+                        .collect::<Vec<Song>>()),
+                    Err(e) if is_gone(&e) => {
                         tracing::warn!(
                             "subsonic source '{}': skipping album {} ({})",
                             self.name,
                             album.id,
                             map_err(e)
                         );
-                        Vec::new()
+                        Ok(Vec::new())
                     }
+                    Err(e) => Err(map_err(e)),
                 }
             })
             .buffer_unordered(CONCURRENCY)
-            .collect::<Vec<Vec<Song>>>()
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+            .collect::<Vec<SourceResult<Vec<Song>>>>()
+            .await;
 
+        let mut songs = Vec::new();
+        for album_songs in results {
+            songs.extend(album_songs?);
+        }
         Ok(songs)
     }
 
@@ -1519,6 +1556,17 @@ mod tests {
         String,
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     ) {
+        spawn_folder_server_failing(None).await
+    }
+
+    /// [`spawn_folder_server`], answering `getMusicDirectory` for `fail_id`
+    /// with an HTTP 500 (a transient server failure, not "not found").
+    async fn spawn_folder_server_failing(
+        fail_id: Option<&'static str>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1544,6 +1592,15 @@ mod tests {
                         .find_map(|kv| kv.strip_prefix("id="))
                         .unwrap_or("")
                         .to_owned();
+                    if target.contains("getMusicDirectory") && fail_id == Some(id.as_str()) {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
                     let body = if target.contains("getIndexes") {
                         serde_json::json!({"indexes": {
                             "index": [{"name": "A", "artist": [{"id": "f1", "name": "Albums"}]}],
@@ -1613,7 +1670,7 @@ mod tests {
             .map(|s| s.path.to_string())
             .collect();
         paths.sort();
-        // `Broken` fails (skipped, not fatal); the doubly linked `f2` is
+        // `Broken` is reported as not found (skipped, not fatal); the doubly linked `f2` is
         // fetched once, so its tracks appear once.
         assert_eq!(
             paths,
@@ -1627,6 +1684,107 @@ mod tests {
         let hits = hits.lock().expect("lock");
         assert_eq!(hits.get("f2"), Some(&1), "directory ids are visited once");
         assert_eq!(hits.get("f3"), Some(&1));
+    }
+
+    /// A directory that fails for any reason but "not found" (here an HTTP 500)
+    /// makes the walk incomplete: `list_all` must fail rather than return a
+    /// shorter catalog, which `sync_source` would mirror by deleting the
+    /// missing subtree.
+    #[tokio::test]
+    async fn list_all_fails_when_a_directory_request_fails() {
+        let (url, _) = spawn_folder_server_failing(Some("f2")).await;
+        let src = folder_source_at(&url);
+        assert!(src.list_all().await.is_err());
+    }
+
+    /// Transport errors must not echo the request URL: its query string carries
+    /// the `apiKey` (or token + salt).
+    #[tokio::test]
+    async fn transport_errors_do_not_leak_credentials() {
+        let src = SubsonicSource {
+            name: "home".to_owned(),
+            client: Client::new("http://127.0.0.1:1", Auth::api_key("SECRET-KEY")).expect("url"),
+            max_bitrate: None,
+            format: None,
+            layout: Layout::Tags,
+        };
+        let err = src.ping().await.expect_err("nothing listens on port 1");
+        assert!(matches!(err, SourceError::Unreachable(_)));
+        assert!(
+            !err.to_string().contains("SECRET-KEY"),
+            "error leaked the API key: {err}"
+        );
+    }
+
+    /// Tracks of one album stay under the album artist's directory and carry it as
+    /// `albumartist`, whatever each track's own artist is; the track artist only
+    /// feeds the `artist` tag.
+    #[test]
+    fn album_songs_use_the_album_artist_for_path_and_albumartist() {
+        let src = make_source("home");
+        let album: opensubsonic::data::AlbumWithSongsId3 =
+            serde_json::from_value(serde_json::json!({
+                "id": "al1",
+                "name": "Now 99",
+                "artist": "Various Artists",
+                "song": [
+                    {"id": "s1", "title": "One", "artist": "Band A", "suffix": "flac", "isDir": false},
+                    {"id": "s2", "title": "Two", "artist": "Band B feat. C", "suffix": "flac", "isDir": false}
+                ]
+            }))
+            .expect("valid album JSON");
+        let songs: Vec<Song> = src
+            .album_song_entries(&album)
+            .into_iter()
+            .filter_map(|e| match e {
+                SourceEntry::Song(s) => Some(s),
+                SourceEntry::Dir(_) => None,
+            })
+            .collect();
+        assert_eq!(songs.len(), 2);
+        let tag = |s: &Song, name: &str| {
+            s.tags
+                .iter()
+                .find(|(k, _)| k.as_ref() == name)
+                .map(|(_, v)| v.clone())
+        };
+        for s in &songs {
+            assert!(
+                s.path.as_str().starts_with("home/Various Artists/Now 99/"),
+                "unexpected path {}",
+                s.path
+            );
+            assert_eq!(tag(s, "albumartist").as_deref(), Some("Various Artists"));
+        }
+        assert_eq!(tag(&songs[0], "artist").as_deref(), Some("Band A"));
+        assert_eq!(tag(&songs[1], "artist").as_deref(), Some("Band B feat. C"));
+    }
+
+    /// A server suffix outside the known audio extensions must not become the
+    /// path extension: `extract_remote_id` would not strip it and the id sent to
+    /// `stream`/`getCoverArt` would be wrong. The MIME type is used instead.
+    #[test]
+    fn unknown_suffix_is_not_appended_to_the_path() {
+        let source = make_source("home");
+        let child: opensubsonic::data::Child = serde_json::from_value(serde_json::json!({
+            "id": "abc",
+            "isDir": false,
+            "title": "Audiobook",
+            "artist": "A",
+            "album": "B",
+            "suffix": "m4b",
+            "contentType": "audio/mp4"
+        }))
+        .expect("valid Child JSON");
+        let song = source.map_song(&child);
+        assert_eq!(song.path.as_str(), "home/A/B/abc.m4a");
+        assert_eq!(crate::extract_remote_id(song.path.as_str()), "abc");
+
+        let no_mime: opensubsonic::data::Child = serde_json::from_value(serde_json::json!({
+            "id": "abd", "isDir": false, "title": "T", "artist": "A", "album": "B", "suffix": "m4b"
+        }))
+        .expect("valid Child JSON");
+        assert_eq!(source.map_song(&no_mime).path.as_str(), "home/A/B/abd");
     }
 
     #[tokio::test]

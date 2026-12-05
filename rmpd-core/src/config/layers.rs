@@ -32,6 +32,9 @@ pub fn merge_tables(base: &mut toml::Table, overlay: toml::Table) {
 /// Nested tables use more segments (`stream.proxy.url=...`). The value is
 /// parsed as a TOML literal (`8000`, `true`, `["a", "b"]`) and falls back to
 /// a plain string, so `general.music_directory=~/Music` needs no quoting.
+/// When the target key is a string field, the value is always kept as the
+/// literal text, so numeric-looking secrets and paths (`network.password=12345`)
+/// stay strings.
 ///
 /// # Errors
 /// Malformed option, or a path segment that is not a table (e.g. inside an
@@ -46,10 +49,14 @@ pub fn apply_override(root: &mut toml::Table, option: &str) -> Result<()> {
         return Err(bad("expected section.key=value"));
     }
     let raw = raw.trim();
-    let value = toml::from_str::<toml::Table>(&format!("v = {raw}"))
-        .ok()
-        .and_then(|mut t| t.remove("v"))
-        .unwrap_or_else(|| toml::Value::String(raw.to_owned()));
+    let value = if is_string_field(&segments) {
+        toml::Value::String(raw.to_owned())
+    } else {
+        toml::from_str::<toml::Table>(&format!("v = {raw}"))
+            .ok()
+            .and_then(|mut t| t.remove("v"))
+            .unwrap_or_else(|| toml::Value::String(raw.to_owned()))
+    };
 
     let (last, parents) = segments.split_last().ok_or_else(|| bad("empty key"))?;
     let mut table = root;
@@ -64,6 +71,42 @@ pub fn apply_override(root: &mut toml::Table, option: &str) -> Result<()> {
     }
     table.insert((*last).to_owned(), value);
     Ok(())
+}
+
+/// String-typed config keys that default to `None` and so are absent from the
+/// serialized default config.
+const OPTIONAL_STRING_KEYS: &[&[&str]] = &[
+    &["general", "log_file"],
+    &["network", "unix_socket"],
+    &["network", "password"],
+    &["audio", "device"],
+    &["stream", "proxy", "url"],
+    &["stream", "proxy", "username"],
+    &["stream", "proxy", "password"],
+];
+
+/// Whether the config key at `segments` holds a string, judged from the
+/// default config's shape plus [`OPTIONAL_STRING_KEYS`].
+fn is_string_field(segments: &[&str]) -> bool {
+    if OPTIONAL_STRING_KEYS.contains(&segments) {
+        return true;
+    }
+    let Ok(toml::Value::Table(defaults)) = toml::Value::try_from(Config::default()) else {
+        return false;
+    };
+    let mut current: Option<&toml::Value> = None;
+    let mut table = &defaults;
+    for seg in segments {
+        let Some(v) = table.get(*seg) else {
+            return false;
+        };
+        current = Some(v);
+        match v {
+            toml::Value::Table(t) => table = t,
+            _ => break,
+        }
+    }
+    matches!(current, Some(toml::Value::String(_)))
 }
 
 /// Replace every secret value in `value` with a mask; strip credentials
@@ -274,7 +317,13 @@ impl Config {
 
         let content = toml::to_string(&table)
             .map_err(|e| RmpdError::Config(format!("failed to serialize merged config: {e}")))?;
-        let (config, mut more) = Self::load_content(&content, "(merged)")?;
+        let base_dir = match &source {
+            ConfigSource::File(p) | ConfigSource::Generated(p) => {
+                p.as_std_path().parent().map(Path::to_path_buf)
+            }
+            ConfigSource::Defaults => None,
+        };
+        let (config, mut more) = Self::load_content(&content, "(merged)", base_dir.as_deref())?;
         diagnostics.append(&mut more);
         Ok(ConfigLoad {
             config,
@@ -326,6 +375,22 @@ mod tests {
             Some("http://p:3128")
         );
         assert!(root["stream"]["metadata_blacklist"].is_array());
+    }
+
+    #[test]
+    fn override_keeps_numeric_looking_values_as_strings_for_string_fields() {
+        let mut root = toml::Table::new();
+        apply_override(&mut root, "network.password=12345").unwrap();
+        apply_override(&mut root, "network.bind_address=1e5").unwrap();
+        apply_override(&mut root, "general.db_file=true").unwrap();
+        apply_override(&mut root, "stream.proxy.password=0x10").unwrap();
+        assert_eq!(root["network"]["password"].as_str(), Some("12345"));
+        assert_eq!(root["network"]["bind_address"].as_str(), Some("1e5"));
+        assert_eq!(root["general"]["db_file"].as_str(), Some("true"));
+        assert_eq!(root["stream"]["proxy"]["password"].as_str(), Some("0x10"));
+        // Non-string fields still take typed literals.
+        apply_override(&mut root, "network.port=7000").unwrap();
+        assert_eq!(root["network"]["port"].as_integer(), Some(7000));
     }
 
     #[test]

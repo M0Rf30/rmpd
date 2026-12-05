@@ -135,6 +135,63 @@ fn default_env_filter(level: &str) -> tracing_subscriber::EnvFilter {
     })
 }
 
+/// Install a journald-only subscriber. `Err` leaves no subscriber installed;
+/// `ErrorKind::Unsupported` means this platform has no journald.
+#[cfg(target_os = "linux")]
+fn try_init_journald(level: &str) -> std::io::Result<()> {
+    use tracing_subscriber::prelude::*;
+    let journald = tracing_journald::layer()?;
+    tracing_subscriber::registry()
+        .with(default_env_filter(level))
+        .with(journald)
+        .init();
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_init_journald(_level: &str) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Bind (TCP) or validate (unix socket) the listeners before `--daemonize`
+/// forks, so a busy port, an unusable socket path or an unresolvable address
+/// fails the launch with a non-zero exit instead of vanishing into
+/// `/dev/null`. Returns the bound TCP listener, handed on to the server.
+fn preflight_listeners(
+    full_address: &str,
+    unix_socket: Option<&str>,
+) -> Result<Option<std::net::TcpListener>> {
+    use rmpd_protocol::server::{missing_socket_parent, socket_only_path};
+
+    let socket_only = socket_only_path(full_address, unix_socket)?;
+    let socket_path = socket_only.as_deref().or(unix_socket);
+    if let Some(path) = socket_path {
+        if let Some(parent) = missing_socket_parent(path) {
+            return Err(anyhow!(
+                "unix socket {path}: directory {} does not exist",
+                parent.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && !meta.file_type().is_socket()
+            {
+                return Err(anyhow!("{path} exists and is not a socket"));
+            }
+        }
+    }
+    if socket_only.is_some() {
+        return Ok(None);
+    }
+
+    let listener = std::net::TcpListener::bind(full_address)
+        .map_err(|e| anyhow!("cannot listen on {full_address}: {e}"))?;
+    listener.set_nonblocking(true)?;
+    Ok(Some(listener))
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -229,78 +286,39 @@ fn main() -> Result<()> {
             },
         );
 
-    // The log file handle that is actually in use (None for journald, stdout
-    // and stderr), so the SIGHUP handler is only installed when it matters.
-    let reopenable_log: Option<logfile::ReopenableFile> = if args.syslog || args.daemonize {
-        #[cfg(target_os = "linux")]
-        {
-            use tracing_subscriber::prelude::*;
-            let env_filter = default_env_filter(&log_level);
-            match tracing_journald::layer() {
-                Ok(journald) => {
-                    tracing_subscriber::registry()
-                        .with(env_filter)
-                        .with(journald)
-                        .init();
-                    None
-                }
-                Err(e) => {
+    // journald is used for `--syslog`, and for `--daemonize` unless a log file
+    // is configured: an explicit `log_file` wins over the implicit journald
+    // default, but not over an explicit `--syslog`.
+    let journald_wanted = args.syslog || (args.daemonize && log_file_writer.is_none());
+    let journald_ready = journald_wanted
+        && match try_init_journald(&log_level) {
+            Ok(()) => true,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Unsupported {
                     eprintln!("warning: journald unavailable ({e}), logging to stderr");
-                    match log_file_writer {
-                        Some(file) => {
-                            tracing_subscriber::fmt()
-                                .with_ansi(false)
-                                .with_writer(file.clone())
-                                .with_env_filter(env_filter)
-                                .init();
-                            Some(file)
-                        }
-                        None => {
-                            tracing_subscriber::fmt()
-                                .with_ansi(false)
-                                .with_writer(std::io::stderr)
-                                .with_env_filter(env_filter)
-                                .init();
-                            None
-                        }
-                    }
                 }
+                false
             }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let env_filter = default_env_filter(&log_level);
-            match log_file_writer {
-                Some(file) => {
-                    tracing_subscriber::fmt()
-                        .with_ansi(false)
-                        .with_writer(file.clone())
-                        .with_env_filter(env_filter)
-                        .init();
-                    Some(file)
-                }
-                None => {
-                    tracing_subscriber::fmt()
-                        .with_ansi(false)
-                        .with_writer(std::io::stderr)
-                        .with_env_filter(env_filter)
-                        .init();
-                    None
-                }
-            }
-        }
+        };
+
+    // The log file handle that is actually in use (None for journald, stdout
+    // and stderr), so `SIGHUP` only re-opens a file when there is one.
+    let reopenable_log: Option<logfile::ReopenableFile> = if journald_ready {
+        None
     } else {
         let env_filter = default_env_filter(&log_level);
         match log_file_writer {
             Some(file) => {
                 tracing_subscriber::fmt()
+                    .with_ansi(false)
                     .with_writer(file.clone())
                     .with_env_filter(env_filter)
                     .init();
                 Some(file)
             }
-            None if args.stderr => {
+            None if args.stderr || journald_wanted => {
                 tracing_subscriber::fmt()
+                    .with_ansi(false)
                     .with_writer(std::io::stderr)
                     .with_env_filter(env_filter)
                     .init();
@@ -370,6 +388,7 @@ fn main() -> Result<()> {
     // `Type=notify` only accepts READY=1 from that PID (the forked child
     // would be rejected and the unit would time out), and LISTEN_PID only
     // matches the original process. Foreground is what systemd wants anyway.
+    let mut prebound_tcp = None;
     if args.daemonize {
         if activated.is_some() || systemd::notify_socket_present() {
             warn!(
@@ -377,6 +396,10 @@ fn main() -> Result<()> {
                  use Type=notify without --daemonize"
             );
         } else {
+            prebound_tcp = preflight_listeners(
+                &full_address,
+                config.network.unix_socket.as_ref().map(|p| p.as_str()),
+            )?;
             daemonize()?;
         }
     }
@@ -400,16 +423,6 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    // SIGHUP reopens the log file (logrotate). Registered inside the runtime
-    // context, before the server starts, so a rotation signal can never hit
-    // the default terminate-on-SIGHUP disposition. Failure only warns.
-    if let Some(log) = reopenable_log {
-        let _guard = runtime.enter();
-        if let Err(e) = logfile::reopen_on_sighup(log) {
-            warn!("unable to register SIGHUP log-reopen handler: {e}");
-        }
-    }
-
     #[cfg(target_os = "macos")]
     if want_media_controls {
         use rmpd_protocol::media_controls_macos;
@@ -421,7 +434,13 @@ fn main() -> Result<()> {
         std::thread::Builder::new()
             .name("rmpd-server".into())
             .spawn(move || {
-                if let Err(e) = handle.block_on(app::run(addr, config, Some(state_tx), activated)) {
+                let launch = app::Launch {
+                    state_tx: Some(state_tx),
+                    activated,
+                    tcp: prebound_tcp,
+                    log: reopenable_log,
+                };
+                if let Err(e) = handle.block_on(app::run(addr, config, launch)) {
                     eprintln!("rmpd: server error: {e}");
                     // Fatal startup failure: the AppKit loop on the main thread
                     // would keep the process alive, so exit here. Same exemption
@@ -437,6 +456,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    runtime.block_on(app::run(full_address, config, None, activated))?;
+    let launch = app::Launch {
+        state_tx: None,
+        activated,
+        tcp: prebound_tcp,
+        log: reopenable_log,
+    };
+    runtime.block_on(app::run(full_address, config, launch))?;
     Ok(())
 }

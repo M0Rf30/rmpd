@@ -59,8 +59,11 @@ impl OutputSlot {
         build: impl FnOnce() -> Result<Arc<MultiOutput>>,
     ) -> Result<Arc<MultiOutput>> {
         let mut guard = self.inner.lock();
+        // A cached output whose worker has died (device lost mid-song) is
+        // useless: rebuild instead of failing every following song on it.
         if let Some(cached) = guard.as_ref()
             && cached.key == key
+            && cached.multi.is_alive()
         {
             return Ok(cached.multi.clone());
         }
@@ -100,6 +103,7 @@ mod tests {
             vec![Box::new(NullOutput::new())],
             4,
             volume,
+            2,
             Arc::new(OutputControl::new()),
         )?))
     }

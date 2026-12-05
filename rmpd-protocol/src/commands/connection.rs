@@ -54,9 +54,12 @@ pub async fn handle_kill_command(state: &AppState) -> String {
 /// Handle the `password` command.
 ///
 /// If no password is configured at all (neither the legacy single
-/// `[network] password` nor any `[[network.passwords]]` entry) any value is
-/// accepted and all permissions are granted, matching rmpd's historical
-/// behaviour. Otherwise every configured password is compared in constant
+/// `[network] password` nor any `[[network.passwords]]` entry) there is
+/// nothing to authenticate against, so `password` can never raise the
+/// connection's permissions: it answers `incorrect password`, as MPD does.
+/// The one exception is the historical wide-open setup, where the
+/// connection already holds every permission and any value is accepted so
+/// clients that always send `password` keep working. Otherwise every configured password is compared in constant
 /// time — so a timing side channel can't reveal which one (or whether any)
 /// matched — and, on a match, the connection's permission set is REPLACED
 /// (not OR'd in) with that password's granted set: the legacy password
@@ -67,9 +70,12 @@ pub async fn handle_password_command(
     password: &str,
 ) -> String {
     if state.password.is_none() && state.passwords.is_empty() {
-        // No password configured — any password is accepted, grant all permissions.
-        conn_state.grant_all_permissions();
-        return ResponseBuilder::new().ok();
+        // Nothing to authenticate against: never escalate. A connection that
+        // already holds everything (the wide-open default) may send any value.
+        if conn_state.permissions == PERMISSION_ALL {
+            return ResponseBuilder::new().ok();
+        }
+        return ResponseBuilder::error(ACK_ERROR_PASSWORD, 0, "password", "incorrect password");
     }
 
     let candidate = password.as_bytes();

@@ -421,7 +421,15 @@ async fn ws_session(mut socket: WebSocket, shared: Shared) {
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Events were dropped for this client: tell it to refetch.
+                    let state = shared.player.status().await.state;
+                    for event in events::resync_events(state, state) {
+                        if socket.send(Message::Text(event.to_json().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
         }
@@ -452,22 +460,29 @@ async fn static_files(State(shared): State<Shared>, req: Request) -> Response {
     if !real.starts_with(root.as_path()) {
         return status(StatusCode::NOT_FOUND, "not found");
     }
-    match tokio::fs::metadata(&real).await {
-        Ok(m) if m.is_file() && m.len() <= MAX_STATIC_BYTES => {}
+    let len = match tokio::fs::metadata(&real).await {
+        Ok(m) if m.is_file() && m.len() <= MAX_STATIC_BYTES => m.len(),
         Ok(m) if m.is_file() => {
             return status(StatusCode::PAYLOAD_TOO_LARGE, "file too large");
         }
         _ => return status(StatusCode::NOT_FOUND, "not found"),
-    }
-    match tokio::fs::read(&real).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type(&real))
-            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR, "error")),
-        Err(_) => status(StatusCode::NOT_FOUND, "not found"),
-    }
+    };
+    // HEAD never opens the file; GET streams it instead of buffering it.
+    let body = if *req.method() == Method::HEAD {
+        Body::empty()
+    } else {
+        match tokio::fs::File::open(&real).await {
+            Ok(file) => Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+            Err(_) => return status(StatusCode::NOT_FOUND, "not found"),
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type(&real))
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(body)
+        .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR, "error"))
 }
 
 fn router(shared: Shared) -> Router {
@@ -814,6 +829,21 @@ mod tests {
         assert!(index.starts_with("HTTP/1.1 200"), "{index}");
         assert!(index.contains("<h1>hi</h1>"), "{index}");
         assert!(index.to_ascii_lowercase().contains("text/html"), "{index}");
+        assert!(
+            index.to_ascii_lowercase().contains("content-length: 11"),
+            "{index}"
+        );
+        let head = raw(
+            addr,
+            "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("content-length: 11"),
+            "{head}"
+        );
+        assert!(!head.contains("<h1>"), "{head}");
         let js = raw(addr, &get("/sub/app.js")).await;
         assert!(js.to_ascii_lowercase().contains("text/javascript"), "{js}");
         let missing = raw(addr, &get("/nope.txt")).await;

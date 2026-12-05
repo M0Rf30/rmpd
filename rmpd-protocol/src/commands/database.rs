@@ -459,18 +459,12 @@ pub async fn handle_update_command(state: &AppState, path: Option<&str>, discard
         if !std::path::Path::new(music_dir).join(path).exists() {
             return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, cmd, "No such directory");
         }
-        // NOTE: the scan below always covers the whole music directory.
-        // Scoping it to `path` would require decoupling `Scanner`'s
-        // `music_directory` (used for relative-path computation) from its
-        // scan root, which `scan_directory` currently conflates — deferred,
-        // not a surgical fix. `path` is still validated and still gets
-        // rescanned, just as part of the full tree rather than exclusively.
     }
 
     // Also sync enabled music sources.
     state.spawn_source_sync();
 
-    match state.spawn_library_update(discard).await {
+    match state.spawn_library_update_at(discard, Some(path)).await {
         Some(job_id) => {
             let mut resp = ResponseBuilder::new();
             resp.field("updating_db", job_id);

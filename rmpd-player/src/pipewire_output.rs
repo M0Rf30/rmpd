@@ -31,6 +31,7 @@
 //!   [`std::sync::mpsc`] channel so `start()` can surface connection errors.
 
 use crate::audio_output::{AudioOutput, PauseState};
+use crate::bounded_send::{ChunkPool, STALL_TIMEOUT, send_chunk};
 use pipewire as pw;
 use playcore::control::OutputControl;
 use playcore::convert::{Chunk, GainRamp, SampleBuffer};
@@ -65,6 +66,8 @@ pub struct PipeWireOutput {
     // Runtime handles, populated by `start()` and cleared by `stop()`.
     /// Sends decoded PCM chunks to the loop thread's `SampleBuffer`.
     sample_sender: Option<SyncSender<Chunk<f32>>>,
+    /// Spent chunk buffers coming back from the process callback.
+    pool: Option<ChunkPool<f32>>,
     /// Asks the loop thread to quit its `MainLoop`.
     terminate: Option<pw::channel::Sender<()>>,
     /// Handle to the spawned PipeWire loop thread.
@@ -92,6 +95,7 @@ impl PipeWireOutput {
             pause_state: PauseState::new(),
             control,
             sample_sender: None,
+            pool: None,
             terminate: None,
             loop_thread: None,
         })
@@ -109,6 +113,8 @@ impl PipeWireOutput {
         // PCM channel sized from buffer_time_ms, matching CpalOutput::start.
         let depth = channel_depth(self.buffer_time_ms, sample_rate, channel_count);
         let (tx, rx) = sync_channel::<Chunk<f32>>(depth);
+        // Queue plus the chunk in the callback's hands and one being built.
+        let (recycle_tx, pool) = ChunkPool::new(depth + 2);
         let control = self.control.clone();
 
         // Terminate signal (Send) kept here; Receiver moves into the loop thread.
@@ -165,14 +171,13 @@ impl PipeWireOutput {
                 // holding pause and dropping stale-generation audio itself
                 // (same contract as CpalOutput), and applies gain with a
                 // short ramp. It stays allocation- and lock-free.
-                let mut gain_ramp = GainRamp::new(sample_rate, channel_count);
+                let mut gain_ramp = GainRamp::new(sample_rate, channel_count, control.gain());
                 let _listener = bail!(
                     stream
-                        .add_local_listener_with_user_data(SampleBuffer::new(
-                            rx,
-                            control.clone(),
-                            channel_count,
-                        ))
+                        .add_local_listener_with_user_data(
+                            SampleBuffer::new(rx, control.clone(), channel_count)
+                                .with_recycler(recycle_tx),
+                        )
                         .process(move |stream, samples| {
                             let Some(mut buffer) = stream.dequeue_buffer() else {
                                 return;
@@ -289,6 +294,7 @@ impl PipeWireOutput {
         }
 
         self.sample_sender = Some(tx);
+        self.pool = Some(pool);
         self.terminate = Some(term_tx);
         self.loop_thread = Some(handle);
         self.pause_state.set_paused(false);
@@ -310,10 +316,22 @@ impl PipeWireOutput {
         // the instant playback resumes.
         match &self.sample_sender {
             Some(sender) => {
-                let chunk = Chunk::new(self.control.generation(), samples.to_vec());
-                sender
-                    .send(chunk)
-                    .map_err(|_| RmpdError::Player("pipewire output gone".to_owned()))
+                let chunk = Chunk::new(
+                    self.control.generation(),
+                    self.pool
+                        .as_ref()
+                        .map_or_else(|| samples.to_vec(), |p| p.filled(samples)),
+                );
+                // Stop-aware: a dead loop thread must fail the write, not hang
+                // the output worker on a channel nobody drains.
+                send_chunk(
+                    sender,
+                    chunk,
+                    &self.control,
+                    None,
+                    STALL_TIMEOUT,
+                    "pipewire output",
+                )
             }
             None => Err(RmpdError::Player("pipewire output not started".to_owned())),
         }
@@ -326,6 +344,7 @@ impl PipeWireOutput {
         }
         // Drop the sender so the SampleBuffer sees a disconnected channel.
         self.sample_sender = None;
+        self.pool = None;
         if let Some(handle) = self.loop_thread.take() {
             let _ = handle.join();
         }

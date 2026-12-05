@@ -383,12 +383,20 @@ async fn seek_playing_song(state: &AppState, command: &str, time: f64) -> String
     }
 }
 
+/// A seek target must be a finite, non-negative number of seconds.
+fn is_valid_seek_time(time: f64) -> bool {
+    time.is_finite() && time >= 0.0
+}
+
 /// MPD `playlist::SeekSongOrder`: seek within the song at `position` if it is
 /// the one playing, otherwise start it and seek to `time`.
 ///
 /// Both ways clear the previous error and arm `stop_on_error`, so a song that
 /// fails to play after a seek stops playback instead of skipping ahead.
 async fn seek_to_position(state: &AppState, command: &str, position: u32, time: f64) -> String {
+    if !is_valid_seek_time(time) {
+        return ResponseBuilder::error(ACK_ERROR_ARG, 0, command, "Bad seek time");
+    }
     let is_playing_it = player_state(state) != PlayerState::Stop
         && state
             .status
@@ -526,6 +534,15 @@ pub(crate) async fn current_song_removed(state: &AppState, at: u32) {
 mod seek_error_tests {
     use super::*;
     use rmpd_core::error::MediaErrorKind;
+
+    #[test]
+    fn seek_time_must_be_finite_and_non_negative() {
+        assert!(is_valid_seek_time(0.0));
+        assert!(is_valid_seek_time(12.5));
+        assert!(!is_valid_seek_time(-1.0));
+        assert!(!is_valid_seek_time(f64::NAN));
+        assert!(!is_valid_seek_time(f64::INFINITY));
+    }
 
     #[test]
     fn seek_error_acks_media_errors_with_the_bare_message() {

@@ -26,14 +26,15 @@ use std::time::{Duration, Instant};
 
 use aes::Aes128;
 use cbc::cipher::block_padding::Pkcs7;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use parking_lot::Mutex;
 use reqwest::blocking::Client;
 use rmpd_core::config::StreamConfig;
 use symphonia::core::io::MediaSource;
 
 use crate::hls_playlist::{
-    self as playlist, ByteRange, KeyInfo, KeyMethod, MapInfo, MediaPlaylist, Playlist, Segment,
+    self as playlist, ByteRange, KeyInfo, KeyMethod, MAX_TARGET_DURATION, MapInfo, MediaPlaylist,
+    Playlist, Segment,
 };
 use crate::input::OpenedInput;
 use crate::radio_playlist::{MAX_PLAYLIST_BYTES, read_capped};
@@ -48,6 +49,12 @@ const KEY_CAP: u64 = 4096;
 const PREFETCH: usize = 2;
 /// A live stream starts this many segments before the end of the playlist.
 const LIVE_EDGE_SEGMENTS: usize = 3;
+/// Consecutive reloads whose playlist ends before the cursor before the origin
+/// is assumed to have restarted its numbering.
+const REWIND_AFTER_REGRESSIONS: u32 = 3;
+/// A playlist ending this many segments before the cursor is a numbering
+/// restart rather than a stale CDN copy.
+const STALE_WINDOW_SEGMENTS: u64 = 30;
 /// Download attempts per resource.
 const FETCH_ATTEMPTS: u32 = 3;
 /// Consecutive failed live playlist reloads tolerated.
@@ -199,7 +206,7 @@ fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> io::Result<
         .map_err(|_| invalid("invalid AES-128 key or IV length"))?;
     let mut buf = data.to_vec();
     let len = cipher
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .decrypt_padded::<Pkcs7>(&mut buf)
         .map_err(|_| invalid("HLS segment decryption failed (bad key or padding)"))?
         .len();
     buf.truncate(len);
@@ -215,18 +222,24 @@ fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> io::Result<
 struct Cursor {
     playlist: MediaPlaylist,
     next_seq: u64,
+    /// Consecutive reloads that ended before `next_seq`.
+    regressions: u32,
 }
 
 impl Cursor {
     /// Start at the segment with the given index in `playlist`.
     fn new(playlist: MediaPlaylist, start_index: usize) -> Self {
-        let next_seq = playlist.media_sequence + start_index as u64;
-        Self { playlist, next_seq }
+        let next_seq = playlist.media_sequence.saturating_add(start_index as u64);
+        Self {
+            playlist,
+            next_seq,
+            regressions: 0,
+        }
     }
 
     /// Sequence number just past the newest segment.
     fn end(&self) -> u64 {
-        self.playlist.media_sequence + self.playlist.segments.len() as u64
+        end_of(&self.playlist)
     }
 
     /// The next segment, if the playlist already lists it. Falls forward when
@@ -242,20 +255,38 @@ impl Cursor {
         }
         let idx = usize::try_from(self.next_seq - first).ok()?;
         let seg = self.playlist.segments.get(idx)?.clone();
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.saturating_add(1);
         Some(seg)
     }
 
     /// Install a reloaded playlist; returns whether it lists new segments.
+    ///
+    /// A playlist that ends before the cursor is usually a stale CDN copy and
+    /// is ignored; the cursor only rewinds to the live edge when the drop is
+    /// large or the regression repeats (the origin restarted its numbering).
     fn update(&mut self, new: MediaPlaylist) -> bool {
-        if new.media_sequence + (new.segments.len() as u64) < self.next_seq {
-            // The origin restarted its numbering: rejoin the live edge.
-            self.next_seq =
-                new.media_sequence + new.segments.len().saturating_sub(LIVE_EDGE_SEGMENTS) as u64;
+        let new_end = end_of(&new);
+        if new_end < self.next_seq {
+            self.regressions += 1;
+            let large = self.next_seq - new_end > STALE_WINDOW_SEGMENTS;
+            if !large && self.regressions < REWIND_AFTER_REGRESSIONS {
+                return false;
+            }
+            self.next_seq = new
+                .media_sequence
+                .saturating_add(new.segments.len().saturating_sub(LIVE_EDGE_SEGMENTS) as u64);
         }
+        self.regressions = 0;
         self.playlist = new;
         self.end() > self.next_seq
     }
+}
+
+/// Sequence number just past the newest segment of `playlist`.
+fn end_of(playlist: &MediaPlaylist) -> u64 {
+    playlist
+        .media_sequence
+        .saturating_add(playlist.segments.len() as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -428,8 +459,12 @@ impl Worker {
 
     /// Wait for and apply a live playlist reload.
     fn reload(&mut self) -> io::Result<()> {
-        let target = self.cursor.playlist.target_duration.max(1);
-        if self.last_progress.elapsed() > Duration::from_secs(target.max(5) * 3) {
+        let target = self
+            .cursor
+            .playlist
+            .target_duration
+            .clamp(1, MAX_TARGET_DURATION);
+        if self.last_progress.elapsed() > Duration::from_secs(target.max(5).saturating_mul(3)) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "HLS playlist stopped advancing",
@@ -440,7 +475,7 @@ impl Worker {
         let interval = if self.empty_reloads == 0 {
             Duration::from_secs(target)
         } else {
-            Duration::from_millis(target * 500)
+            Duration::from_millis(target.saturating_mul(500))
         };
         let due = self.last_reload + interval;
         let now = Instant::now();
@@ -717,7 +752,7 @@ pub(crate) fn open_hls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cbc::cipher::BlockEncryptMut;
+    use cbc::cipher::BlockModeEncrypt;
     use cbc::cipher::block_padding::NoPadding;
 
     fn hex(s: &str) -> Vec<u8> {
@@ -841,7 +876,7 @@ mod tests {
         let mut ct = hex("7649abac8119b246cee98e9b12e9197d");
         let plain = cbc::Decryptor::<Aes128>::new_from_slices(&key, &iv)
             .expect("key/iv")
-            .decrypt_padded_mut::<NoPadding>(&mut ct)
+            .decrypt_padded::<NoPadding>(&mut ct)
             .expect("decrypt")
             .to_vec();
         assert_eq!(plain, hex("6bc1bee22e409f96e93d7e117393172a"));
@@ -856,7 +891,7 @@ mod tests {
         buf[..100].copy_from_slice(&plain);
         let n = cbc::Encryptor::<Aes128>::new_from_slices(&key, &iv)
             .expect("key/iv")
-            .encrypt_padded_mut::<Pkcs7>(&mut buf, 100)
+            .encrypt_padded::<Pkcs7>(&mut buf, 100)
             .expect("encrypt")
             .len();
         assert_eq!(n, 112);
@@ -904,8 +939,44 @@ mod tests {
         let mut c = Cursor::new(media(LIVE), 3);
         assert_eq!(c.next_seq, 13);
         let reset = LIVE.replace("MEDIA-SEQUENCE:10", "MEDIA-SEQUENCE:0");
+        // Repeated regressions are taken as a numbering restart.
+        assert!(!c.update(media(&reset)));
+        assert!(!c.update(media(&reset)));
         assert!(c.update(media(&reset)));
         assert_eq!(c.take().map(|s| s.sequence), Some(0));
+    }
+
+    #[test]
+    fn cursor_rejoins_immediately_after_large_regression() {
+        let mut c = Cursor::new(
+            media(
+                LIVE.replace("MEDIA-SEQUENCE:10", "MEDIA-SEQUENCE:500")
+                    .as_str(),
+            ),
+            0,
+        );
+        assert_eq!(c.next_seq, 500);
+        assert!(c.update(media(LIVE)));
+        assert_eq!(c.take().map(|s| s.sequence), Some(10));
+    }
+
+    #[test]
+    fn cursor_ignores_isolated_stale_playlist() {
+        let mut c = Cursor::new(media(LIVE), 3);
+        let stale = LIVE.replace("MEDIA-SEQUENCE:10", "MEDIA-SEQUENCE:8");
+        assert!(!c.update(media(&stale)));
+        assert_eq!(
+            c.next_seq, 13,
+            "cursor must not rewind onto played segments"
+        );
+        // A fresh playlist resets the regression count.
+        let fresh = LIVE
+            .replace("MEDIA-SEQUENCE:10", "MEDIA-SEQUENCE:11")
+            .replace("s12.ts\n", "s13.ts\n");
+        assert!(c.update(media(&fresh)));
+        assert_eq!(c.regressions, 0);
+        assert!(!c.update(media(&stale)));
+        assert_eq!(c.next_seq, 13);
     }
 
     fn source_with(chunks: Vec<io::Result<Vec<u8>>>, first: &[u8]) -> HlsSource {

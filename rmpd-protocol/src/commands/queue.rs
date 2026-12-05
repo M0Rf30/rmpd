@@ -935,21 +935,23 @@ pub async fn handle_cleartagid_command(state: &AppState, id: u32, tag: Option<&s
 /// Return changes in queue since version
 ///
 /// MPD protocol: version 0 means "give me current playlist"
-/// Otherwise, return items if playlist has changed since given version
+/// Otherwise, return only the items added, moved or modified after `version`
 pub async fn handle_plchanges_command(
     state: &AppState,
     version: u32,
     range: Option<(u32, u32)>,
 ) -> String {
-    let current_version = state.status.read().await.playlist_version;
     let queue = state.queue.read().await;
     let mut resp = ResponseBuilder::new();
 
-    if version == 0 || current_version > version {
+    {
         let items = queue.items();
         let filtered = apply_range(items, range);
 
-        for item in filtered {
+        for item in filtered
+            .iter()
+            .filter(|i| version == 0 || i.version > version)
+        {
             resp.song(&item.song, Some(item.position), Some(item.id), item.range);
             add_queue_item_metadata(&mut resp, item);
         }
@@ -960,26 +962,66 @@ pub async fn handle_plchanges_command(
 /// Return position/id changes since version
 ///
 /// MPD protocol: version 0 means "give me current playlist"
-/// Otherwise, return items if playlist has changed since given version
+/// Otherwise, return only the items added, moved or modified after `version`
 pub async fn handle_plchangesposid_command(
     state: &AppState,
     version: u32,
     range: Option<(u32, u32)>,
 ) -> String {
-    let current_version = state.status.read().await.playlist_version;
     let queue = state.queue.read().await;
     let mut resp = ResponseBuilder::new();
 
-    if version == 0 || current_version > version {
+    {
         let items = queue.items();
         let filtered = apply_range(items, range);
 
-        for item in filtered {
+        for item in filtered
+            .iter()
+            .filter(|i| version == 0 || i.version > version)
+        {
             resp.field("cpos", item.position.to_string());
             resp.field("Id", item.id.to_string());
         }
     }
     resp.ok()
+}
+
+/// Regexes of a filter expression, compiled once per request and keyed by
+/// `(pattern, case_sensitive)`.
+type RegexCache = std::collections::HashMap<(String, bool), regex::Regex>;
+
+/// Compile every regex in `expr` into `cache`; the error is the ACK message.
+fn compile_filter_regexes(
+    expr: &rmpd_core::filter::FilterExpression,
+    cache: &mut RegexCache,
+) -> Result<(), String> {
+    use rmpd_core::filter::{CompareOp, FilterExpression};
+    match expr {
+        FilterExpression::Compare {
+            op: CompareOp::Regex,
+            value,
+            case_sensitive,
+            ..
+        } => {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                cache.entry((value.clone(), *case_sensitive))
+            {
+                slot.insert(
+                    regex::RegexBuilder::new(value)
+                        .case_insensitive(!*case_sensitive)
+                        .build()
+                        .map_err(|e| format!("Invalid regular expression: {e}"))?,
+                );
+            }
+            Ok(())
+        }
+        FilterExpression::And(left, right) => {
+            compile_filter_regexes(left, cache)?;
+            compile_filter_regexes(right, cache)
+        }
+        FilterExpression::Not(inner) => compile_filter_regexes(inner, cache),
+        _ => Ok(()),
+    }
 }
 
 /// Evaluate a `FilterExpression` against a queue item's song and priority
@@ -989,6 +1031,7 @@ pub async fn handle_plchangesposid_command(
 fn filter_matches_item(
     expr: &rmpd_core::filter::FilterExpression,
     item: &rmpd_core::queue::QueueItem,
+    regexes: &RegexCache,
 ) -> bool {
     use rmpd_core::filter::FilterExpression;
     match expr {
@@ -1001,12 +1044,18 @@ fn filter_matches_item(
         } => {
             let tag_lower = tag.to_lowercase();
             let matched = if tag_lower == "file" {
-                compare_str(*op, value, item.song.path.as_str(), *case_sensitive)
+                compare_str(
+                    *op,
+                    value,
+                    item.song.path.as_str(),
+                    *case_sensitive,
+                    regexes,
+                )
             } else if tag_lower == "any" {
                 item.song
                     .tags
                     .iter()
-                    .any(|(_, v)| compare_str(*op, value, v, *case_sensitive))
+                    .any(|(_, v)| compare_str(*op, value, v, *case_sensitive, regexes))
             } else {
                 let values = item.song.tag_values_with_fallback(&tag_lower);
                 if value.is_empty() && *op == rmpd_core::filter::CompareOp::Equal {
@@ -1014,7 +1063,7 @@ fn filter_matches_item(
                 } else {
                     values
                         .iter()
-                        .any(|v| compare_str(*op, value, v, *case_sensitive))
+                        .any(|v| compare_str(*op, value, v, *case_sensitive, regexes))
                 }
             };
             matched != *negated
@@ -1045,9 +1094,9 @@ fn filter_matches_item(
         // queue item's priority is real.
         FilterExpression::Priority(n) => item.priority == *n,
         FilterExpression::And(left, right) => {
-            filter_matches_item(left, item) && filter_matches_item(right, item)
+            filter_matches_item(left, item, regexes) && filter_matches_item(right, item, regexes)
         }
-        FilterExpression::Not(inner) => !filter_matches_item(inner, item),
+        FilterExpression::Not(inner) => !filter_matches_item(inner, item, regexes),
     }
 }
 
@@ -1058,6 +1107,7 @@ fn compare_str(
     pattern: &str,
     candidate: &str,
     case_sensitive: bool,
+    regexes: &RegexCache,
 ) -> bool {
     use rmpd_core::filter::CompareOp;
     match op {
@@ -1069,16 +1119,9 @@ fn compare_str(
         CompareOp::StartsWith => candidate
             .to_lowercase()
             .starts_with(&pattern.to_lowercase()),
-        CompareOp::Regex => {
-            let built = if case_sensitive {
-                regex::Regex::new(pattern)
-            } else {
-                regex::RegexBuilder::new(pattern)
-                    .case_insensitive(true)
-                    .build()
-            };
-            built.is_ok_and(|re| re.is_match(candidate))
-        }
+        CompareOp::Regex => regexes
+            .get(&(pattern.to_owned(), case_sensitive))
+            .is_some_and(|re| re.is_match(candidate)),
     }
 }
 
@@ -1118,11 +1161,16 @@ async fn handle_playlist_match(
         Err(e) => return super::utils::filter_parse_ack(command, &e),
     };
 
+    let mut regexes = RegexCache::new();
+    if let Err(msg) = compile_filter_regexes(&expr, &mut regexes) {
+        return ResponseBuilder::error(ACK_ERROR_ARG, 0, command, &msg);
+    }
+
     let queue = state.queue.read().await;
     let mut matched: Vec<&rmpd_core::queue::QueueItem> = queue
         .items()
         .iter()
-        .filter(|item| filter_matches_item(&expr, item))
+        .filter(|item| filter_matches_item(&expr, item, &regexes))
         .collect();
 
     if let Some(sort_arg) = sort {

@@ -14,7 +14,7 @@ use queue::{Backoff, DEFAULT_MAX_QUEUE, ListenQueue};
 use rmpd_core::config::IntegrationConfig;
 use rmpd_core::event::Event;
 use rmpd_plugin::PluginError;
-use rmpd_plugin::integration::IntegrationContext;
+use rmpd_plugin::integration::{IntegrationContext, ShutdownSignal};
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
@@ -25,6 +25,11 @@ pub const COMMON_SETTINGS: &[&str] = &["scrobble_streams", "max_queue"];
 
 /// Timeout for each HTTP request to a scrobbling service.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Pause between single-listen submissions while isolating a rejected listen.
+const ISOLATION_PACE: Duration = Duration::from_millis(100);
+/// Consecutive permanent rejections after which a flush gives up and backs off.
+const MAX_CONSECUTIVE_REJECTS: u32 = 8;
 
 /// Why a submission failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +155,7 @@ pub async fn run_scrobbler<B: ScrobbleBackend>(
     }
     let (tx, rx) = mpsc::channel::<Action>(256);
 
-    let worker = worker(name.clone(), backend, queue, rx);
+    let worker = worker(name.clone(), backend, queue, rx, shutdown.clone());
 
     let front = async move {
         let mut tracker = ListenTracker::new(TrackerSettings {
@@ -203,21 +208,37 @@ fn handle_event(tracker: &mut ListenTracker, ev: Event) -> Vec<Action> {
     }
 }
 
-/// Outcome of one flush attempt.
+/// Submit queued listens until the queue is empty. Returns the delay before
+/// the next attempt when one is needed.
+///
+/// With `stop` set, the flush returns after the batch in flight once shutdown
+/// was requested; the remaining listens stay queued for the final bounded
+/// drain (or the next run).
 async fn flush<B: ScrobbleBackend>(
     name: &str,
     backend: &B,
     queue: &mut ListenQueue,
     backoff: &mut Backoff,
+    stop: Option<&ShutdownSignal>,
 ) -> Option<Duration> {
-    let mut batch_size = backend.max_batch().max(1);
+    let max_batch = backend.max_batch().max(1);
+    let mut batch_size = max_batch;
+    let mut rejects = 0u32;
     while !queue.is_empty() {
+        if stop.is_some_and(ShutdownSignal::is_shutdown) {
+            return None;
+        }
+        if batch_size < max_batch {
+            // Isolating a bad listen: keep the request rate low.
+            tokio::time::sleep(ISOLATION_PACE).await;
+        }
         let batch = queue.peek_batch(batch_size);
         match backend.submit(&batch).await {
             Ok(()) => {
                 tracing::debug!(%name, count = batch.len(), "scrobbled");
                 queue.drop_front(batch.len());
                 backoff.reset();
+                rejects = 0;
             }
             Err(SubmitError::Transient(msg)) => {
                 let delay = backoff.next_delay();
@@ -231,11 +252,18 @@ async fn flush<B: ScrobbleBackend>(
             }
             Err(SubmitError::Permanent(msg)) => {
                 tracing::warn!(%name, count = batch.len(), "scrobble rejected, dropping: {msg}");
+                rejects += 1;
                 if batch.len() > 1 {
                     // Isolate the offending listen.
                     batch_size = 1;
                 } else {
                     queue.drop_front(1);
+                    // The bad listen is gone; resume full batches.
+                    batch_size = max_batch;
+                }
+                if rejects >= MAX_CONSECUTIVE_REJECTS && !queue.is_empty() {
+                    // The service rejects everything: stop hammering it.
+                    return Some(backoff.next_delay());
                 }
             }
         }
@@ -248,6 +276,7 @@ async fn worker<B: ScrobbleBackend>(
     backend: B,
     mut queue: ListenQueue,
     mut rx: mpsc::Receiver<Action>,
+    shutdown: ShutdownSignal,
 ) {
     let mut backoff = Backoff::new();
     let mut retry_at: Option<tokio::time::Instant> =
@@ -267,7 +296,7 @@ async fn worker<B: ScrobbleBackend>(
                     if !queue.is_empty() {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
-                            flush(&name, &backend, &mut queue, &mut backoff),
+                            flush(&name, &backend, &mut queue, &mut backoff, None),
                         )
                         .await;
                     }
@@ -290,7 +319,7 @@ async fn worker<B: ScrobbleBackend>(
                 }
             },
             () = wait => {
-                retry_at = flush(&name, &backend, &mut queue, &mut backoff)
+                retry_at = flush(&name, &backend, &mut queue, &mut backoff, Some(&shutdown))
                     .await
                     .map(|d| tokio::time::Instant::now() + d);
             }
@@ -308,6 +337,7 @@ mod tests {
         fail_first: AtomicUsize,
         reject_title: Option<&'static str>,
         sent: Mutex<Vec<String>>,
+        batches: Mutex<Vec<usize>>,
     }
 
     #[async_trait]
@@ -323,6 +353,7 @@ mod tests {
                 self.fail_first.fetch_sub(1, Ordering::SeqCst);
                 return Err(SubmitError::Transient("down".to_owned()));
             }
+            self.batches.lock().expect("lock").push(listens.len());
             if let Some(bad) = self.reject_title
                 && listens.iter().any(|l| l.meta.title == bad)
             {
@@ -351,16 +382,17 @@ mod tests {
             fail_first: AtomicUsize::new(1),
             reject_title: None,
             sent: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
         };
         let mut q = ListenQueue::in_memory(10);
         for t in ["1", "2", "3", "4", "5"] {
             q.push(listen(t));
         }
         let mut b = Backoff::new();
-        let delay = flush("t", &fake, &mut q, &mut b).await;
+        let delay = flush("t", &fake, &mut q, &mut b, None).await;
         assert_eq!(delay, Some(Duration::from_secs(30)));
         assert_eq!(q.len(), 5, "nothing lost on transient failure");
-        assert_eq!(flush("t", &fake, &mut q, &mut b).await, None);
+        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, None);
         assert!(q.is_empty());
         assert_eq!(*fake.sent.lock().expect("lock"), ["1", "2", "3", "4", "5"]);
     }
@@ -371,14 +403,78 @@ mod tests {
             fail_first: AtomicUsize::new(0),
             reject_title: Some("2"),
             sent: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
         };
         let mut q = ListenQueue::in_memory(10);
         for t in ["1", "2", "3"] {
             q.push(listen(t));
         }
         let mut b = Backoff::new();
-        assert_eq!(flush("t", &fake, &mut q, &mut b).await, None);
+        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, None);
         assert!(q.is_empty());
         assert_eq!(*fake.sent.lock().expect("lock"), ["1", "3"]);
+    }
+
+    #[tokio::test]
+    async fn full_batches_resume_after_bad_listen_dropped() {
+        let fake = Fake {
+            fail_first: AtomicUsize::new(0),
+            reject_title: Some("2"),
+            sent: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
+        };
+        let mut q = ListenQueue::in_memory(20);
+        for t in ["1", "2", "3", "4", "5", "6", "7"] {
+            q.push(listen(t));
+        }
+        let mut b = Backoff::new();
+        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, None);
+        assert_eq!(
+            *fake.sent.lock().expect("lock"),
+            ["1", "3", "4", "5", "6", "7"]
+        );
+        // 3-batch rejected, singles "1" and "2" (rejected), then back to
+        // batches of 3 for the rest.
+        assert_eq!(*fake.batches.lock().expect("lock"), [3, 1, 1, 3, 2]);
+    }
+
+    #[tokio::test]
+    async fn persistent_rejection_backs_off_instead_of_draining() {
+        let fake = Fake {
+            fail_first: AtomicUsize::new(0),
+            reject_title: Some("x"),
+            sent: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
+        };
+        let mut q = ListenQueue::in_memory(100);
+        for _ in 0..60 {
+            q.push(listen("x"));
+        }
+        let mut b = Backoff::new();
+        let delay = flush("t", &fake, &mut q, &mut b, None).await;
+        assert!(delay.is_some());
+        assert!(!q.is_empty(), "rest of the queue is kept for later");
+        assert!(fake.batches.lock().expect("lock").len() <= 2 * MAX_CONSECUTIVE_REJECTS as usize);
+    }
+
+    #[tokio::test]
+    async fn flush_stops_once_shutdown_requested() {
+        use rmpd_plugin::integration::shutdown_channel;
+        let fake = Fake {
+            fail_first: AtomicUsize::new(0),
+            reject_title: None,
+            sent: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
+        };
+        let mut q = ListenQueue::in_memory(10);
+        for t in ["1", "2", "3", "4"] {
+            q.push(listen(t));
+        }
+        let (trigger, signal) = shutdown_channel();
+        trigger.trigger();
+        let mut b = Backoff::new();
+        assert_eq!(flush("t", &fake, &mut q, &mut b, Some(&signal)).await, None);
+        assert_eq!(q.len(), 4, "queue is left for the final drain");
+        assert!(fake.sent.lock().expect("lock").is_empty());
     }
 }

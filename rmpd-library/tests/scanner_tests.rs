@@ -622,3 +622,148 @@ fn scan_rescans_file_with_same_mtime_but_different_size() {
         "stored file size must reflect the new content"
     );
 }
+
+fn fixture_flac() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/samples/basic.flac")
+}
+
+/// `scan_subtree` adds new files under the subtree only, leaving files that
+/// changed elsewhere unscanned.
+#[test]
+fn scan_subtree_scans_only_the_given_subtree() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let music_dir = temp_dir.path().join("music");
+    std::fs::create_dir_all(music_dir.join("a_b")).expect("create a_b");
+    std::fs::create_dir_all(music_dir.join("other")).expect("create other");
+    std::fs::copy(fixture_flac(), music_dir.join("a_b/x.flac")).expect("copy x");
+    std::fs::copy(fixture_flac(), music_dir.join("other/y.flac")).expect("copy y");
+
+    let db_path = temp_dir.path().join("test.db");
+    let database = Database::open(db_path.to_str().unwrap()).expect("open database");
+    let scanner = Scanner::new(EventBus::new(), false);
+
+    let stats = scanner
+        .scan_subtree(&database, &music_dir, &music_dir.join("a_b"))
+        .expect("scan subtree");
+    assert_eq!(stats.added, 1);
+    assert!(database.get_song_by_path("a_b/x.flac").unwrap().is_some());
+    assert!(
+        database.get_song_by_path("other/y.flac").unwrap().is_none(),
+        "files outside the subtree must not be scanned"
+    );
+}
+
+/// A single file is a valid subtree (`update path/to/song.flac`).
+#[test]
+fn scan_subtree_accepts_a_single_file() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let music_dir = temp_dir.path().join("music");
+    std::fs::create_dir_all(&music_dir).expect("create music dir");
+    std::fs::copy(fixture_flac(), music_dir.join("one.flac")).expect("copy one");
+    std::fs::copy(fixture_flac(), music_dir.join("two.flac")).expect("copy two");
+
+    let db_path = temp_dir.path().join("test.db");
+    let database = Database::open(db_path.to_str().unwrap()).expect("open database");
+    let scanner = Scanner::new(EventBus::new(), false);
+
+    let stats = scanner
+        .scan_subtree(&database, &music_dir, &music_dir.join("one.flac"))
+        .expect("scan single file");
+    assert_eq!(stats.added, 1);
+    assert!(database.get_song_by_path("one.flac").unwrap().is_some());
+    assert!(database.get_song_by_path("two.flac").unwrap().is_none());
+}
+
+/// A subtree that no longer exists is pruned (including directory names with
+/// `_`, which a LIKE without ESCAPE never matches), and rows elsewhere stay.
+#[test]
+fn scan_subtree_prunes_a_vanished_subtree_with_underscores() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let music_dir = temp_dir.path().join("music");
+    std::fs::create_dir_all(&music_dir).expect("create music dir");
+
+    let db_path = temp_dir.path().join("test.db");
+    let database = Database::open(db_path.to_str().unwrap()).expect("open database");
+    database
+        .add_song(&local_song("Artist_Name/Album/x.flac"))
+        .expect("seed vanished row");
+    database
+        .add_song(&local_song("ArtistXName/Album/y.flac"))
+        .expect("seed sibling row");
+    let scanner = Scanner::new(EventBus::new(), false);
+
+    let stats = scanner
+        .scan_subtree(&database, &music_dir, &music_dir.join("Artist_Name"))
+        .expect("scan vanished subtree");
+    assert_eq!(stats.removed, 1);
+    assert!(
+        database
+            .get_song_by_path("Artist_Name/Album/x.flac")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        database
+            .get_song_by_path("ArtistXName/Album/y.flac")
+            .unwrap()
+            .is_some(),
+        "a sibling matching the unescaped `_` wildcard must survive"
+    );
+}
+
+#[test]
+fn scan_subtree_rejects_paths_outside_the_music_directory() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let music_dir = temp_dir.path().join("music");
+    std::fs::create_dir_all(&music_dir).expect("create music dir");
+    let db_path = temp_dir.path().join("test.db");
+    let database = Database::open(db_path.to_str().unwrap()).expect("open database");
+    let scanner = Scanner::new(EventBus::new(), false);
+
+    assert!(
+        scanner
+            .scan_subtree(&database, &music_dir, temp_dir.path())
+            .is_err()
+    );
+}
+
+/// A directory renamed inside the music directory has no per-file events at its
+/// destination: the watcher must scan the new location, not just drop the old.
+#[tokio::test]
+async fn watcher_rescans_directory_renamed_within_music_dir() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    std::fs::create_dir(temp_dir.path().join("music")).expect("create music dir");
+    let music_dir = std::fs::canonicalize(temp_dir.path().join("music")).expect("canonicalize");
+    std::fs::create_dir(music_dir.join("old")).expect("create music/old");
+    std::fs::copy(fixture_flac(), music_dir.join("old/song.flac")).expect("copy fixture");
+
+    let db_path = temp_dir.path().join("test.db");
+    let database = Database::open(db_path.to_str().unwrap()).expect("open database");
+    Scanner::new(EventBus::new(), false)
+        .scan_directory(&database, &music_dir)
+        .expect("initial scan");
+    let db = Arc::new(Mutex::new(database));
+
+    let mut watcher = FilesystemWatcher::new(music_dir.clone(), db.clone(), EventBus::new())
+        .expect("create watcher");
+    watcher.start().await.expect("start watcher");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    std::fs::rename(music_dir.join("old"), music_dir.join("new")).expect("rename directory");
+
+    let mut moved = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let guard = db.lock().await;
+        moved = guard.get_song_by_path("new/song.flac").unwrap().is_some()
+            && guard.get_song_by_path("old/song.flac").unwrap().is_none();
+        drop(guard);
+        if moved {
+            break;
+        }
+    }
+    assert!(
+        moved,
+        "the song must be under the renamed directory and gone from the old one"
+    );
+}

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
 use rmpd_core::error::{Result, RmpdError};
@@ -234,6 +235,22 @@ async fn handle_fs_event(
                 }
                 if !is_audio_file(path) {
                     prune_if_vanished_directory(path, music_dir, db, event_bus).await?;
+                    // A directory that appeared (created, or renamed/moved in) has
+                    // no per-file events for its contents: scan it, as MPD's inotify
+                    // schedules an update for the destination of a move.
+                    if matches!(
+                        event.kind,
+                        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+                    ) {
+                        rescan_appeared_directory(
+                            path,
+                            music_dir,
+                            db,
+                            event_bus,
+                            embedded_cue_as_directory,
+                        )
+                        .await?;
+                    }
                     continue;
                 }
 
@@ -261,14 +278,42 @@ async fn handle_fs_event(
                 debug!("file created/modified: {}", path_str);
 
                 // Extract metadata off the async runtime: file I/O and tag parsing block.
-                let path_buf = camino::Utf8PathBuf::from(path.to_string_lossy().to_string());
+                // Embedded-cue container tracks (see `crate::embedded_cue`) are only
+                // worth checking for FLAC files, mirroring the scanner's own gate; their
+                // sources come from the same probe as the tags, so the file opens once.
+                let abs_path = camino::Utf8PathBuf::from(path.to_string_lossy().to_string());
+                // Store the same music-dir-relative path the scanner uses, so
+                // get_song_by_path lookups (lsinfo/add/playlistinfo/stickers) find it.
+                let stored_path = camino::Utf8PathBuf::from(path_str.clone());
+                let wants_cue = embedded_cue_as_directory
+                    && Path::new(&path_str)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"));
                 let extraction = tokio::task::spawn_blocking(move || {
-                    MetadataExtractor::extract_from_file(&path_buf)
+                    let (mut song, cue_sources) = if wants_cue {
+                        let (song, sources) =
+                            MetadataExtractor::extract_with_cue_sources(&abs_path)?;
+                        (song, Some(sources))
+                    } else {
+                        (MetadataExtractor::extract_from_file(&abs_path)?, None)
+                    };
+                    song.path = stored_path;
+                    let container_tracks = cue_sources
+                        .and_then(|sources| {
+                            crate::embedded_cue::embedded_cue_tracks_from_sources(
+                                &abs_path,
+                                song.duration,
+                                &sources,
+                            )
+                        })
+                        .map(|tracks| crate::embedded_cue::build_container_tracks(&song, &tracks))
+                        .unwrap_or_default();
+                    Ok::<_, RmpdError>((song, container_tracks))
                 })
                 .await;
 
-                let mut song = match extraction {
-                    Ok(Ok(song)) => song,
+                let (song, container_tracks) = match extraction {
+                    Ok(Ok(extracted)) => extracted,
                     Ok(Err(e)) => {
                         // The file may have vanished between the `is_file` check
                         // above and the extraction: then it is a removal, not an
@@ -285,35 +330,6 @@ async fn handle_fs_event(
                         warn!("metadata extraction task panicked for {}: {}", path_str, e);
                         continue;
                     }
-                };
-
-                // Store the same music-dir-relative path the scanner uses, so
-                // get_song_by_path lookups (lsinfo/add/playlistinfo/stickers) find it.
-                song.path = camino::Utf8PathBuf::from(path_str.clone());
-
-                // Embedded-cue container tracks (see `crate::embedded_cue`): only
-                // worth checking FLAC files, mirroring the scanner's own gate.
-                let container_tracks = if embedded_cue_as_directory
-                    && Path::new(&path_str)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
-                {
-                    let abs_path = camino::Utf8PathBuf::from(path.to_string_lossy().to_string());
-                    let container_song = song.clone();
-                    tokio::task::spawn_blocking(move || {
-                        crate::embedded_cue::read_embedded_cue_tracks(
-                            &abs_path,
-                            container_song.duration,
-                        )
-                        .map(|tracks| {
-                            crate::embedded_cue::build_container_tracks(&container_song, &tracks)
-                        })
-                        .unwrap_or_default()
-                    })
-                    .await
-                    .unwrap_or_default()
-                } else {
-                    Vec::new()
                 };
 
                 // Database operations run synchronous rusqlite I/O; do them on a
@@ -439,6 +455,102 @@ async fn prune_if_vanished_directory(
     remove_rows_under(db, event_bus, &rel_str).await
 }
 
+/// If `path` is an existing directory strictly below `music_dir` (and not
+/// hidden), scan that subtree so its audio files are added to the database.
+/// Handles a directory created with content already inside it and a directory
+/// moved/renamed into the library, neither of which yields per-file events.
+async fn rescan_appeared_directory(
+    path: &Path,
+    music_dir: &Path,
+    db: &Arc<Mutex<Database>>,
+    event_bus: &EventBus,
+    embedded_cue_as_directory: bool,
+) -> Result<()> {
+    let Ok(rel) = path.strip_prefix(music_dir) else {
+        return Ok(());
+    };
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        || !path.is_dir()
+    {
+        return Ok(());
+    }
+
+    debug!("directory appeared, scanning: {}", rel.display());
+    let db_for_task = Arc::clone(db);
+    let scan_bus = event_bus.clone();
+    let music_dir = music_dir.to_path_buf();
+    let path = path.to_path_buf();
+    let parent_rel = rel
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let deleted = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let scanner = crate::scanner::Scanner::new(scan_bus, true)
+            .with_embedded_cue_as_directory(embedded_cue_as_directory);
+        let db_guard = db_for_task.blocking_lock();
+        scanner.scan_subtree(&db_guard, &music_dir, &path)?;
+        prune_vanished_sibling_dirs(&db_guard, &music_dir, &parent_rel)
+    })
+    .await
+    .map_err(|e| RmpdError::Library(format!("scan task panicked: {e}")))??;
+
+    for path in deleted {
+        event_bus.emit(RmpdEvent::SongDeleted { path });
+    }
+
+    Ok(())
+}
+
+/// Delete local rows that live in a directory directly under `parent_rel`
+/// which no longer exists on disk.
+///
+/// A directory that appears may be the destination of a rename whose source
+/// event never arrives: FSEvents reports a directory created shortly before
+/// being renamed as created at its new path only, so the old path's rows
+/// would otherwise linger until a full `update`. Only immediate
+/// subdirectories of the parent are checked, one `exists` call each.
+fn prune_vanished_sibling_dirs(
+    db: &Database,
+    music_dir: &Path,
+    parent_rel: &str,
+) -> Result<Vec<String>> {
+    let prefix_len = if parent_rel.is_empty() {
+        0
+    } else {
+        parent_rel.len() + 1
+    };
+    let mut checked: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut stale = Vec::new();
+    for song_path in db.list_local_song_paths_under(parent_rel)? {
+        let Some(rest) = song_path.get(prefix_len..) else {
+            continue;
+        };
+        // Files directly in the parent are handled by their own events.
+        let Some((child, _)) = rest.split_once('/') else {
+            continue;
+        };
+        let child_rel = &song_path[..prefix_len + child.len()];
+        let gone = *checked
+            .entry(child_rel.to_owned())
+            .or_insert_with(|| !music_dir.join(child_rel).exists());
+        if gone {
+            stale.push(song_path);
+        }
+    }
+    if stale.is_empty() {
+        return Ok(stale);
+    }
+    debug!(
+        "pruning {} rows under vanished directories in '{}'",
+        stale.len(),
+        parent_rel
+    );
+    db.delete_songs_by_paths(&stale)
+}
+
 /// Delete every local row whose path is `rel` itself or starts with `rel/`,
 /// in one lock acquisition and one transaction, then emit `SongDeleted` for
 /// each row actually deleted — used when `rel` denotes a directory that
@@ -532,6 +644,56 @@ mod tests {
             Ok(RmpdEvent::SongDeleted { path }) => assert_eq!(path, "song.flac"),
             other => panic!("expected SongDeleted for song.flac, got {other:?}"),
         }
+    }
+
+    /// FSEvents (via the debouncer) can report a recently created directory that
+    /// was renamed as a bare `Create` at its destination, with no event for the
+    /// source. Rows under the vanished sibling must still be pruned, while rows
+    /// under siblings that exist, and files directly in the parent, survive.
+    #[tokio::test]
+    async fn directory_created_without_rename_source_prunes_vanished_siblings() {
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let music_dir = temp_dir.path().join("music");
+        std::fs::create_dir_all(music_dir.join("new")).expect("create music/new");
+        std::fs::create_dir_all(music_dir.join("kept")).expect("create music/kept");
+        let db_path = temp_dir.path().join("test.db");
+        let database = Database::open(db_path.to_str().unwrap()).expect("open database");
+        for path in ["old/a.flac", "old/sub/b.flac", "kept/c.flac", "top.flac"] {
+            database.add_song(&local_song(path)).expect("seed row");
+        }
+        let db = Arc::new(Mutex::new(database));
+        let event_bus = EventBus::new();
+        let mut rx = event_bus.subscribe();
+
+        let event = Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+            .add_path(music_dir.join("new"));
+        handle_fs_event(&event, &music_dir, &db, &event_bus, None, true)
+            .await
+            .expect("handle the synthetic event");
+
+        let db_guard = db.lock().await;
+        for gone in ["old/a.flac", "old/sub/b.flac"] {
+            assert!(
+                db_guard.get_song_by_path(gone).expect("query").is_none(),
+                "{gone} is under a vanished directory and must be pruned"
+            );
+        }
+        for kept in ["kept/c.flac", "top.flac"] {
+            assert!(
+                db_guard.get_song_by_path(kept).expect("query").is_some(),
+                "{kept} must survive"
+            );
+        }
+        drop(db_guard);
+
+        let mut deleted = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let RmpdEvent::SongDeleted { path } = event {
+                deleted.push(path);
+            }
+        }
+        deleted.sort();
+        assert_eq!(deleted, ["old/a.flac", "old/sub/b.flac"]);
     }
 
     /// Shared body for the two vanished-directory tests below: seed `dir/a.flac`,

@@ -42,6 +42,7 @@ allow = [
     "CC0-1.0",
     "Unlicense",
     "MPL-2.0",
+    "BSL-1.0",  # xxhash-rust (via notify 9); permissive, OSI-approved
 ]
 confidence-threshold = 0.8
 exceptions = [

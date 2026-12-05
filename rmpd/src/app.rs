@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::logfile::ReopenableFile;
 use crate::systemd::{self, Activated};
 use rmpd_core::config::Config;
 use rmpd_core::error::Result;
@@ -10,20 +11,104 @@ use std::sync::Arc;
 use tokio::signal;
 use tracing::{error, info, warn};
 
-/// Run the daemon. When `activated` carries sockets inherited from systemd
-/// (socket activation), they are served instead of binding `bind_address` and
-/// `network.unix_socket` — like MPD, which skips its own listeners whenever
-/// activation fds exist.
-///
-/// `state_tx` hands the fully-built [`AppState`] to the macOS Now Playing
-/// controller, which owns the process main thread; every other platform passes
-/// `None`.
-pub async fn run(
-    bind_address: String,
-    config: Config,
-    state_tx: Option<std::sync::mpsc::Sender<rmpd_protocol::state::AppState>>,
-    activated: Option<Activated>,
-) -> Result<()> {
+/// Everything `main` hands to [`run`] besides the config and bind address.
+#[derive(Default)]
+pub struct Launch {
+    /// Hands the fully-built [`AppState`] to the macOS Now Playing
+    /// controller, which owns the process main thread; every other platform
+    /// leaves it `None`.
+    pub state_tx: Option<std::sync::mpsc::Sender<rmpd_protocol::state::AppState>>,
+    /// Sockets inherited from systemd (socket activation). They are served
+    /// instead of binding `bind_address` and `network.unix_socket` — like MPD,
+    /// which skips its own listeners whenever activation fds exist.
+    pub activated: Option<Activated>,
+    /// TCP listener bound before `--daemonize` forked, so a busy port is
+    /// reported to the launcher. Used in place of binding `bind_address`.
+    pub tcp: Option<std::net::TcpListener>,
+    /// The log file in use, re-opened on `SIGHUP` (logrotate).
+    pub log: Option<ReopenableFile>,
+}
+
+/// Termination (and `SIGHUP`) signals, registered up front so none of them
+/// can hit the default terminate-without-saving disposition during startup.
+/// Signals that arrive before [`ShutdownSignals::recv`] is first polled are
+/// queued, not lost.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    term: signal::unix::Signal,
+    #[cfg(unix)]
+    int: signal::unix::Signal,
+    #[cfg(unix)]
+    hup: signal::unix::Signal,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    log: Option<ReopenableFile>,
+}
+
+impl ShutdownSignals {
+    /// Must be called from within the tokio runtime.
+    fn register(log: Option<ReopenableFile>) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use signal::unix::{SignalKind, signal};
+            Ok(Self {
+                term: signal(SignalKind::terminate())?,
+                int: signal(SignalKind::interrupt())?,
+                hup: signal(SignalKind::hangup())?,
+                log,
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self { log })
+    }
+
+    /// Wait for a signal that means "shut down" and return its name.
+    /// `SIGHUP` re-opens the log file (mpd's logrotate hook) when one is in
+    /// use; otherwise it means the controlling terminal went away, so it shuts
+    /// down gracefully too, saving state, instead of killing the process.
+    async fn recv(&mut self) -> &'static str {
+        #[cfg(unix)]
+        loop {
+            tokio::select! {
+                _ = self.int.recv() => return "SIGINT",
+                _ = self.term.recv() => return "SIGTERM",
+                _ = self.hup.recv() => match &self.log {
+                    Some(log) => match log.reopen() {
+                        Ok(()) => info!("SIGHUP: reopened log file {}", log.path().display()),
+                        Err(e) => warn!(
+                            "SIGHUP: unable to reopen log file {} ({e}); keeping the previous one",
+                            log.path().display()
+                        ),
+                    },
+                    None => return "SIGHUP",
+                },
+            }
+        }
+        #[cfg(not(unix))]
+        match signal::ctrl_c().await {
+            Ok(()) => "SIGINT",
+            Err(err) => {
+                error!("unable to listen for shutdown signal: {}", err);
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+/// Run the daemon; see [`Launch`] for the inputs besides `config` and the
+/// bind address.
+pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result<()> {
+    let Launch {
+        state_tx,
+        activated,
+        tcp: prebound_tcp,
+        log,
+    } = launch;
+
+    // Before any slow startup work (state restore, library scan): a SIGTERM
+    // or SIGINT during it is handled by the task spawned below, which saves
+    // state, rather than killing the process.
+    let signals = ShutdownSignals::register(log)?;
+
     // Create application state with database and music directory paths
     let db_path = config.general.db_file.to_string();
     let music_dir = config.general.music_directory.to_string();
@@ -100,6 +185,8 @@ pub async fn run(
             config.audio.replay_gain_preamp,
             config.audio.replay_gain_missing_preamp,
         );
+        // Also publish the mode to the decode thread's live copy.
+        engine.set_replay_gain_mode(config.audio.replay_gain);
         engine.set_volume_normalization(config.audio.volume_normalization);
         engine.set_crossfade(config.audio.crossfade as u32);
         engine.set_mixramp(config.audio.mixramp_db, config.audio.mixramp_delay);
@@ -118,6 +205,9 @@ pub async fn run(
             }
         });
     }
+    // `replay_gain_status` reports the configured mode until a client or the
+    // restored state file changes it.
+    state.status.write().await.replay_gain_mode = config.audio.replay_gain;
     rmpd_player::set_output_device(config.output_device());
     // DSP filter plugins ([[filter]] blocks, [audio].filters, per-output
     // `filters`). Installed process-wide; outputs pick their chain up when
@@ -182,6 +272,25 @@ pub async fn run(
     // rmpd-protocol/src/statefile.rs).
     let state_file =
         Arc::new(StateFile::new(state_file_path.clone()).with_history(state.history.clone()));
+
+    // Save state and stop the server on SIGINT/SIGTERM (systemd's default
+    // stop signal is SIGTERM, not SIGINT) — see mpd
+    // src/unix/SignalHandlers.cxx, which handles both. The signals were
+    // registered at the top of `run`, so one that arrived during restore is
+    // handled now, against the fully restored state.
+    let _shutdown_handler = {
+        let shutdown_state = state.clone();
+        let shutdown_state_file = state_file.clone();
+        let shutdown_tx = shutdown_tx.clone();
+        let mut signals = signals;
+        tokio::spawn(async move {
+            let sig = signals.recv().await;
+            info!("received {}, saving state", sig);
+            systemd::notify_stopping();
+            save_state(&shutdown_state, &shutdown_state_file).await;
+            let _ = shutdown_tx.send(());
+        })
+    };
 
     // Kept so the final save (after the server loop) can force any
     // in-flight ticker to observe shutdown before it saves, even on
@@ -302,61 +411,6 @@ pub async fn run(
     } else {
         None
     };
-
-    // Clone state for shutdown handler
-    let shutdown_state = state.clone();
-    let shutdown_state_file = state_file.clone();
-
-    // Spawn task to handle shutdown signals. Listens for both SIGINT and
-    // SIGTERM so state is saved regardless of which signal a supervisor
-    // sends (systemd's default stop signal is SIGTERM, not SIGINT) — see
-    // mpd src/unix/SignalHandlers.cxx, which handles both.
-    let _shutdown_handler = tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let mut sigterm = match signal::unix::signal(signal::unix::SignalKind::terminate()) {
-                Ok(s) => Some(s),
-                Err(err) => {
-                    error!("unable to register SIGTERM handler: {}", err);
-                    None
-                }
-            };
-            let sig = match sigterm.as_mut() {
-                Some(sigterm) => {
-                    tokio::select! {
-                        result = signal::ctrl_c() => result.map(|()| "SIGINT"),
-                        _ = sigterm.recv() => Ok("SIGTERM"),
-                    }
-                }
-                None => signal::ctrl_c().await.map(|()| "SIGINT"),
-            };
-            match sig {
-                Ok(sig) => {
-                    info!("received {}, saving state", sig);
-                    systemd::notify_stopping();
-                    save_state(&shutdown_state, &shutdown_state_file).await;
-                    let _ = shutdown_tx.send(());
-                }
-                Err(err) => {
-                    error!("unable to listen for shutdown signal: {}", err);
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            match signal::ctrl_c().await {
-                Ok(()) => {
-                    info!("received SIGINT, saving state");
-                    systemd::notify_stopping();
-                    save_state(&shutdown_state, &shutdown_state_file).await;
-                    let _ = shutdown_tx.send(());
-                }
-                Err(err) => {
-                    error!("unable to listen for shutdown signal: {}", err);
-                }
-            }
-        }
-    });
 
     // Track volume moved outside rmpd (hardware mixers) for `idle mixer`.
     state.spawn_mixer_watch();
@@ -497,7 +551,10 @@ pub async fn run(
                     server.run_unix_socket(path).await
                 }
                 None => {
-                    let listener = tokio::net::TcpListener::bind(&bind_address).await?;
+                    let listener = match prebound_tcp {
+                        Some(l) => tokio::net::TcpListener::from_std(l)?,
+                        None => tokio::net::TcpListener::bind(&bind_address).await?,
+                    };
                     info!("mpd server listening on {}", bind_address);
 
                     // Advertise rmpd via mDNS only once the TCP listener is actually
@@ -530,16 +587,20 @@ pub async fn run(
         let _ = ticker.await;
     }
 
-    // Integrations were signalled via `integration_shutdown`; give them a
-    // moment to wind down so they can flush their own state.
-    integration_shutdown.trigger();
-    for handle in integration_handles {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
-    }
-
-    // Save state on clean shutdown
+    // Save before waiting on integrations: they can take seconds to wind
+    // down, and the supervisor's stop timeout must not run out before the
+    // state is on disk.
     info!("server stopped, saving state");
     save_state(&state, &state_file).await;
+
+    // Integrations were signalled via `integration_shutdown`; give them a
+    // moment to wind down so they can flush their own state. They stop
+    // concurrently, so one deadline bounds the whole wait.
+    integration_shutdown.trigger();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    for handle in integration_handles {
+        let _ = tokio::time::timeout_at(deadline, handle).await;
+    }
 
     server_result?;
     Ok(())
@@ -586,6 +647,114 @@ async fn start_filesystem_watch(
     Ok(watcher)
 }
 
+/// A queue song for a stream URI that is not in the database (what `add
+/// http://…` queues).
+fn stream_song(uri: &str) -> rmpd_core::song::Song {
+    rmpd_core::song::Song {
+        id: 0,
+        path: uri.into(),
+        duration: None,
+        sample_rate: None,
+        channels: None,
+        bits_per_sample: None,
+        bitrate: None,
+        replay_gain_track_gain: None,
+        replay_gain_track_peak: None,
+        replay_gain_album_gain: None,
+        replay_gain_album_peak: None,
+        added_at: 0,
+        last_modified: 0,
+        range: None,
+        tags: vec![],
+    }
+}
+
+/// Player state to resume into, from the state saved in the file. A saved
+/// stop stays stopped; with `restore_paused` a saved play becomes pause
+/// (the saved position is still restored).
+fn resume_target(saved: Option<PlayerState>, restore_paused: bool) -> Option<PlayerState> {
+    match saved? {
+        PlayerState::Stop => None,
+        _ if restore_paused => Some(PlayerState::Pause),
+        other => Some(other),
+    }
+}
+
+/// Rebuild the queue from the saved entries. Entries are looked up in the
+/// database; stream URIs, which never are, are rebuilt as stream songs.
+/// Returns the saved current position shifted left for every skipped entry.
+async fn restore_queue(
+    state: &AppState,
+    saved_state: &rmpd_protocol::statefile::SavedState,
+    db_path: &str,
+) -> Option<u32> {
+    // The saved current position indexes the ORIGINAL playlist; songs missing
+    // from the DB are skipped below, so this is shifted left as we go to keep
+    // pointing at the right song.
+    let mut resume_position = saved_state.current_position;
+
+    if saved_state.playlist_paths.is_empty() {
+        return resume_position;
+    }
+    info!(
+        "restoring playlist with {} songs",
+        saved_state.playlist_paths.len()
+    );
+
+    let db = match rmpd_library::Database::open(db_path) {
+        Ok(db) => Some(db),
+        Err(e) => {
+            warn!("cannot open database to restore the queue: {e}; only streams are restored");
+            None
+        }
+    };
+
+    let mut queue = state.queue.write().await;
+    let mut missing = 0usize;
+
+    for (orig_idx, path) in saved_state.playlist_paths.iter().enumerate() {
+        let song = db
+            .as_ref()
+            .and_then(|db| db.get_song_by_path(path).ok().flatten())
+            .or_else(|| rmpd_core::path::is_uri(path).then(|| stream_song(path)));
+        let Some(song) = song else {
+            missing += 1;
+            // A missing song shifts every later song left; shift the
+            // resume position too (or onto the next survivor if the
+            // current song itself is the one missing).
+            if let Some(pos) = resume_position.as_mut()
+                && (orig_idx as u32) < *pos
+            {
+                *pos -= 1;
+            }
+            continue;
+        };
+
+        let id = queue.add(song);
+        if let Some(meta) = saved_state.playlist_meta.get(orig_idx) {
+            if meta.priority != 0 {
+                queue.set_priority_ids(meta.priority, &[id]);
+            }
+            if let Some(range) = meta.range {
+                queue.set_range_by_id(id, Some(range));
+            }
+        }
+    }
+
+    if missing > 0 {
+        warn!(
+            "{missing} of {} restored songs not found in database (skipped)",
+            saved_state.playlist_paths.len()
+        );
+    }
+
+    let playlist_len = queue.len() as u32;
+    drop(queue);
+    state.status.write().await.playlist_length = playlist_len;
+
+    resume_position
+}
+
 async fn restore_state(
     state: &AppState,
     saved_state: rmpd_protocol::statefile::SavedState,
@@ -593,10 +762,13 @@ async fn restore_state(
     music_dir: &str,
     restore_paused: bool,
 ) {
-    // Restore playback options
+    // Restore playback options. A state file without `sw_volume` /
+    // `replay_gain_mode` leaves the current volume / configured mode alone.
     {
         let mut status = state.status.write().await;
-        status.volume = saved_state.volume;
+        if let Some(volume) = saved_state.volume {
+            status.volume = volume;
+        }
         status.random = saved_state.random;
         status.repeat = saved_state.repeat;
         status.single = saved_state.single;
@@ -604,7 +776,9 @@ async fn restore_state(
         status.crossfade = saved_state.crossfade;
         status.mixramp_db = saved_state.mixramp_db;
         status.mixramp_delay = saved_state.mixramp_delay;
-        status.replay_gain_mode = saved_state.replay_gain_mode;
+        if let Some(mode) = saved_state.replay_gain_mode {
+            status.replay_gain_mode = mode;
+        }
     }
 
     // Keep the engine's crossfade + MixRamp settings in sync with restored state.
@@ -615,9 +789,14 @@ async fn restore_state(
         engine.set_crossfade(saved_state.crossfade);
         engine.set_mixramp(saved_state.mixramp_db, saved_state.mixramp_delay);
         engine.set_random(saved_state.random);
+        if let Some(mode) = saved_state.replay_gain_mode {
+            engine.set_replay_gain_mode(mode);
+        }
         // Software mixers take the persisted volume (hardware mixers keep the
         // level the device already has, like MPD).
-        engine.restore_volume(saved_state.volume);
+        if let Some(volume) = saved_state.volume {
+            engine.restore_volume(volume);
+        }
     }
 
     // Restore per-output enabled state, then point the engine at the first
@@ -655,54 +834,7 @@ async fn restore_state(
             .set_last_loaded_playlist(saved_state.last_loaded_playlist.clone());
     }
 
-    // Restore playlist
-    // The saved current position indexes the ORIGINAL playlist; songs missing
-    // from the DB are skipped below, so this is shifted left as we go to keep
-    // pointing at the right song.
-    let mut resume_position = saved_state.current_position;
-
-    if !saved_state.playlist_paths.is_empty() {
-        info!(
-            "restoring playlist with {} songs",
-            saved_state.playlist_paths.len()
-        );
-
-        if let Ok(db) = rmpd_library::Database::open(db_path) {
-            let mut queue = state.queue.write().await;
-            let mut missing = 0usize;
-
-            for (orig_idx, path) in saved_state.playlist_paths.iter().enumerate() {
-                // Try to find song in database
-                if let Ok(Some(song)) = db.get_song_by_path(path) {
-                    queue.add(song);
-                } else {
-                    missing += 1;
-                    // A missing song shifts every later song left; shift the
-                    // resume position too (or onto the next survivor if the
-                    // current song itself is the one missing).
-                    if let Some(pos) = resume_position.as_mut()
-                        && (orig_idx as u32) < *pos
-                    {
-                        *pos -= 1;
-                    }
-                }
-            }
-
-            if missing > 0 {
-                warn!(
-                    "{missing} of {} restored songs not found in database (skipped)",
-                    saved_state.playlist_paths.len()
-                );
-            }
-
-            let playlist_len = queue.len() as u32;
-            drop(queue);
-
-            // Update playlist length in status
-            let mut status = state.status.write().await;
-            status.playlist_length = playlist_len;
-        }
-    }
+    let resume_position = restore_queue(state, &saved_state, db_path).await;
 
     // Restore current song position and potentially resume playback
     if let Some(position) = resume_position {
@@ -713,78 +845,65 @@ async fn restore_state(
             let range = item.range;
             drop(queue);
 
-            // Check if we should auto-resume playback
-            if !restore_paused {
-                if let Some(play_state) = saved_state.state
-                    && (play_state == PlayerState::Play || play_state == PlayerState::Pause)
+            if let Some(play_state) = resume_target(saved_state.state, restore_paused) {
+                info!(
+                    "resuming playback at position {} (state: {:?})",
+                    position, play_state
+                );
+
+                let playback_song = match rmpd_protocol::commands::utils::prepare_song_for_playback(
+                    &song,
+                    Some(music_dir),
+                    range,
+                    &state.sources,
+                )
+                .await
                 {
-                    info!(
-                        "auto-resuming playback at position {} (state: {:?})",
-                        position, play_state
-                    );
-
-                    let playback_song =
-                        match rmpd_protocol::commands::utils::prepare_song_for_playback(
-                            &song,
-                            Some(music_dir),
-                            range,
-                            &state.sources,
-                        )
-                        .await
-                        {
-                            Ok(ps) => ps,
-                            Err(e) => {
-                                warn!("failed to resolve song during state restore: {}", e);
-                                return;
-                            }
-                        };
-
-                    // Set current song immediately
-                    let mut status = state.status.write().await;
-                    status.current_song = Some(rmpd_core::state::QueuePosition {
-                        position,
-                        id: song_id,
-                    });
-                    status.duration = song.duration;
-                    status.bitrate = song.bitrate;
-
-                    // Set audio format if available
-                    if let (Some(sr), Some(ch), Some(bps)) =
-                        (song.sample_rate, song.channels, song.bits_per_sample)
-                    {
-                        status.audio_format = Some(rmpd_core::song::AudioFormat {
-                            sample_rate: sr,
-                            channels: ch,
-                            bits_per_sample: bps as u8,
-                        });
+                    Ok(ps) => ps,
+                    Err(e) => {
+                        warn!("failed to resolve song during state restore: {}", e);
+                        return;
                     }
-                    drop(status);
+                };
 
-                    // Spawn background task to start playback (don't block server startup)
-                    let state_clone = state.clone();
-                    let elapsed = saved_state.elapsed_seconds;
-                    tokio::spawn(async move {
-                        // Small delay to ensure server is listening
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                // Set current song immediately
+                let mut status = state.status.write().await;
+                status.current_song = Some(rmpd_core::state::QueuePosition {
+                    position,
+                    id: song_id,
+                });
+                status.duration = song.duration;
+                status.bitrate = song.bitrate;
 
-                        if let Err(e) =
-                            resume_playback(&state_clone, playback_song, play_state, elapsed).await
-                        {
-                            error!("failed to resume playback: {}", e);
-                        }
-                    });
-                } else {
-                    // Saved as `state: stop` with a `current:` position: the
-                    // stopped player keeps the song it stopped on (MPD
-                    // `playlist_state_restore`: `playlist.current = current`).
-                    let mut status = state.status.write().await;
-                    status.current_song = Some(rmpd_core::state::QueuePosition {
-                        position,
-                        id: song_id,
+                // Set audio format if available
+                if let (Some(sr), Some(ch), Some(bps)) =
+                    (song.sample_rate, song.channels, song.bits_per_sample)
+                {
+                    status.audio_format = Some(rmpd_core::song::AudioFormat {
+                        sample_rate: sr,
+                        channels: ch,
+                        bits_per_sample: bps as u8,
                     });
                 }
+                drop(status);
+
+                // Spawn background task to start playback (don't block server startup)
+                let state_clone = state.clone();
+                let elapsed = saved_state.elapsed_seconds;
+                tokio::spawn(async move {
+                    // Small delay to ensure server is listening
+                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+                    if let Err(e) =
+                        resume_playback(&state_clone, playback_song, play_state, elapsed).await
+                    {
+                        error!("failed to resume playback: {}", e);
+                    }
+                });
             } else {
-                // Don't auto-resume, just set current position
+                // Saved as `state: stop` with a `current:` position: the
+                // stopped player keeps the song it stopped on (MPD
+                // `playlist_state_restore`: `playlist.current = current`).
                 let mut status = state.status.write().await;
                 status.current_song = Some(rmpd_core::state::QueuePosition {
                     position,
@@ -802,18 +921,23 @@ async fn restore_state(
 /// `Arc<StateFile>` shared across all callers so StateFile::save's internal
 /// last-written-content check and lock apply across all of them.
 async fn save_state(state: &AppState, state_file: &StateFile) {
-    let status = state.status.read().await;
-    let queue = state.queue.read().await;
-    let disabled_outputs: Vec<String> = state
-        .outputs
-        .read()
-        .await
-        .iter()
-        .filter(|o| !o.enabled)
-        .map(|o| o.name.clone())
-        .collect();
+    // Serialize under the locks, release them, then touch the disk: a slow or
+    // hung state directory must never keep `status`/`queue` locked.
+    let content = {
+        let status = state.status.read().await;
+        let queue = state.queue.read().await;
+        let disabled_outputs: Vec<String> = state
+            .outputs
+            .read()
+            .await
+            .iter()
+            .filter(|o| !o.enabled)
+            .map(|o| o.name.clone())
+            .collect();
+        state_file.render(&status, &queue, &disabled_outputs)
+    };
 
-    if let Err(e) = state_file.save(&status, &queue, &disabled_outputs).await {
+    if let Err(e) = state_file.save_rendered(content).await {
         error!("failed to save state: {}", e);
     }
 }
@@ -863,26 +987,88 @@ async fn resume_playback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmpd_core::song::Song;
+    use rmpd_protocol::statefile::{SavedItemMeta, SavedState};
 
-    fn song(path: &str) -> Song {
-        Song {
-            id: 0,
-            path: path.into(),
-            duration: None,
-            sample_rate: None,
-            channels: None,
-            bits_per_sample: None,
-            bitrate: None,
-            replay_gain_track_gain: None,
-            replay_gain_track_peak: None,
-            replay_gain_album_gain: None,
-            replay_gain_album_peak: None,
-            added_at: 0,
-            last_modified: 0,
-            range: None,
-            tags: vec![],
-        }
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rmpd-app-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn restore_paused_turns_play_into_pause_but_never_starts_a_stopped_player() {
+        use PlayerState::{Pause, Play, Stop};
+        assert_eq!(resume_target(Some(Play), false), Some(Play));
+        assert_eq!(resume_target(Some(Pause), false), Some(Pause));
+        assert_eq!(resume_target(Some(Play), true), Some(Pause));
+        assert_eq!(resume_target(Some(Pause), true), Some(Pause));
+        assert_eq!(resume_target(Some(Stop), true), None);
+        assert_eq!(resume_target(Some(Stop), false), None);
+        assert_eq!(resume_target(None, true), None);
+    }
+
+    /// Radio URLs are not in the database; they must come back with their
+    /// priority and range, keep the resume position pointing at the same
+    /// song, and a state without `sw_volume` must not mute the daemon.
+    #[tokio::test]
+    async fn restore_rebuilds_stream_entries_with_priority_and_range() {
+        let dir = temp_dir("restore");
+        let db_path = dir.join("db.sqlite");
+        let state = AppState::new();
+        let volume_before = state.status.read().await.volume;
+
+        let saved = SavedState {
+            state: Some(PlayerState::Stop),
+            current_position: Some(2),
+            playlist_paths: vec![
+                "missing/local.flac".into(),
+                "http://radio.example/a".into(),
+                "http://radio.example/b".into(),
+            ],
+            playlist_meta: vec![
+                SavedItemMeta::default(),
+                SavedItemMeta {
+                    priority: 9,
+                    range: None,
+                },
+                SavedItemMeta {
+                    priority: 0,
+                    range: Some((1.5, 4.0)),
+                },
+            ],
+            ..SavedState::default()
+        };
+        restore_state(
+            &state,
+            saved,
+            db_path.to_str().unwrap(),
+            "/nonexistent",
+            false,
+        )
+        .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        let queue = state.queue.read().await;
+        let items: Vec<_> = queue.items().iter().collect();
+        assert_eq!(items.len(), 2, "the missing local file is skipped");
+        assert_eq!(items[0].song.path.as_str(), "http://radio.example/a");
+        assert_eq!(items[0].priority, 9);
+        assert_eq!(items[1].song.path.as_str(), "http://radio.example/b");
+        assert_eq!(items[1].range, Some((1.5, 4.0)));
+        let status = state.status.read().await;
+        assert_eq!(status.playlist_length, 2);
+        assert_eq!(status.current_song.map(|c| c.position), Some(1));
+        assert_eq!(
+            status.volume, volume_before,
+            "absent sw_volume keeps volume"
+        );
     }
 
     /// A saved `state: pause` with a `time:` must survive a failing seek (an
@@ -905,7 +1091,7 @@ mod tests {
 
         let state = AppState::new();
         let playback_song = rmpd_core::playback::PlaybackSong {
-            song: Arc::new(song("bad.wav")),
+            song: Arc::new(stream_song("bad.wav")),
             resolved_path: bad.to_str().unwrap().into(),
             range: None,
         };

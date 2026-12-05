@@ -17,8 +17,11 @@ use rmpd_core::state::PlayerState;
 pub(crate) async fn update_playlist_version(state: &AppState) {
     {
         let mut status = state.status.write().await;
-        status.playlist_version += 1;
-        status.playlist_length = state.queue.read().await.len() as u32;
+        let queue = state.queue.read().await;
+        // Track the queue's own version: per-item versions (`plchanges`) are
+        // stamped on that scale.
+        status.playlist_version = queue.version();
+        status.playlist_length = queue.len() as u32;
     }
     // Keep the current song anchored on the same queue item through the edit.
     crate::queue_playback::sync_current_with_queue(state).await;
@@ -57,6 +60,13 @@ pub(crate) fn is_known_uri_scheme(scheme: &str) -> bool {
             | "cdda"
             | "file"
     )
+}
+
+/// `true` for a `<scheme>://` network stream URI with a known non-`file`
+/// scheme (what `add` queues as a synthetic stream song).
+pub(crate) fn is_stream_uri(uri: &str) -> bool {
+    uri.split_once("://")
+        .is_some_and(|(scheme, _)| scheme != "file" && is_known_uri_scheme(scheme))
 }
 
 pub(crate) fn create_stream_song(uri: &str) -> Song {
