@@ -48,8 +48,8 @@ cpal = { git = "https://github.com/RustAudio/cpal", rev = "79275c2313da30e9f8b1a
 # Shared playback core (decoder, DoP, conversion, crossfade, DSP, resampler)
 # Pinned to the branch that adds `range::RangeReader` until the next playcore tag.
 playcore = { git = "https://github.com/M0Rf30/playcore", branch = "orf-streaming" }
-# The orfd API types (Soulseek streams). Pinned to main until orf publishes a tag.
-orf-api = { git = "https://github.com/M0Rf30/orf", branch = "main" }
+# The orfd API types (Soulseek streams).
+orf-api = "0.1"
 
 # Networking & Protocol
 reqwest = { version = "0.13", features = ["stream"] }
