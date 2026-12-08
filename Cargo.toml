@@ -46,7 +46,10 @@ symphonia = { git = "https://github.com/M0Rf30/Symphonia", branch = "rmpd-next",
 symphonia-codec-opus = { git = "https://github.com/M0Rf30/Symphonia", branch = "rmpd-next", features = ["encoder", "ogg"] }
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "79275c2313da30e9f8b1ad8168385d091a2c9ada", default-features = false }
 # Shared playback core (decoder, DoP, conversion, crossfade, DSP, resampler)
-playcore = { git = "https://github.com/M0Rf30/playcore", tag = "v0.2.0" }
+# Pinned to the branch that adds `range::RangeReader` until the next playcore tag.
+playcore = { git = "https://github.com/M0Rf30/playcore", branch = "orf-streaming" }
+# The orfd API types (Soulseek streams). Pinned to main until orf publishes a tag.
+orf-api = { git = "https://github.com/M0Rf30/orf", branch = "main" }
 
 # Networking & Protocol
 reqwest = { version = "0.13", features = ["stream"] }

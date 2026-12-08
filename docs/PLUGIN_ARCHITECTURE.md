@@ -118,6 +118,18 @@ is fetched during `open` to pick the probe hint (`aac`/`mp3`/`mp4`).
 playlist it was unwrapped from; matching streams ignore ICY `StreamTitle`) and
 `[stream.proxy]` (`url`, `username`, `password`).
 
+**Seekable HTTP and Soulseek.** An HTTP(S) response with a known length and
+`Accept-Ranges: bytes` (and no ICY metadata) is played through playcore's
+`RangeReader` (`rmpd-stream/src/range.rs`): seeks become range requests.
+`SlskInput` (`slsk://user/path[?size=N]`, `slsk.rs`) asks an
+[orfd](https://github.com/M0Rf30/orf) daemon (`[stream.soulseek]` `url`,
+`api_key`) for a stream and opens the returned URL the same way, so a file is
+playable and seekable while the daemon is still fetching it. Backslashes in
+the Soulseek path must be escaped in a quoted MPD argument. The `soulseek`
+cargo feature of `rmpd-source` adds a `soulseek` music source
+(`[[source]] type = "soulseek"`, `url`, `api_key`, `users`) that browses
+users' shares and resolves tracks to `slsk://` URIs.
+
 ## Integrations
 
 Long-running background tasks (scrobblers, notifiers, remote bridges).

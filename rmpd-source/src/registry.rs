@@ -63,6 +63,12 @@ pub static SOURCE_PLUGINS: &[SourcePlugin] = &[
         settings: crate::somafm::SETTINGS,
         factory: crate::somafm::somafm_source_factory,
     },
+    #[cfg(feature = "soulseek")]
+    SourcePlugin {
+        name: "soulseek",
+        settings: crate::soulseek::SETTINGS,
+        factory: crate::soulseek::soulseek_source_factory,
+    },
 ];
 
 /// Select and construct a `MusicSource` from a `[[source]]` config block.

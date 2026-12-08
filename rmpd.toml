@@ -372,6 +372,12 @@ timeout_ms = 5000
 # only has video variants, whose video is discarded).
 # hls_max_bandwidth = 128000
 #
+# Soulseek through an orfd daemon (https://github.com/M0Rf30/orf): `add slsk://user/path`
+# asks the daemon for a stream and plays it, seekable, while it is still being fetched.
+# [stream.soulseek]
+# url = "http://127.0.0.1:5030"
+# api_key = "..."          # optional
+#
 # Route all stream and playlist requests through an HTTP proxy.
 # [stream.proxy]
 # url = "http://proxy.example.com:3128"
@@ -429,6 +435,18 @@ timeout_ms = 5000
 # # max_episodes = 50     # episodes listed per podcast
 # # cache_ttl = 900       # seconds feeds are cached
 #
+# Example: Soulseek through an orfd daemon (requires the `soulseek` feature).
+# Browse tree: <name>/<user>/<folders>/<track>; tracks play as slsk:// URIs, which
+# need [stream.soulseek] above.
+#
+# [[source]]
+# name = "soulseek"
+# type = "soulseek"
+# url = "http://127.0.0.1:5030"
+# # api_key = "..."
+# # users = "alice,bob"   # shares to list
+# # search_secs = 6
+
 # Example: internet radio via Radio-Browser (requires the `radio` feature).
 # On-demand tree: favourites, top-voted, top-clicked, countries/<c>, tags/<t>.
 # The API server is discovered via all.api.radio-browser.info unless pinned.
