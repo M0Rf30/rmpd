@@ -2587,8 +2587,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "playcore"
-version = "0.2.0"
-source = "git+https://github.com/M0Rf30/playcore?branch=orf-streaming#e0d0be6f2f5d046c57d9005c239185effbf51409"
+version = "0.3.0"
+source = "git+https://github.com/M0Rf30/playcore?tag=v0.3.0#0f4becab51ba4e054bf8ede0aaf79772a2c287b5"
 dependencies = [
  "audioadapter-buffers",
  "log",
