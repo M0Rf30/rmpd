@@ -518,6 +518,29 @@ pub struct StreamConfig {
     /// playlist has no audio-only variant).
     #[serde(default)]
     pub hls_max_bandwidth: Option<u64>,
+    /// The orfd daemon that serves `slsk://` URIs (`[stream.soulseek]`). Without it
+    /// such URIs cannot be opened.
+    #[serde(default)]
+    pub soulseek: Option<SoulseekStreamConfig>,
+}
+
+/// `[stream.soulseek]`: where to ask an orfd daemon for Soulseek streams.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct SoulseekStreamConfig {
+    /// The daemon's URL, e.g. `http://127.0.0.1:5030`.
+    pub url: String,
+    /// The daemon's API key (`X-API-Key`); none when it runs without authentication.
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for SoulseekStreamConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SoulseekStreamConfig")
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Default for StreamConfig {
@@ -527,6 +550,7 @@ impl Default for StreamConfig {
             metadata_blacklist: Vec::new(),
             proxy: None,
             hls_max_bandwidth: None,
+            soulseek: None,
         }
     }
 }
@@ -929,7 +953,10 @@ const STREAM_KEYS: &[&str] = &[
     "metadata_blacklist",
     "proxy",
     "hls_max_bandwidth",
+    "soulseek",
 ];
+
+const SOULSEEK_STREAM_KEYS: &[&str] = &["url", "api_key"];
 
 const PROXY_KEYS: &[&str] = &["url", "username", "password"];
 
@@ -1374,6 +1401,16 @@ impl Config {
                     {
                         lint_section("stream.proxy", proxy, PROXY_KEYS, &mut diagnostics);
                     }
+                    if let toml::Value::Table(table) = value
+                        && let Some(soulseek) = table.get("soulseek")
+                    {
+                        lint_section(
+                            "stream.soulseek",
+                            soulseek,
+                            SOULSEEK_STREAM_KEYS,
+                            &mut diagnostics,
+                        );
+                    }
                 }
                 "output" => lint_tables("output", value, &mut diagnostics),
                 "source" => lint_tables("source", value, &mut diagnostics),
@@ -1676,6 +1713,17 @@ impl Config {
             config.stream.proxy = None;
             diagnostics.push(Diagnostic::warn(
                 "[stream.proxy] has no `url`; the proxy is ignored",
+            ));
+        }
+        if config
+            .stream
+            .soulseek
+            .as_ref()
+            .is_some_and(|s| s.url.trim().is_empty())
+        {
+            config.stream.soulseek = None;
+            diagnostics.push(Diagnostic::warn(
+                "[stream.soulseek] has no `url`; slsk:// URIs cannot be played",
             ));
         }
 
@@ -2522,6 +2570,18 @@ some_backend_specific_key = 1
         assert_eq!(cfg.timeout_ms, 5000);
         assert!(cfg.metadata_blacklist.is_empty());
         assert!(cfg.proxy.is_none());
+    }
+
+    #[test]
+    fn stream_soulseek_section_parses_lints_clean_and_hides_the_key() {
+        let content = "[stream.soulseek]\nurl = \"http://127.0.0.1:5030\"\napi_key = \"k3y\"\n";
+        assert!(Config::lint(content).is_empty());
+        let cfg: Config = toml::from_str(content).unwrap();
+        let soulseek = cfg.stream.soulseek.as_ref().unwrap();
+        assert_eq!(soulseek.url, "http://127.0.0.1:5030");
+        assert_eq!(soulseek.api_key.as_deref(), Some("k3y"));
+        assert!(!format!("{:?}", cfg.stream).contains("k3y"));
+        assert!(!Config::lint("[stream.soulseek]\nurls = 1\n").is_empty());
     }
 
     #[test]

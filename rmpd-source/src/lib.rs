@@ -10,7 +10,12 @@
 //!
 //! `sync_source` (PR5 catalog-sync integration) is intentionally absent here.
 
-#[cfg(any(feature = "jellyfin", feature = "podcast", feature = "radio"))]
+#[cfg(any(
+    feature = "jellyfin",
+    feature = "podcast",
+    feature = "radio",
+    feature = "soulseek"
+))]
 mod common;
 pub mod filesystem;
 #[cfg(feature = "jellyfin")]
@@ -22,6 +27,8 @@ pub mod radio;
 pub mod registry;
 #[cfg(feature = "radio")]
 pub mod somafm;
+#[cfg(feature = "soulseek")]
+pub mod soulseek;
 #[cfg(feature = "subsonic")]
 pub mod subsonic;
 

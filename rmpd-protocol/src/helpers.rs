@@ -29,37 +29,39 @@ pub(crate) async fn update_playlist_version(state: &AppState) {
 }
 
 pub(crate) fn is_known_uri_scheme(scheme: &str) -> bool {
-    matches!(
-        scheme,
-        "http"
-            | "https"
-            | "ftp"
-            | "ftps"
-            | "rtsp"
-            | "rtsps"
-            | "rtmp"
-            | "rtmpe"
-            | "rtmps"
-            | "rtmpt"
-            | "rtmpte"
-            | "rtmpts"
-            | "rtp"
-            | "mms"
-            | "mmsh"
-            | "mmst"
-            | "mmsu"
-            | "hls+http"
-            | "hls+https"
-            | "nfs"
-            | "smb"
-            | "scp"
-            | "sftp"
-            | "srtp"
-            | "gopher"
-            | "alsa"
-            | "cdda"
-            | "file"
-    )
+    // Every scheme an input plugin opens (`slsk`, ...) is accepted, besides MPD's list.
+    rmpd_stream::input_for_scheme(scheme).is_some()
+        || matches!(
+            scheme,
+            "http"
+                | "https"
+                | "ftp"
+                | "ftps"
+                | "rtsp"
+                | "rtsps"
+                | "rtmp"
+                | "rtmpe"
+                | "rtmps"
+                | "rtmpt"
+                | "rtmpte"
+                | "rtmpts"
+                | "rtp"
+                | "mms"
+                | "mmsh"
+                | "mmst"
+                | "mmsu"
+                | "hls+http"
+                | "hls+https"
+                | "nfs"
+                | "smb"
+                | "scp"
+                | "sftp"
+                | "srtp"
+                | "gopher"
+                | "alsa"
+                | "cdda"
+                | "file"
+        )
 }
 
 /// `true` for a `<scheme>://` network stream URI with a known non-`file`

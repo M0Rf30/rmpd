@@ -18,6 +18,8 @@ subsonic = ["dep:opensubsonic", "dep:reqwest", "dep:futures"]
 jellyfin = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:toml"]
 podcast = ["dep:reqwest", "dep:rss", "dep:futures", "dep:toml"]
 radio = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:toml"]
+# The Soulseek network through an orfd daemon.
+soulseek = ["dep:orf-api", "dep:base64", "dep:reqwest", "dep:toml"]
 
 [dependencies]
 rmpd-core.workspace = true
@@ -33,6 +35,8 @@ futures = { version = "0.3", optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 toml = { workspace = true, optional = true }
+orf-api = { workspace = true, features = ["client"], optional = true }
+base64 = { version = "0.22", optional = true }
 rss = { version = "2", default-features = false, optional = true }
 
 [dev-dependencies]

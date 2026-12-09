@@ -48,7 +48,7 @@ pub trait InputPlugin: Send + Sync {
 }
 
 /// All compiled-in input plugins, in lookup priority order.
-pub static INPUT_PLUGINS: &[&dyn InputPlugin] = &[&crate::http::HttpInput];
+pub static INPUT_PLUGINS: &[&dyn InputPlugin] = &[&crate::http::HttpInput, &crate::slsk::SlskInput];
 
 /// The lowercase scheme of `uri` when it has the form `scheme://...`.
 #[must_use]
@@ -159,6 +159,7 @@ mod tests {
         let h = url_handlers();
         assert!(h.contains(&"http://".to_owned()));
         assert!(h.contains(&"https://".to_owned()));
+        assert!(h.contains(&"slsk://".to_owned()));
     }
 
     #[test]

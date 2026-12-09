@@ -28,7 +28,9 @@ mod hls_playlist;
 mod http;
 mod input;
 mod radio_playlist;
+mod range;
 mod settings;
+mod slsk;
 mod ts;
 
 pub use glob::glob_match;
@@ -41,6 +43,7 @@ pub use radio_playlist::{
     MAX_PLAYLIST_BYTES, MAX_PLAYLIST_DEPTH, is_hls_playlist, playlist_parser_for, url_suffix,
 };
 pub use settings::{configure, is_metadata_blacklisted};
+pub use slsk::SlskInput;
 
 /// Shared, thread-safe handle to the latest ICY "now playing" title.
 pub type TitleHandle = Arc<Mutex<Option<String>>>;

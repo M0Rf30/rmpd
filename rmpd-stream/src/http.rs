@@ -117,6 +117,20 @@ fn open_http(uri: &str, ctx: &OpenContext, cfg: &StreamConfig) -> io::Result<Ope
         blacklisted,
         "opened HTTP stream"
     );
+    // A plain file (no in-band metadata, a known length, byte ranges) is a seekable source: the
+    // response is dropped and the reader makes its own request. Everything else (radio) is a
+    // live byte stream.
+    if metaint.is_none() && is_ranged_file(&resp) {
+        let (source, _) = crate::range::open_seekable(uri, client, false)?;
+        let suffix_hint =
+            url_suffix(uri).filter(|ext| rmpd_plugin::playlist::parser_for_suffix(ext).is_none());
+        return Ok(OpenedInput {
+            source,
+            title: None,
+            extension_hint: extension_hint_for(suffix_hint, content_type.as_deref()),
+            uri: uri.to_owned(),
+        });
+    }
     let source = HttpSource::with_reader(Box::new(resp), metaint).ignore_title(blacklisted);
     let title = source.title_handle();
     // A playlist-looking suffix on audio content would only mislead the probe.
@@ -129,6 +143,17 @@ fn open_http(uri: &str, ctx: &OpenContext, cfg: &StreamConfig) -> io::Result<Ope
         extension_hint,
         uri: uri.to_owned(),
     })
+}
+
+/// Whether `resp` is a file the server can serve by byte range: it has a length and
+/// says `Accept-Ranges: bytes`.
+fn is_ranged_file(resp: &reqwest::blocking::Response) -> bool {
+    resp.content_length().is_some_and(|n| n > 0)
+        && resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"))
 }
 
 /// Probe hint (file extension) implied by an HTTP `Content-Type`.
@@ -159,7 +184,10 @@ fn content_type_hint(content_type: &str) -> Option<(&'static str, bool)> {
 }
 
 /// Combine the URL-suffix hint with the `Content-Type` hint.
-fn extension_hint_for(suffix_hint: Option<&str>, content_type: Option<&str>) -> Option<String> {
+pub(crate) fn extension_hint_for(
+    suffix_hint: Option<&str>,
+    content_type: Option<&str>,
+) -> Option<String> {
     match content_type.and_then(content_type_hint) {
         Some((ext, true)) => Some(ext.to_owned()),
         Some((ext, false)) => Some(suffix_hint.unwrap_or(ext).to_owned()),
