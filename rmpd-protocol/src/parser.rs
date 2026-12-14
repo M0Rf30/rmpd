@@ -125,25 +125,25 @@ pub enum Command {
     ReplayGainStatus,
 
     // Connection
-    #[command(name = "close")]
+    #[command(name = "close", permission = 0)]
     Close,
-    #[command(name = "ping", args = "0..0")]
+    #[command(name = "ping", permission = 0, args = "0..0")]
     Ping,
-    #[command(name = "password", args = "1..1")]
+    #[command(name = "password", permission = 0, args = "1..1")]
     Password { password: String },
-    #[command(name = "binarylimit", args = "1..1")]
+    #[command(name = "binarylimit", permission = 0, args = "1..1")]
     BinaryLimit { size: u32 },
-    #[command(name = "protocol", args = "0..-1")]
+    #[command(name = "protocol", permission = 0, args = "0..-1")]
     Protocol {
         subcommand: Option<ProtocolSubcommand>,
     },
 
     // Reflection
-    #[command(name = "commands", args = "0..0")]
+    #[command(name = "commands", permission = 0, args = "0..0")]
     Commands,
-    #[command(name = "notcommands", args = "0..0")]
+    #[command(name = "notcommands", permission = 0, args = "0..0")]
     NotCommands,
-    #[command(name = "tagtypes", args = "0..-1")]
+    #[command(name = "tagtypes", permission = 0, args = "0..-1")]
     TagTypes {
         subcommand: Option<TagTypesSubcommand>,
     },
@@ -151,7 +151,7 @@ pub enum Command {
     UrlHandlers,
     #[command(name = "decoders", permission = 1, args = "0..0")]
     Decoders,
-    #[command(name = "stringnormalization", args = "0..-1")]
+    #[command(name = "stringnormalization", permission = 0, args = "0..-1")]
     StringNormalization {
         subcommand: Option<StringNormalizationSubcommand>,
     },
@@ -260,7 +260,7 @@ pub enum Command {
     // Idle notifications
     #[command(name = "idle", permission = 1, args = "0..-1")]
     Idle { subsystems: Vec<String> },
-    #[command(name = "noidle")]
+    #[command(name = "noidle", permission = 0)]
     NoIdle,
 
     // Output control
@@ -280,11 +280,11 @@ pub enum Command {
     },
 
     // Command batching
-    #[command(name = "command_list")]
+    #[command(name = "command_list", permission = 0)]
     CommandListBegin,
-    #[command(name = "command_list")]
+    #[command(name = "command_list", permission = 0)]
     CommandListOkBegin,
-    #[command(name = "command_list")]
+    #[command(name = "command_list", permission = 0)]
     CommandListEnd,
 
     // Advanced database
@@ -432,11 +432,11 @@ pub enum Command {
     MixRampDelay { seconds: f32 },
 
     // Unknown/Invalid
-    #[command(name = "unknown")]
+    #[command(name = "unknown", permission = 0)]
     Unknown(String),
-    #[command(name = "unknown")]
+    #[command(name = "unknown", permission = 0)]
     UnknownSubcmd(String, String),
-    #[command(name = "unknown")]
+    #[command(name = "unknown", permission = 0)]
     ArgError(String, String, String),
 }
 
@@ -574,6 +574,13 @@ pub fn parse_command(input: &str) -> Result<Command, String> {
     })
 }
 
+/// Permission bits MPD requires for the command `name`, for every command
+/// with argument metadata (`None` for an unknown name). Lets the server
+/// enforce permissions on a line whose arguments fail to parse.
+pub fn command_permission_by_name(name: &str) -> Option<u8> {
+    command_permission(name)
+}
+
 /// Counts argument tokens after the command name, using the same
 /// quote-aware tokenization as the real parsers. Returns `None` if the
 /// argument list itself is malformed (e.g. an unterminated quote).
@@ -592,6 +599,11 @@ fn count_args(rest: &str) -> Option<usize> {
 
 fn command_parser(input: &mut &str) -> PResult<Command> {
     let cmd = take_while(1.., |c: char| c.is_ascii_alphabetic() || c == '_').parse_next(input)?;
+    // MPD tokenizes on whitespace, so the command name is the whole first
+    // token: `play5` or `add"x"` is an unknown command, not `play 5`.
+    if !input.is_empty() && !input.starts_with(char::is_whitespace) {
+        return Err(ErrMode::Backtrack(ContextError::default()));
+    }
     let _ = space0.parse_next(input)?;
 
     match cmd {
@@ -812,20 +824,10 @@ fn command_parser(input: &mut &str) -> PResult<Command> {
             Ok(Command::Consume { mode })
         }
         "crossfade" => {
-            let val_str = parse_quoted_or_unquoted.parse_next(input)?;
-            match val_str.parse::<i64>() {
-                Ok(v) if v >= 0 => Ok(Command::Crossfade { seconds: v as u32 }),
-                Ok(v) => Ok(Command::ArgError(
-                    "crossfade".into(),
-                    format!("Number too large: {v}"),
-                    val_str,
-                )),
-                Err(_) => Ok(Command::ArgError(
-                    "crossfade".into(),
-                    format!("Integer expected: {val_str}"),
-                    val_str,
-                )),
-            }
+            // `parse_u32_or_quoted` records MPD's exact "Integer expected" /
+            // "Number too large" message; no silent truncation to u32.
+            let seconds = parse_u32_or_quoted.parse_next(input)?;
+            Ok(Command::Crossfade { seconds })
         }
         "replay_gain_mode" => {
             let mode = parse_quoted_or_unquoted.parse_next(input)?;
@@ -2212,6 +2214,47 @@ mod tests {
         assert_eq!(
             parse_command("play 5").unwrap(),
             Command::Play { position: Some(5) }
+        );
+    }
+
+    #[test]
+    fn command_name_must_be_followed_by_whitespace() {
+        assert_eq!(
+            parse_command("play5").unwrap_err(),
+            "unknown command \"play5\""
+        );
+        assert_eq!(
+            parse_command("add\"foo\"").unwrap_err(),
+            "unknown command \"add\"foo\"\""
+        );
+        assert_eq!(
+            parse_command("play\t5").unwrap(),
+            Command::Play { position: Some(5) }
+        );
+    }
+
+    #[test]
+    fn crossfade_rejects_out_of_range_values() {
+        assert_eq!(
+            parse_command("crossfade 5").unwrap(),
+            Command::Crossfade { seconds: 5 }
+        );
+        // These used to wrap to 1 and 0 through an `as u32` cast.
+        assert_eq!(
+            parse_command("crossfade 4294967297").unwrap_err(),
+            "Number too large: 4294967297"
+        );
+        assert_eq!(
+            parse_command("crossfade 4294967296").unwrap_err(),
+            "Number too large: 4294967296"
+        );
+        assert_eq!(
+            parse_command("crossfade -5").unwrap_err(),
+            "Integer expected: -5"
+        );
+        assert_eq!(
+            parse_command("crossfade abc").unwrap_err(),
+            "Integer expected: abc"
         );
     }
 

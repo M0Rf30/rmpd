@@ -305,27 +305,73 @@ fn http_get(
     req.send().map_err(to_io)?.error_for_status().map_err(to_io)
 }
 
-/// Download `url` (optionally a byte range), failing above `cap` bytes.
+/// Download `url` (optionally a byte range), failing above `cap` bytes or
+/// once `stop` is raised.
 fn fetch_bytes(
     client: &Client,
     url: &str,
     range: Option<ByteRange>,
     cap: u64,
+    stop: &AtomicBool,
 ) -> io::Result<Vec<u8>> {
     let mut resp = http_get(client, url, range)?;
     if let Some(r) = range
         && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
     {
         // The server ignored the Range header and sent the whole resource.
-        io::copy(&mut resp.by_ref().take(r.offset), &mut io::sink())?;
-        return read_limited(resp.take(r.len), cap);
+        // The offset comes from the playlist, so it is bounded like the
+        // segment itself rather than trusted.
+        if r.offset > cap {
+            return Err(invalid(format!(
+                "HLS byte range starts past {cap} bytes and the server ignored Range"
+            )));
+        }
+        skip_bytes(&mut resp, r.offset, stop)?;
+        return read_limited(resp.take(r.len), cap, stop);
     }
-    read_limited(resp, cap)
+    read_limited(resp, cap, stop)
 }
 
-fn read_limited(reader: impl Read, cap: u64) -> io::Result<Vec<u8>> {
+/// Bytes moved per step by the stop-aware readers.
+const IO_CHUNK: usize = 64 * 1024;
+
+fn stopped_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "HLS stopped")
+}
+
+/// Discard `n` bytes of `reader`, checking `stop` between chunks.
+fn skip_bytes(reader: &mut impl Read, n: u64, stop: &AtomicBool) -> io::Result<()> {
+    let mut buf = [0u8; IO_CHUNK];
+    let mut left = n;
+    while left > 0 {
+        if stop.load(Ordering::Relaxed) {
+            return Err(stopped_error());
+        }
+        let want = usize::try_from(left).map_or(IO_CHUNK, |l| l.min(IO_CHUNK));
+        let got = reader.read(&mut buf[..want])?;
+        if got == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        left -= got as u64;
+    }
+    Ok(())
+}
+
+/// Read up to `cap` bytes (erroring on more), checking `stop` between chunks.
+fn read_limited(reader: impl Read, cap: u64, stop: &AtomicBool) -> io::Result<Vec<u8>> {
+    let mut reader = reader.take(cap + 1);
     let mut buf = Vec::new();
-    reader.take(cap + 1).read_to_end(&mut buf)?;
+    let mut chunk = [0u8; IO_CHUNK];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(stopped_error());
+        }
+        let got = reader.read(&mut chunk)?;
+        if got == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..got]);
+    }
     if buf.len() as u64 > cap {
         return Err(invalid(format!("HLS resource larger than {cap} bytes")));
     }
@@ -379,7 +425,7 @@ impl Worker {
     fn fetch(&self, url: &str, range: Option<ByteRange>, cap: u64) -> io::Result<Vec<u8>> {
         let mut attempt = 1;
         loop {
-            match fetch_bytes(&self.client, url, range, cap) {
+            match fetch_bytes(&self.client, url, range, cap, &self.stop) {
                 Ok(data) => return Ok(data),
                 Err(e) if attempt >= FETCH_ATTEMPTS || self.stopped() => return Err(e),
                 Err(e) => {
@@ -1060,5 +1106,67 @@ mod tests {
         let err = w.decrypt(&[0u8; 16], &key, 0).expect_err("unsupported");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(err.to_string().contains("SAMPLE-AES"));
+    }
+
+    #[test]
+    fn skip_and_read_honour_stop_and_cap() {
+        let stop = AtomicBool::new(false);
+        let mut r = io::Cursor::new(vec![7u8; 200_000]);
+        skip_bytes(&mut r, 150_000, &stop).expect("skip");
+        assert_eq!(
+            read_limited(&mut r, 100_000, &stop).expect("rest").len(),
+            50_000
+        );
+        let mut short = io::Cursor::new(vec![0u8; 10]);
+        assert_eq!(
+            skip_bytes(&mut short, 11, &stop).expect_err("eof").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(read_limited(io::Cursor::new(vec![0u8; 11]), 10, &stop).is_err());
+        stop.store(true, Ordering::Relaxed);
+        let mut r = io::Cursor::new(vec![0u8; 100]);
+        assert_eq!(
+            skip_bytes(&mut r, 10, &stop).expect_err("stopped").kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            read_limited(&mut r, 100, &stop)
+                .expect_err("stopped")
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    /// A server that answers 200 to a Range request must not make the worker
+    /// download a playlist-supplied offset's worth of bytes.
+    #[test]
+    fn ignored_range_with_offset_past_cap_is_rejected() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd",
+                );
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+        let stop = AtomicBool::new(false);
+        let range = ByteRange {
+            len: 1,
+            offset: 9_000_000_000_000,
+        };
+        let err = fetch_bytes(
+            &client,
+            &format!("http://127.0.0.1:{port}/seg"),
+            Some(range),
+            1024,
+            &stop,
+        )
+        .expect_err("offset past cap");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

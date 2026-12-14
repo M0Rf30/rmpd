@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Helpers shared by the HTTP-based sources (`jellyfin`, `podcast`, `radio`,
-//! `somafm`): virtual-path encoding, URL query encoding, `Song` construction,
-//! HTTP client construction and error mapping.
+//! `somafm`, `soulseek`, `subsonic`): virtual-path encoding, URL query
+//! encoding, `Song` construction, HTTP client construction, bounded body
+//! reads and error mapping.
 //!
 //! Compiled only when at least one of those features is enabled.
 
@@ -139,6 +140,7 @@ pub fn mime_to_ext(mime: &str) -> Option<&'static str> {
         "audio/x-wavpack" | "audio/wavpack" => "wv",
         "audio/x-ms-wma" => "wma",
         "audio/aiff" | "audio/x-aiff" => "aiff",
+        "audio/dsf" | "audio/x-dsf" => "dsf",
         _ => return None,
     })
 }
@@ -217,16 +219,175 @@ pub fn status_error(status: reqwest::StatusCode) -> SourceError {
     }
 }
 
-/// Send a request and return the response body, mapping failures to
-/// `SourceError`.
+/// Largest JSON / XML / playlist body a source will buffer.
+pub const MAX_BODY: usize = 16 << 20;
+/// Largest cover-art image a source will buffer.
+pub const MAX_IMAGE: usize = 8 << 20;
+
+/// Send a request and return the response body (at most [`MAX_BODY`] bytes),
+/// mapping failures to `SourceError`.
 pub async fn send_bytes(req: reqwest::RequestBuilder) -> SourceResult<Vec<u8>> {
+    send_bytes_capped(req, MAX_BODY).await
+}
+
+/// [`send_bytes`] with an explicit body-size cap.
+pub async fn send_bytes_capped(req: reqwest::RequestBuilder, cap: usize) -> SourceResult<Vec<u8>> {
     let resp = req.send().await.map_err(map_reqwest_err)?;
     let status = resp.status();
     if !status.is_success() {
         return Err(status_error(status));
     }
-    let bytes = resp.bytes().await.map_err(map_reqwest_err)?;
-    Ok(bytes.to_vec())
+    read_capped(resp, cap).await
+}
+
+/// Read a response body chunk by chunk, failing as soon as it exceeds `cap`
+/// (a declared `Content-Length` over the cap fails before any byte is read).
+async fn read_capped(mut resp: reqwest::Response, cap: usize) -> SourceResult<Vec<u8>> {
+    let too_large = || SourceError::Protocol(format!("response body exceeds {cap} bytes"));
+    let declared = resp.content_length();
+    if declared.is_some_and(|l| l > cap as u64) {
+        return Err(too_large());
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(declared.map_or(0, |l| l as usize).min(1 << 20));
+    while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_err)? {
+        if buf.len() + chunk.len() > cap {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+// ─── Remote-supplied URLs ────────────────────────────────────────────────────
+
+/// `true` for an absolute `http://` / `https://` URL.
+pub fn is_http_url(s: &str) -> bool {
+    let has_prefix = |p: &str| {
+        s.len() >= p.len() && s.is_char_boundary(p.len()) && s[..p.len()].eq_ignore_ascii_case(p)
+    };
+    has_prefix("http://") || has_prefix("https://")
+}
+
+/// Accept a stream URL that came from remote data (feed, directory API,
+/// playlist) only when it is `http(s)://`: anything else would be opened by
+/// the player as a local file or another input scheme.
+pub fn require_http_url(url: String) -> SourceResult<String> {
+    let url = url.trim().to_owned();
+    if is_http_url(&url) {
+        Ok(url)
+    } else {
+        Err(SourceError::Protocol(
+            "stream URL is not http(s)".to_owned(),
+        ))
+    }
+}
+
+/// `true` for addresses that are not publicly routable: loopback,
+/// unspecified, private, link-local, carrier-grade NAT, multicast, broadcast,
+/// documentation and IPv6 unique-local ranges.
+pub fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Redirect hops [`fetch_public`] follows.
+const MAX_REDIRECTS: usize = 4;
+
+/// GET a URL that came from remote data (a feed's image, a directory
+/// entry's favicon), refusing loopback / private / link-local targets.
+///
+/// Every hop (redirects are followed manually) is resolved here, checked, and
+/// pinned to the checked addresses, so a hostname cannot change its answer
+/// between the check and the connection. `trusted_host` (the host the
+/// operator configured, e.g. a LAN-hosted feed) is exempt from the check.
+/// The body is capped at `cap` bytes.
+pub async fn fetch_public(
+    url: &str,
+    cap: usize,
+    timeout: Duration,
+    trusted_host: Option<&str>,
+) -> SourceResult<Vec<u8>> {
+    let mut url =
+        reqwest::Url::parse(url).map_err(|_| SourceError::Protocol("invalid URL".to_owned()))?;
+    for _ in 0..=MAX_REDIRECTS {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(SourceError::Protocol("URL is not http(s)".to_owned()));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| SourceError::Protocol("URL has no host".to_owned()))?
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let port = url.port_or_known_default().unwrap_or(80);
+        let trusted = trusted_host.is_some_and(|t| t.eq_ignore_ascii_case(&host));
+        let addrs: Vec<std::net::SocketAddr> = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+            Err(_) => tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| SourceError::Unreachable(format!("cannot resolve host: {e}")))?
+                .collect(),
+        };
+        if addrs.is_empty() {
+            return Err(SourceError::Unreachable("host has no address".to_owned()));
+        }
+        if !trusted && addrs.iter().any(|a| is_non_public_ip(a.ip())) {
+            return Err(SourceError::Protocol(
+                "URL targets a non-public address".to_owned(),
+            ));
+        }
+        let mut builder = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        if host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| SourceError::Config(format!("cannot build HTTP client: {e}")))?;
+        let resp = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let next = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|l| url.join(l).ok())
+                .ok_or_else(|| SourceError::Protocol("bad redirect".to_owned()))?;
+            url = next;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(status_error(status));
+        }
+        return read_capped(resp, cap).await;
+    }
+    Err(SourceError::Protocol("too many redirects".to_owned()))
 }
 
 // ─── Settings ────────────────────────────────────────────────────────────────
@@ -358,5 +519,114 @@ mod tests {
         assert!(setting_list(&cfg, "none").is_empty());
         assert!(setting_bool(&cfg, "flag", false));
         assert!(!setting_bool(&cfg, "none", false));
+    }
+
+    /// Serve one canned HTTP response on a loopback port; returns its URL.
+    fn serve_once(response: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(&response);
+            }
+        });
+        format!("http://127.0.0.1:{port}/x")
+    }
+
+    #[tokio::test]
+    async fn send_bytes_rejects_oversized_declared_length() {
+        let mut resp =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n".to_vec();
+        resp.extend(vec![b'a'; 4096]);
+        let url = serve_once(resp);
+        let err = send_bytes_capped(reqwest::Client::new().get(url), 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SourceError::Protocol(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn send_bytes_rejects_oversized_undeclared_body() {
+        let mut resp = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        resp.extend(vec![b'a'; 4096]);
+        let url = serve_once(resp);
+        let err = send_bytes_capped(reqwest::Client::new().get(url), 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SourceError::Protocol(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn send_bytes_returns_body_within_cap() {
+        let url = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec(),
+        );
+        let body = send_bytes_capped(reqwest::Client::new().get(url), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, b"abc");
+    }
+
+    #[test]
+    fn http_url_check_is_scheme_strict() {
+        assert!(is_http_url("http://a/b"));
+        assert!(is_http_url("HTTPS://a/b"));
+        assert!(!is_http_url("/home/u/x.flac"));
+        assert!(!is_http_url("slsk://u/f"));
+        assert!(!is_http_url("file:///etc/passwd"));
+        assert!(!is_http_url("日本語日本語"));
+        assert!(require_http_url(" https://a/b ".to_owned()).is_ok());
+        assert!(require_http_url("/dev/zero".to_owned()).is_err());
+    }
+
+    #[test]
+    fn non_public_addresses_are_detected() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_non_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(!is_non_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_public_refuses_private_targets() {
+        let t = Duration::from_secs(2);
+        for url in [
+            "http://127.0.0.1:1/x",
+            "http://[::1]:1/x",
+            "http://169.254.169.254/latest",
+            "http://localhost:1/x",
+            "ftp://example.com/x",
+        ] {
+            let err = fetch_public(url, 1024, t, None).await.unwrap_err();
+            assert!(matches!(err, SourceError::Protocol(_)), "{url}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_public_trusted_host_may_be_private() {
+        let url = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec(),
+        );
+        let body = fetch_public(&url, 1024, Duration::from_secs(5), Some("127.0.0.1"))
+            .await
+            .unwrap();
+        assert_eq!(body, b"abc");
     }
 }

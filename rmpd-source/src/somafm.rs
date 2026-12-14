@@ -8,7 +8,10 @@
 //! stream; the channel list (`channels.json`) is cached for ten minutes.
 //! Playback resolves the channel's `.pls` playlist to a direct stream URL.
 
-use crate::common::{http_client, known_ext, leaf_id, make_song, send_bytes};
+use crate::common::{
+    MAX_IMAGE, fetch_public, http_client, known_ext, leaf_id, make_song, require_http_url,
+    send_bytes,
+};
 use async_trait::async_trait;
 use rmpd_core::config::SourceConfig;
 use rmpd_core::song::Song;
@@ -283,6 +286,7 @@ impl MusicSource for SomaFmSource {
         let text = String::from_utf8_lossy(&body);
         first_stream_uri(&text)
             .ok_or_else(|| SourceError::Protocol("empty SomaFM playlist".to_owned()))
+            .and_then(require_http_url)
     }
 
     async fn cover_art(&self, song_id: &str) -> SourceResult<Option<Vec<u8>>> {
@@ -292,7 +296,7 @@ impl MusicSource for SomaFmSource {
         let Some(url) = cover_url(&ch) else {
             return Ok(None);
         };
-        match send_bytes(self.http.get(url)).await {
+        match fetch_public(url, MAX_IMAGE, Duration::from_secs(20), None).await {
             Ok(b) if !b.is_empty() => Ok(Some(b)),
             _ => Ok(None),
         }

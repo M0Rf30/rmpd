@@ -50,6 +50,7 @@ use std::future::IntoFuture;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
@@ -361,7 +362,13 @@ async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Respon
         let provided = header_str(req.headers(), header::AUTHORIZATION)
             .and_then(bearer_token)
             .map(str::to_owned)
-            .or_else(|| query_token(req.uri().query()));
+            // A query token is for WebSocket clients, which cannot set
+            // headers; it is refused on POST, where it would sit in URL logs.
+            .or_else(|| {
+                (req.method() == Method::GET)
+                    .then(|| query_token(req.uri().query()))
+                    .flatten()
+            });
         if !provided.is_some_and(|t| token_eq(&t, expected)) {
             let mut resp = status(StatusCode::UNAUTHORIZED, "unauthorized");
             resp.headers_mut()
@@ -391,33 +398,65 @@ async fn rpc_http(State(shared): State<Shared>, body: String) -> Response {
     }
 }
 
+/// Largest WebSocket message or frame accepted (tungstenite's default is 64 MiB).
+const WS_MAX_MESSAGE_BYTES: usize = 1 << 20;
+/// A send that makes no progress this long drops the client.
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle interval after which a ping is sent.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// A client silent (no frame, no pong) this long is considered gone.
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 async fn ws_upgrade(State(shared): State<Shared>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| ws_session(socket, shared))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| ws_session(socket, shared))
+}
+
+/// Send one message; `false` when it failed or the peer stopped reading.
+async fn ws_send(socket: &mut WebSocket, message: Message) -> bool {
+    tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(message))
+        .await
+        .is_ok_and(|sent| sent.is_ok())
 }
 
 async fn ws_session(mut socket: WebSocket, shared: Shared) {
     let mut events = shared.events.subscribe();
     let mut shutdown = shared.shutdown.clone();
+    let mut ping = tokio::time::interval(WS_PING_INTERVAL);
+    ping.tick().await; // the first tick is immediate
+    let mut last_seen = tokio::time::Instant::now();
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
-                let _ = socket.send(Message::Close(None)).await;
+                let _ = ws_send(&mut socket, Message::Close(None)).await;
                 break;
             }
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(text))) => {
-                    if let Some(reply) = rpc::handle_body(shared.player.as_ref(), text.as_str()).await
-                        && socket.send(Message::Text(reply.into())).await.is_err()
-                    {
-                        break;
-                    }
+            _ = ping.tick() => {
+                if last_seen.elapsed() > WS_IDLE_TIMEOUT
+                    || !ws_send(&mut socket, Message::Ping(axum::body::Bytes::new())).await
+                {
+                    break;
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
+            }
+            incoming = socket.recv() => {
+                last_seen = tokio::time::Instant::now();
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Some(reply) =
+                            rpc::handle_body(shared.player.as_ref(), text.as_str()).await
+                            && !ws_send(&mut socket, Message::Text(reply.into())).await
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
             pushed = events.recv() => match pushed {
                 Ok(json) => {
-                    if socket.send(Message::Text(json.to_string().into())).await.is_err() {
+                    if !ws_send(&mut socket, Message::Text(json.to_string().into())).await {
                         break;
                     }
                 }
@@ -425,7 +464,7 @@ async fn ws_session(mut socket: WebSocket, shared: Shared) {
                     // Events were dropped for this client: tell it to refetch.
                     let state = shared.player.status().await.state;
                     for event in events::resync_events(state, state) {
-                        if socket.send(Message::Text(event.to_json().into())).await.is_err() {
+                        if !ws_send(&mut socket, Message::Text(event.to_json().into())).await {
                             return;
                         }
                     }
@@ -772,6 +811,22 @@ mod tests {
         )
         .await;
         assert!(page.starts_with("HTTP/1.1 404"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn query_token_is_refused_on_post() {
+        let addr = start(Some("tok"), &[], None).await;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"core.playback.get_state"}"#;
+        let resp = raw(addr, &post_rpc("/rmpd/rpc?token=tok", "", body)).await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        // GET (the WebSocket handshake path) still honours it: past the guard
+        // the request is a plain GET on the ws route, not a 401.
+        let get = raw(
+            addr,
+            "GET /rmpd/ws?token=tok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(!get.starts_with("HTTP/1.1 401"), "{get}");
     }
 
     #[tokio::test]

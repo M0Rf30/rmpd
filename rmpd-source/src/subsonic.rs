@@ -6,6 +6,7 @@
 //! Compiled only when `feature = "subsonic"` is active (declared in `lib.rs`).
 //! No network I/O occurs at construction time; the client is validated lazily on `ping`.
 
+use crate::common::{dir_segments, enc, mime_to_ext};
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use futures::StreamExt;
@@ -13,24 +14,6 @@ use opensubsonic::{Auth, Client, Error as SubsonicError, SubsonicApiError};
 use rmpd_core::config::SourceConfig;
 use rmpd_core::song::{Song, intern_tag_key};
 use rmpd_plugin::source::{MusicSource, SourceEntry, SourceError, SourceResult};
-
-// ─── Percent-encoding helper ─────────────────────────────────────────────────
-
-/// Percent-encode characters that would break the virtual path scheme.
-///
-/// At minimum `%` → `%25` and `/` → `%2F`, so that splitting on `/` and taking
-/// the trailing segment always yields the unmodified Subsonic song id.
-fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        match c {
-            '%' => out.push_str("%25"),
-            '/' => out.push_str("%2F"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
 
 /// Derive a file extension for the virtual path so clients can infer the codec
 /// (e.g. rmpc shows "flac"). Prefer the server-reported `suffix`; when absent
@@ -49,32 +32,6 @@ fn file_ext_for(c: &opensubsonic::data::Child) -> Option<String> {
         .as_deref()
         .and_then(mime_to_ext)
         .map(str::to_owned)
-}
-
-/// Map a common audio MIME type to a file extension. Returns `None` for
-/// unrecognized types (no extension is appended then).
-fn mime_to_ext(mime: &str) -> Option<&'static str> {
-    let base = mime
-        .split(';')
-        .next()
-        .unwrap_or(mime)
-        .trim()
-        .to_ascii_lowercase();
-    Some(match base.as_str() {
-        "audio/flac" | "audio/x-flac" => "flac",
-        "audio/mpeg" | "audio/mp3" | "audio/mpeg3" | "audio/x-mpeg-3" => "mp3",
-        "audio/ogg" | "application/ogg" | "audio/vorbis" => "ogg",
-        "audio/opus" => "opus",
-        "audio/aac" | "audio/aacp" => "aac",
-        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
-        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "wav",
-        "audio/x-ape" | "audio/ape" | "audio/x-monkeys-audio" => "ape",
-        "audio/x-wavpack" | "audio/wavpack" => "wv",
-        "audio/x-ms-wma" => "wma",
-        "audio/aiff" | "audio/x-aiff" => "aiff",
-        "audio/dsf" | "audio/x-dsf" => "dsf",
-        _ => return None,
-    })
 }
 
 // ─── Error mapping ───────────────────────────────────────────────────────────
@@ -315,10 +272,12 @@ impl SubsonicSource {
     /// Path grammar (no `scheme://` — a synced source appears under a plain
     /// top-level mount directory, exactly like MPD's mounted remote storage):
     /// ```text
-    /// <source-name>/<enc(artist)>/<enc(album)>/<child.id>[.<suffix>]
+    /// <source-name>/<seg(artist)>/<seg(album)>/<child.id>[.<suffix>]
     /// ```
-    /// `enc()` percent-encodes `%` and `/` so that splitting on `/` and taking
-    /// the trailing segment always recovers the `child.id`. The id itself is
+    /// `seg()` ([`folder_seg`]) percent-encodes `%` and `/` (and maps an empty
+    /// name to `_`, `.` / `..` to escaped dots) so that splitting on `/` and
+    /// taking the trailing segment always recovers the `child.id` and no
+    /// segment can act as a path step. The id itself is
     /// left unencoded (Subsonic ids are URL-safe tokens); a trailing
     /// `.<suffix>` (from `Child.suffix`, lower-cased) lets clients infer the
     /// codec/format. `SourceRegistry::resolve_stream_uri` strips that extension
@@ -350,8 +309,8 @@ impl SubsonicSource {
         let dir = format!(
             "{}/{}/{}",
             self.name,
-            enc(album_artist_ref.unwrap_or("Unknown Artist")),
-            enc(album_ref.unwrap_or("Unknown Album"))
+            folder_seg(album_artist_ref.unwrap_or("Unknown Artist")),
+            folder_seg(album_ref.unwrap_or("Unknown Album"))
         );
         build_song(c, &dir, artist_ref, album_artist_ref, album_ref)
     }
@@ -452,40 +411,13 @@ impl SubsonicSource {
 
 // ─── Lazy-browse helpers (pure) ──────────────────────────────────────────────
 
-/// Decode `%XX` escapes (inverse of [`enc`]); malformed escapes pass through.
-fn dec(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Split a source-relative directory into decoded, non-empty segments.
-fn dir_segments(dir: &str) -> Vec<String> {
-    dir.split('/').filter(|s| !s.is_empty()).map(dec).collect()
-}
-
 /// Id of the first artist whose name equals `name`.
 fn find_artist_id<'a>(artists: &'a opensubsonic::data::ArtistsId3, name: &str) -> Option<&'a str> {
     artists
         .index
         .iter()
         .flat_map(|idx| idx.artist.iter())
-        .find(|a| a.name == name)
+        .find(|a| folder_seg(&a.name) == folder_seg(name))
         .map(|a| a.id.as_str())
 }
 
@@ -493,7 +425,7 @@ fn find_artist_id<'a>(artists: &'a opensubsonic::data::ArtistsId3, name: &str) -
 fn matching_album_ids<'a>(albums: &'a [opensubsonic::data::AlbumId3], name: &str) -> Vec<&'a str> {
     albums
         .iter()
-        .filter(|a| a.name == name)
+        .filter(|a| folder_seg(&a.name) == folder_seg(name))
         .map(|a| a.id.as_str())
         .collect()
 }
@@ -505,7 +437,7 @@ impl SubsonicSource {
             .index
             .iter()
             .flat_map(|idx| idx.artist.iter())
-            .map(|a| SourceEntry::Dir(format!("{}/{}", self.name, enc(&a.name))))
+            .map(|a| SourceEntry::Dir(format!("{}/{}", self.name, folder_seg(&a.name))))
             .collect()
     }
 
@@ -517,7 +449,14 @@ impl SubsonicSource {
     ) -> Vec<SourceEntry> {
         albums
             .iter()
-            .map(|al| SourceEntry::Dir(format!("{}/{}/{}", self.name, enc(artist), enc(&al.name))))
+            .map(|al| {
+                SourceEntry::Dir(format!(
+                    "{}/{}/{}",
+                    self.name,
+                    folder_seg(artist),
+                    folder_seg(&al.name)
+                ))
+            })
             .collect()
     }
 
@@ -726,7 +665,7 @@ impl MusicSource for SubsonicSource {
     /// - `<artist>/<album>` → the album's songs (`getAlbum`), mapped exactly like
     ///   `list_all` so browsed songs carry the same virtual paths as synced ones
     ///
-    /// Directory entries are full virtual paths (`<source>/<enc(artist)>[/<enc(album)>]`).
+    /// Directory entries are full virtual paths (`<source>/<seg(artist)>[/<seg(album)>]`).
     ///
     /// With `layout = "folders"` this instead lists the server's own
     /// directories and tracks (`getIndexes` / `getMusicDirectory`).
@@ -822,7 +761,12 @@ impl MusicSource for SubsonicSource {
         const CONCURRENCY: usize = 8;
 
         // 1. Page through every album stub (cheap; no songs yet).
+        // A server may cap `size` below PAGE, so a short page does not mean
+        // the end: only an empty page (or one that adds nothing new, from a
+        // server ignoring `offset`) does. A truncated list would make the
+        // resync delete every song missing from it.
         let mut albums: Vec<opensubsonic::data::AlbumId3> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut offset = 0i32;
         loop {
             let page = self
@@ -834,11 +778,12 @@ impl MusicSource for SubsonicSource {
                 .await
                 .map_err(map_err)?;
             let n = page.len() as i32;
-            albums.extend(page);
-            if n < PAGE {
+            let before = albums.len();
+            albums.extend(page.into_iter().filter(|a| seen.insert(a.id.clone())));
+            if n == 0 || albums.len() == before {
                 break;
             }
-            offset += PAGE;
+            offset += n;
         }
 
         // 2. Fetch each album's songs concurrently, mapping to rmpd songs.
@@ -929,6 +874,7 @@ impl MusicSource for SubsonicSource {
 #[cfg(all(test, feature = "subsonic"))]
 mod tests {
     use super::*;
+    use crate::common::dec;
     use rmpd_core::config::SourceConfig;
 
     /// Construct a minimal `SubsonicSource` for unit testing (no network).
@@ -1785,6 +1731,43 @@ mod tests {
         }))
         .expect("valid Child JSON");
         assert_eq!(source.map_song(&no_mime).path.as_str(), "home/A/B/abd");
+    }
+
+    /// Empty / dotted artist and album names must not produce empty or `..`
+    /// path segments in the tags layout, and browse must find them again.
+    #[test]
+    fn tags_layout_segments_never_empty_or_dotted() {
+        let source = make_source("home");
+        let child = |artist: &str, album: &str| -> opensubsonic::data::Child {
+            serde_json::from_value(serde_json::json!({
+                "id": "x1", "isDir": false, "title": "T",
+                "artist": artist, "album": album, "suffix": "flac"
+            }))
+            .expect("valid Child JSON")
+        };
+        assert_eq!(
+            source.map_song(&child("A", "")).path.as_str(),
+            "home/A/_/x1.flac"
+        );
+        assert_eq!(
+            source.map_song(&child("A", "..")).path.as_str(),
+            "home/A/%2E%2E/x1.flac"
+        );
+        assert_eq!(
+            source.map_song(&child(".", "B")).path.as_str(),
+            "home/%2E/B/x1.flac"
+        );
+        // browse resolves the encoded segment back to the real name.
+        let artists: opensubsonic::data::ArtistsId3 = serde_json::from_value(serde_json::json!({
+            "index": [{"name": "#", "artist": [
+                {"id": "1", "name": ""}, {"id": "2", "name": ".."}
+            ]}]
+        }))
+        .expect("valid artists JSON");
+        let first = &dir_segments("_")[0];
+        let dots = &dir_segments("%2E%2E")[0];
+        assert_eq!(find_artist_id(&artists, first), Some("1"));
+        assert_eq!(find_artist_id(&artists, dots), Some("2"));
     }
 
     #[tokio::test]

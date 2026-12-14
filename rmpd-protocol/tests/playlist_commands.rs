@@ -300,7 +300,7 @@ async fn test_load_absolute_position_out_of_range() {
     )
     .await;
     assert!(
-        resp.contains("[2@0]") && resp.contains("Bad song index"),
+        resp.contains("[2@0]") && resp.contains("Number too large: 1"),
         "out-of-range absolute position must ACK_ERROR_ARG, got: {resp}"
     );
 }
@@ -569,4 +569,190 @@ async fn test_load_embedded_cue_flac_expands_into_ranged_tracks() {
     assert_eq!(item1.range, Some((3.0, 6.0)));
     assert_eq!(item0.song.tag("title"), Some("One"));
     assert_eq!(item1.song.tag("title"), Some("Two"));
+}
+
+fn stored_playlist_lines(state: &AppState, name: &str) -> Vec<String> {
+    let dir = state.playlist_dir.as_ref().unwrap();
+    std::fs::read_to_string(std::path::Path::new(dir).join(format!("{name}.m3u")))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Concurrent edits of one stored playlist must not lose updates (each
+/// handler runs read-modify-write on a blocking thread).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_playlistadd_loses_no_updates() {
+    let (_tmp, state) = new_test_state();
+    let names: Vec<String> = (0..24).map(|i| format!("song{i}.mp3")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    add_songs_to_db(&state, &refs);
+    write_playlist(&state, "shared", &[]);
+
+    let mut tasks = Vec::new();
+    for n in &names {
+        let state = state.clone();
+        let n = n.clone();
+        tasks.push(tokio::spawn(async move {
+            playlists::handle_playlistadd_command(&state, "shared", &n, None).await
+        }));
+    }
+    for t in tasks {
+        let resp = t.await.unwrap();
+        assert!(TestClient::is_ok(&resp), "got: {resp}");
+    }
+
+    let mut lines = stored_playlist_lines(&state, "shared");
+    lines.sort();
+    let mut expected = names.clone();
+    expected.sort();
+    assert_eq!(lines, expected);
+}
+
+/// Two simultaneous `save`s of a new name: exactly one wins, the other gets
+/// "Playlist already exists" instead of silently clobbering it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_save_create_never_clobbers() {
+    let (_tmp, state) = new_test_state();
+    state
+        .queue
+        .write()
+        .await
+        .add(rmpd_core::test_utils::make_test_song("a.mp3", 1));
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let state = state.clone();
+        tasks.push(tokio::spawn(async move {
+            playlists::handle_save_command(&state, "fresh", None).await
+        }));
+    }
+    let mut ok = 0;
+    for t in tasks {
+        let resp = t.await.unwrap();
+        if TestClient::is_ok(&resp) {
+            ok += 1;
+        } else {
+            assert!(resp.contains("[56@0]"), "got: {resp}");
+        }
+    }
+    assert_eq!(ok, 1, "exactly one concurrent create may succeed");
+}
+
+/// `playlistadd NAME ""` adds the whole database, as MPD does.
+#[tokio::test]
+async fn test_playlistadd_empty_uri_adds_whole_database() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3", "dir/b.mp3", "dir/sub/c.mp3"]);
+
+    let resp = playlists::handle_playlistadd_command(&state, "all", "", None).await;
+    assert!(TestClient::is_ok(&resp), "got: {resp}");
+    assert_eq!(
+        stored_playlist_lines(&state, "all"),
+        ["a.mp3", "dir/b.mp3", "dir/sub/c.mp3"]
+    );
+}
+
+/// A cue sheet loaded as a stored playlist honours `max_playlist_length`.
+#[tokio::test]
+async fn test_load_cue_playlist_rejects_when_over_max_size() {
+    let (_tmp, mut state) = new_test_state();
+    state.set_max_playlist_length(1);
+    let dir = state.playlist_dir.clone().unwrap();
+    std::fs::write(
+        std::path::Path::new(&dir).join("album.cue"),
+        "FILE \"a.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 00:03:00\n",
+    )
+    .unwrap();
+
+    let resp = playlists::handle_load_command(&state, "album", None, None).await;
+    assert!(
+        resp.contains("[51@0]") && resp.contains("playlist is at the max size"),
+        "got: {resp}"
+    );
+    assert_eq!(state.queue.read().await.len(), 0);
+}
+
+/// A `.cue` stored playlist with a non-ASCII leading token must not panic the
+/// parser (byte index 4 falls inside a multibyte character).
+#[tokio::test]
+async fn test_listplaylist_cue_with_non_ascii_line() {
+    let (_tmp, state) = new_test_state();
+    let dir = state.playlist_dir.clone().unwrap();
+    std::fs::write(
+        std::path::Path::new(&dir).join("jp.cue"),
+        "\u{65e5}\u{672c} x\nFILE \"a.mp3\" WAVE\n",
+    )
+    .unwrap();
+
+    let resp = playlists::handle_listplaylist_command(&state, "jp", None).await;
+    assert!(resp.contains("a.mp3"), "got: {resp}");
+}
+
+/// `listplaylist`/`listplaylistinfo` on a nested `.flac` path reach the
+/// embedded-cue probe instead of failing name validation (and do not need a
+/// configured playlist directory).
+#[tokio::test]
+async fn test_listplaylist_nested_flac_embedded_cue() {
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+        || std::process::Command::new("metaflac")
+            .arg("--version")
+            .output()
+            .is_err()
+    {
+        eprintln!("ffmpeg/metaflac not available - skipping test");
+        return;
+    }
+
+    let (tmp, mut state) = new_test_state();
+    let sub = std::path::PathBuf::from(state.music_dir.as_ref().unwrap()).join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let flac_path = sub.join("Album.flac");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+        ])
+        .arg(&flac_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let cue_path = tmp.path().join("t.cue");
+    std::fs::write(
+        &cue_path,
+        "FILE \"orig.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 00:03:00\n",
+    )
+    .unwrap();
+    let status = std::process::Command::new("metaflac")
+        .arg(format!(
+            "--set-tag-from-file=CUESHEET={}",
+            cue_path.display()
+        ))
+        .arg(&flac_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    state.playlist_dir = None;
+    let resp = playlists::handle_listplaylist_command(&state, "sub/Album.flac", None).await;
+    assert!(TestClient::is_ok(&resp), "got: {resp}");
+    assert_eq!(resp.matches("file: ").count(), 2, "got: {resp}");
+
+    let resp = playlists::handle_listplaylistinfo_command(&state, "sub/Album.flac", None).await;
+    assert!(TestClient::is_ok(&resp), "got: {resp}");
+    assert!(
+        resp.contains("Title: One") && resp.contains("Title: Two"),
+        "got: {resp}"
+    );
 }

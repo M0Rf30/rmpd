@@ -7,9 +7,9 @@ use crate::response::ResponseBuilder;
 use crate::state::AppState;
 
 use super::utils::{
-    ACK_ERROR_ARG, ACK_ERROR_EXIST, ACK_ERROR_NO_EXIST, ACK_ERROR_PLAYER_SYNC,
-    ACK_ERROR_PLAYLIST_MAX, ACK_ERROR_SYS, apply_range, format_iso8601_timestamp, internal_error,
-    open_db, parse_sort_tag, sort_songs, sys_error,
+    ACK_ERROR_ARG, ACK_ERROR_EXIST, ACK_ERROR_NO_EXIST, ACK_ERROR_PLAYLIST_MAX, ACK_ERROR_SYS,
+    apply_range, format_iso8601_timestamp, internal_error, open_db, parse_sort_tag, sort_songs,
+    sys_error,
 };
 use crate::parser::InsertPosition;
 use std::collections::HashMap;
@@ -171,14 +171,36 @@ fn m3u_content(paths: &[String]) -> String {
     content
 }
 
-/// Replace `pl_path` with `paths` atomically: write a sibling temp file, then
-/// rename it over the target, so a crash never leaves a truncated playlist.
+/// Serializes every read-modify-write of the stored-playlist directory.
+/// MPD is single-threaded, so concurrent edits can never interleave there;
+/// our handlers run on blocking-pool threads, so without this two clients
+/// editing the same playlist would lose one of the updates. One lock for the
+/// whole directory is plenty: edits are rare and short.
+static PLAYLIST_EDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`PLAYLIST_EDIT_LOCK`]. The guarded state lives on disk and every
+/// write is atomic, so a poisoned lock carries no broken invariant.
+fn lock_playlist_edits() -> std::sync::MutexGuard<'static, ()> {
+    PLAYLIST_EDIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Replace `pl_path` with `paths` atomically: write a uniquely named sibling
+/// temp file, then rename it over the target, so a crash never leaves a
+/// truncated playlist and overlapping writers (even from another process)
+/// never share a temp file.
 fn write_m3u_atomic(pl_path: &Path, paths: &[String]) -> std::io::Result<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file_name = pl_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = pl_path.with_file_name(format!(".{file_name}.tmp"));
+    let tmp = pl_path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let result =
         std::fs::write(&tmp, m3u_content(paths)).and_then(|()| std::fs::rename(&tmp, pl_path));
     if result.is_err() {
@@ -209,7 +231,11 @@ fn read_cue_playlist(playlist_dir: &str, name: &str) -> Result<Vec<String>, Stri
 
     for line in content.lines() {
         let trimmed = line.trim_start();
-        if trimmed.len() < 4 || !trimmed[..4].eq_ignore_ascii_case("file") {
+        if !trimmed
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"file"))
+        {
             continue;
         }
 
@@ -421,28 +447,6 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
     };
     let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
 
-    // Enforce mode preconditions (matching MPD's PlaylistSave.cxx
-    // spl_save_queue: CREATE fails if the playlist exists; APPEND and
-    // REPLACE both fail unless it already exists — "replace" is not a
-    // create-or-overwrite despite the name).
-    match mode {
-        SaveMode::Create => {
-            if pl_path.exists() {
-                return ResponseBuilder::error(
-                    ACK_ERROR_EXIST,
-                    0,
-                    "save",
-                    "Playlist already exists",
-                );
-            }
-        }
-        SaveMode::Append | SaveMode::Replace => {
-            if !pl_path.exists() {
-                return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "save", "No such playlist");
-            }
-        }
-    }
-
     // Collect current queue paths
     let new_paths: Vec<String> = {
         let queue = state.queue.read().await;
@@ -455,10 +459,32 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
 
     let name_owned = name.to_string();
     let result = tokio::task::spawn_blocking(move || {
+        // The precondition check and the write form one critical section, so
+        // two concurrent `save`s of the same new name cannot both pass the
+        // "does not exist" check and clobber each other.
+        let _guard = lock_playlist_edits();
+
+        // Enforce mode preconditions (matching MPD's PlaylistSave.cxx
+        // spl_save_queue: CREATE fails if the playlist exists; APPEND and
+        // REPLACE both fail unless it already exists — "replace" is not a
+        // create-or-overwrite despite the name).
+        match mode {
+            SaveMode::Create => {
+                if pl_path.exists() {
+                    return Err((ACK_ERROR_EXIST, "Playlist already exists".to_string()));
+                }
+            }
+            SaveMode::Append | SaveMode::Replace => {
+                if !pl_path.exists() {
+                    return Err((ACK_ERROR_NO_EXIST, "No such playlist".to_string()));
+                }
+            }
+        }
+
         // For append mode, prepend existing paths
         let paths_to_write: Vec<String> = if matches!(mode, SaveMode::Append) {
             let mut existing = read_m3u_for_edit(&playlist_dir, &name_owned, &pl_path)
-                .map_err(|e| format!("Error reading playlist: {e}"))?;
+                .map_err(|e| (ACK_ERROR_SYS, format!("Error reading playlist: {e}")))?;
             existing.extend(new_paths);
             existing
         } else {
@@ -466,7 +492,7 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
         };
 
         write_m3u_atomic(&pl_path, &paths_to_write)
-            .map_err(|e| format!("Error writing playlist: {e}"))
+            .map_err(|e| (ACK_ERROR_SYS, format!("Error writing playlist: {e}")))
     })
     .await;
 
@@ -475,45 +501,8 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
             notify_stored_playlist(state);
             ResponseBuilder::new().ok()
         }
-        Ok(Err(msg)) => ResponseBuilder::error(ACK_ERROR_SYS, 0, "save", &msg),
+        Ok(Err((code, msg))) => ResponseBuilder::error(code, 0, "save", &msg),
         Err(_) => internal_error("save"),
-    }
-}
-
-/// Resolve `load`'s POSITION argument to an absolute queue index, mirroring
-/// MPD's `ParseInsertPosition()` (PositionArg.cxx): `+N`/`-N` are relative to
-/// the currently playing song, bounds-checked against the queue's length and
-/// current position *before* the load inserts anything.
-fn resolve_insert_position(
-    pos: InsertPosition,
-    queue_len: u32,
-    current_song_position: Option<u32>,
-) -> Result<u32, String> {
-    match pos {
-        InsertPosition::Absolute(n) => {
-            if n > queue_len {
-                Err("Bad song index".to_string())
-            } else {
-                Ok(n)
-            }
-        }
-        InsertPosition::After(n) => {
-            let current = current_song_position.ok_or_else(|| "No current song".to_string())?;
-            let max = queue_len - current - 1;
-            if n > max {
-                Err("Bad song index".to_string())
-            } else {
-                Ok(current + 1 + n)
-            }
-        }
-        InsertPosition::Before(n) => {
-            let current = current_song_position.ok_or_else(|| "No current song".to_string())?;
-            if n > current {
-                Err("Bad song index".to_string())
-            } else {
-                Ok(current - n)
-            }
-        }
     }
 }
 
@@ -529,21 +518,10 @@ pub async fn handle_load_command(
     // by every path below, so this runs before any name-shape branching.
     let resolved_position = match position {
         None => None,
-        Some(pos) => {
-            let queue_len = state.queue.read().await.len() as u32;
-            let current = state.status.read().await.current_song.map(|q| q.position);
-            match resolve_insert_position(pos, queue_len, current) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    let code = if e == "No current song" {
-                        ACK_ERROR_PLAYER_SYNC
-                    } else {
-                        ACK_ERROR_ARG
-                    };
-                    return ResponseBuilder::error(code, 0, "load", &e);
-                }
-            }
-        }
+        Some(pos) => match super::utils::resolve_insert_position(state, pos, "load").await {
+            Ok(p) => Some(p),
+            Err(resp) => return resp,
+        },
     };
 
     // `name` may be a path (relative to `music_directory`, or absolute) to a
@@ -654,9 +632,29 @@ pub async fn handle_load_command(
         Ok(Err(e)) => return e,
         Err(_) => return internal_error("load"),
     };
+    enqueue_loaded(
+        state,
+        name,
+        songs.into_iter().map(|song| (song, None)).collect(),
+        resolved_position,
+    )
+    .await
+}
+
+/// Queue the songs a `load` expanded, each optionally restricted to a
+/// `(start, end)` playback range (cue tracks). The `max_playlist_length` check
+/// and the insertion share one queue write lock, so concurrent adds cannot
+/// push the queue past the cap between them. `position` is already an
+/// absolute queue index (see `utils::resolve_insert_position`).
+async fn enqueue_loaded(
+    state: &AppState,
+    name: &str,
+    songs: Vec<(rmpd_core::song::Song, Option<(f64, f64)>)>,
+    position: Option<u32>,
+) -> String {
     {
-        let queue_len = state.queue.read().await.len() as u32;
-        if queue_len + songs.len() as u32 > state.max_playlist_length {
+        let mut queue = state.queue.write().await;
+        if queue.len() as u64 + songs.len() as u64 > u64::from(state.max_playlist_length) {
             return ResponseBuilder::error(
                 ACK_ERROR_PLAYLIST_MAX,
                 0,
@@ -664,17 +662,13 @@ pub async fn handle_load_command(
                 "playlist is at the max size",
             );
         }
-    }
-
-    {
-        let mut queue = state.queue.write().await;
-        if let Some(pos) = resolved_position {
-            for (i, song) in songs.into_iter().enumerate() {
-                queue.add_at(song, Some(pos + i as u32));
-            }
-        } else {
-            for song in songs {
-                queue.add(song);
+        for (i, (song, song_range)) in songs.into_iter().enumerate() {
+            let id = match position {
+                Some(p) => queue.add_at(song, Some(p + i as u32)),
+                None => queue.add(song),
+            };
+            if song_range.is_some() {
+                queue.set_range_by_id(id, song_range);
             }
         }
         // Mirrors MPD's unconditional `SetLastLoadedPlaylist(uri)` at the
@@ -691,7 +685,7 @@ pub async fn handle_load_command(
 /// Load a `.cue` sheet as virtual tracks: each track is added to the queue with
 /// its own playback range (start/end in seconds) so playback is restricted to
 /// that segment of the underlying audio file. `position` is already an
-/// absolute queue index, resolved by `resolve_insert_position`.
+/// absolute queue index, resolved by `utils::resolve_insert_position`.
 async fn load_cue_virtual_tracks(
     state: &AppState,
     playlist_dir: &str,
@@ -720,18 +714,16 @@ async fn load_cue_virtual_tracks(
         tracks = tracks[start..end].to_vec();
     }
 
-    {
-        let mut queue = state.queue.write().await;
-        for (i, (song, song_range)) in tracks.into_iter().enumerate() {
-            let pos = position.map(|p| p + i as u32);
-            let id = queue.add_at(song, pos);
-            queue.set_range_by_id(id, Some(song_range));
-        }
-        queue.set_last_loaded_playlist(name);
-    }
-
-    crate::helpers::update_playlist_version(state).await;
-    ResponseBuilder::new().ok()
+    enqueue_loaded(
+        state,
+        name,
+        tracks
+            .into_iter()
+            .map(|(song, song_range)| (song, Some(song_range)))
+            .collect(),
+        position,
+    )
+    .await
 }
 
 /// Resolve `name` (relative to `music_dir`, or absolute) as a FLAC file with
@@ -790,18 +782,16 @@ async fn load_embedded_cue_virtual_tracks(
         tracks = tracks[start..end].to_vec();
     }
 
-    {
-        let mut queue = state.queue.write().await;
-        for (i, (song, song_range)) in tracks.into_iter().enumerate() {
-            let pos = position.map(|p| p + i as u32);
-            let id = queue.add_at(song, pos);
-            queue.set_range_by_id(id, Some(song_range));
-        }
-        queue.set_last_loaded_playlist(name);
-    }
-
-    crate::helpers::update_playlist_version(state).await;
-    ResponseBuilder::new().ok()
+    enqueue_loaded(
+        state,
+        name,
+        tracks
+            .into_iter()
+            .map(|(song, song_range)| (song, Some(song_range)))
+            .collect(),
+        position,
+    )
+    .await
 }
 
 pub async fn handle_searchaddpl_command(
@@ -864,6 +854,7 @@ pub async fn handle_searchaddpl_command(
                 );
             }
         };
+        let _guard = lock_playlist_edits();
         let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
         let mut paths = match read_m3u_for_edit(&playlist_dir, &name, &pl_path) {
             Ok(p) => p,
@@ -911,21 +902,7 @@ pub async fn handle_listplaylist_command(
     name: &str,
     range: Option<(u32, u32)>,
 ) -> String {
-    if let Err(e) = validate_playlist_name(name) {
-        return ResponseBuilder::error(ACK_ERROR_ARG, 0, "listplaylist", &e);
-    }
-
-    let playlist_dir = match &state.playlist_dir {
-        Some(d) => d.clone(),
-        None => {
-            return ResponseBuilder::error(
-                ACK_ERROR_SYS,
-                0,
-                "listplaylist",
-                "playlist directory not configured",
-            );
-        }
-    };
+    let playlist_dir = state.playlist_dir.clone();
     let name = name.to_string();
     let music_dir = state.music_dir.clone();
 
@@ -949,6 +926,19 @@ pub async fn handle_listplaylist_command(
             return resp.ok();
         }
 
+        // Past the embedded-cue probe, `name` must be a bare stored-playlist
+        // name inside `playlist_directory`.
+        if let Err(e) = validate_playlist_name(&name) {
+            return ResponseBuilder::error(ACK_ERROR_ARG, 0, "listplaylist", &e);
+        }
+        let Some(playlist_dir) = playlist_dir else {
+            return ResponseBuilder::error(
+                ACK_ERROR_SYS,
+                0,
+                "listplaylist",
+                "playlist directory not configured",
+            );
+        };
         let paths = match read_playlist(&playlist_dir, &name) {
             Ok(p) => p,
             Err(_) => {
@@ -986,27 +976,14 @@ pub async fn handle_listplaylistinfo_command(
     name: &str,
     range: Option<(u32, u32)>,
 ) -> String {
-    if let Err(e) = validate_playlist_name(name) {
-        return ResponseBuilder::error(ACK_ERROR_ARG, 0, "listplaylistinfo", &e);
-    }
-
     let state = state.clone();
     let name = name.to_string();
     let handle = tokio::runtime::Handle::current();
     match tokio::task::spawn_blocking(move || {
-        let playlist_dir = match &state.playlist_dir {
-            Some(d) => d.clone(),
-            None => {
-                return ResponseBuilder::error(
-                    ACK_ERROR_SYS,
-                    0,
-                    "listplaylistinfo",
-                    "playlist directory not configured",
-                );
-            }
-        };
-
-        // Embedded-cue FLAC path (see `handle_load_command`'s comment).
+        // Embedded-cue FLAC path (see `handle_load_command`'s comment). Tried
+        // before the name validation and the `playlist_directory`
+        // requirement: it is a path under `music_directory`, not a stored
+        // playlist.
         if name.to_ascii_lowercase().ends_with(".flac")
             && let Ok(tracks) = read_embedded_cue_flac_tracks(state.music_dir.as_deref(), &name)
         {
@@ -1023,6 +1000,20 @@ pub async fn handle_listplaylistinfo_command(
             return resp.ok();
         }
 
+        if let Err(e) = validate_playlist_name(&name) {
+            return ResponseBuilder::error(ACK_ERROR_ARG, 0, "listplaylistinfo", &e);
+        }
+        let playlist_dir = match &state.playlist_dir {
+            Some(d) => d.clone(),
+            None => {
+                return ResponseBuilder::error(
+                    ACK_ERROR_SYS,
+                    0,
+                    "listplaylistinfo",
+                    "playlist directory not configured",
+                );
+            }
+        };
         let paths = match read_playlist(&playlist_dir, &name) {
             Ok(p) => p,
             Err(_) => {
@@ -1150,6 +1141,7 @@ pub async fn handle_playlistadd_command(
             }
         };
 
+        let _guard = lock_playlist_edits();
         let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
         let mut paths = match read_m3u_for_edit(&playlist_dir, &name, &pl_path) {
             Ok(p) => p,
@@ -1261,6 +1253,7 @@ pub async fn handle_playlistclear_command(state: &AppState, name: &str) -> Strin
     let state = state.clone();
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
+        let _guard = lock_playlist_edits();
         let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
         if !pl_path.exists() {
             return ResponseBuilder::error(
@@ -1308,6 +1301,7 @@ pub async fn handle_playlistdelete_command(
     let state = state.clone();
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
+        let _guard = lock_playlist_edits();
         let mut paths = match read_m3u_playlist(&playlist_dir, &name) {
             Ok(p) => p,
             Err(_) => {
@@ -1388,6 +1382,7 @@ pub async fn handle_playlistmove_command(
     let state = state.clone();
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
+        let _guard = lock_playlist_edits();
         let mut paths = match read_m3u_playlist(&playlist_dir, &name) {
             Ok(p) => p,
             Err(_) => {
@@ -1447,6 +1442,7 @@ pub async fn handle_rm_command(state: &AppState, name: &str) -> String {
     let state = state.clone();
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
+        let _guard = lock_playlist_edits();
         let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
         if !pl_path.exists() {
             return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "rm", "No such playlist");
@@ -1490,6 +1486,7 @@ pub async fn handle_rename_command(state: &AppState, from: &str, to: &str) -> St
     let from = from.to_string();
     let to = to.to_string();
     match tokio::task::spawn_blocking(move || {
+        let _guard = lock_playlist_edits();
         let from_path = Path::new(&playlist_dir).join(format!("{from}.m3u"));
         let to_path = Path::new(&playlist_dir).join(format!("{to}.m3u"));
         if !from_path.exists() {

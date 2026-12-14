@@ -174,7 +174,11 @@ fn file_url(path: &Path) -> String {
 
 fn resolve_artwork_url(cache: &Path, music_dir: Option<&str>, song_path: &str) -> Option<String> {
     let absolute = rmpd_core::path::resolve_path(song_path, music_dir);
-    let (bytes, mime) = artwork_for_song(Path::new(&absolute))?;
+    let absolute = Path::new(&absolute);
+    // Cover files must stay inside the music directory; without one, inside
+    // the song's own directory.
+    let root = music_dir.map(Path::new).or_else(|| absolute.parent())?;
+    let (bytes, mime) = artwork_for_song(absolute, root)?;
     let file = match cache_artwork(cache, &bytes, &mime) {
         Ok(file) => file,
         Err(error) => {
@@ -186,11 +190,12 @@ fn resolve_artwork_url(cache: &Path, music_dir: Option<&str>, song_path: &str) -
 }
 
 /// Artwork for one song: the embedded picture when there is one, otherwise a
-/// cover file sitting next to it.
+/// cover file sitting next to it (never one that resolves outside
+/// `music_root`).
 ///
 /// Mirrors what `readpicture` and `albumart` serve, so the media panel shows the
 /// same picture a client would.
-pub fn artwork_for_song(absolute_path: &Path) -> Option<(Vec<u8>, String)> {
+pub fn artwork_for_song(absolute_path: &Path, music_root: &Path) -> Option<(Vec<u8>, String)> {
     if let Ok(path) = camino::Utf8PathBuf::from_path_buf(absolute_path.to_path_buf())
         && let Ok(visuals) = rmpd_library::MetadataExtractor::extract_artwork_from_file(&path)
     {
@@ -211,7 +216,7 @@ pub fn artwork_for_song(absolute_path: &Path) -> Option<(Vec<u8>, String)> {
     }
 
     let dir = absolute_path.parent()?;
-    match rmpd_library::find_external_cover(dir, 0, MAX_ARTWORK_BYTES) {
+    match rmpd_library::find_external_cover(music_root, dir, 0, MAX_ARTWORK_BYTES) {
         rmpd_library::ArtLookup::Found(cover) => {
             let mime = sniff_mime(&cover.data, cover.filename);
             Some((cover.data, mime.to_string()))
@@ -284,7 +289,7 @@ mod tests {
         let flac = build_flac_with_picture(&dir);
         std::fs::write(dir.join("cover.jpg"), b"not the embedded picture").unwrap();
 
-        let (bytes, mime) = artwork_for_song(&flac).expect("embedded picture");
+        let (bytes, mime) = artwork_for_song(&flac, &dir).expect("embedded picture");
         assert_eq!(mime, "image/png");
         assert_eq!(bytes, PICTURE_PAYLOAD);
     }
@@ -296,7 +301,7 @@ mod tests {
         std::fs::copy(fixture("basic.flac"), &flac).unwrap();
         std::fs::write(dir.join("cover.jpg"), b"standalone cover").unwrap();
 
-        let (bytes, mime) = artwork_for_song(&flac).expect("external cover");
+        let (bytes, mime) = artwork_for_song(&flac, &dir).expect("external cover");
         assert_eq!(bytes, b"standalone cover");
         assert_eq!(mime, "image/jpeg");
     }
@@ -307,7 +312,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let flac = dir.join("plain.flac");
         std::fs::copy(fixture("basic.flac"), &flac).unwrap();
-        assert!(artwork_for_song(&flac).is_none());
+        assert!(artwork_for_song(&flac, &dir).is_none());
     }
 
     const PICTURE_PAYLOAD: &[u8] = b"\x89PNG\r\n\x1a\nembedded";
@@ -373,7 +378,7 @@ mod tests {
         let flac =
             build_flac_with_pictures(&dir, &[(1, thumbnail.as_slice()), (3, cover.as_slice())]);
 
-        let (bytes, mime) = artwork_for_song(&flac).expect("front cover");
+        let (bytes, mime) = artwork_for_song(&flac, &dir).expect("front cover");
         assert_eq!(mime, "image/png");
         assert_eq!(bytes.len(), 4096, "the front cover should win");
     }
@@ -387,7 +392,7 @@ mod tests {
         png.extend_from_slice(&vec![0u8; 300]);
         std::fs::write(dir.join("cover.jpg"), &png).unwrap();
 
-        let (_, mime) = artwork_for_song(&flac).expect("cover file");
+        let (_, mime) = artwork_for_song(&flac, &dir).expect("cover file");
         assert_eq!(mime, "image/png");
     }
 

@@ -153,10 +153,11 @@ fn try_init_journald(_level: &str) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Bind (TCP) or validate (unix socket) the listeners before `--daemonize`
-/// forks, so a busy port, an unusable socket path or an unresolvable address
-/// fails the launch with a non-zero exit instead of vanishing into
-/// `/dev/null`. Returns the bound TCP listener, handed on to the server.
+/// Bind (TCP) or validate (unix socket) the listeners before any startup side
+/// effect (and before `--daemonize` forks), so a busy port, an unusable socket
+/// path or an unresolvable address fails the launch with a non-zero exit
+/// instead of vanishing into `/dev/null` or after the library was touched.
+/// Returns the bound TCP listener, handed on to the server.
 fn preflight_listeners(
     full_address: &str,
     unix_socket: Option<&str>,
@@ -379,6 +380,21 @@ fn main() -> Result<()> {
         }
     }
 
+    // Bind (or validate) the listeners now, on every start that is not socket
+    // activated: a second instance on a busy address must fail here, before
+    // it clears the library, scans, restores the queue, opens the audio
+    // device or starts integrations that share on-disk state with the
+    // running one. Under `--daemonize` it also reports the failure to the
+    // launcher before the fork detaches from the terminal.
+    let prebound_tcp = if activated.is_some() {
+        None
+    } else {
+        preflight_listeners(
+            &full_address,
+            config.network.unix_socket.as_ref().map(|p| p.as_str()),
+        )?
+    };
+
     // Daemonize (double-fork) BEFORE the tokio runtime is built: forking a
     // live multi-threaded runtime loses every worker/reactor thread except
     // the calling one in the child, which then hangs or corrupts state the
@@ -388,7 +404,6 @@ fn main() -> Result<()> {
     // `Type=notify` only accepts READY=1 from that PID (the forked child
     // would be rejected and the unit would time out), and LISTEN_PID only
     // matches the original process. Foreground is what systemd wants anyway.
-    let mut prebound_tcp = None;
     if args.daemonize {
         if activated.is_some() || systemd::notify_socket_present() {
             warn!(
@@ -396,10 +411,6 @@ fn main() -> Result<()> {
                  use Type=notify without --daemonize"
             );
         } else {
-            prebound_tcp = preflight_listeners(
-                &full_address,
-                config.network.unix_socket.as_ref().map(|p| p.as_str()),
-            )?;
             daemonize()?;
         }
     }

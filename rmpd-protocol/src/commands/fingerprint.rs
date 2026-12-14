@@ -26,17 +26,12 @@ pub async fn handle_getfingerprint_command(state: &AppState, uri: &str) -> Strin
     let path = match resolve_music_path(state, uri) {
         Ok(p) => p,
         Err(e) => {
-            return ResponseBuilder::error(
-                ACK_ERROR_NO_EXIST,
-                0,
-                "getfingerprint",
-                &format!("Failed to resolve URI: {e}"),
-            );
+            return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "getfingerprint", &e);
         }
     };
 
     // Check if file exists
-    if !path.exists() {
+    if !path.is_file() {
         return ResponseBuilder::error(
             ACK_ERROR_NO_EXIST,
             0,
@@ -90,7 +85,12 @@ pub async fn handle_getfingerprint_command(_state: &AppState, _uri: &str) -> Str
     )
 }
 
-/// Resolve a URI to an absolute file path
+/// Resolve a URI to an absolute file path inside the music directory.
+///
+/// Delegates to [`super::database::resolve_safe_music_path`] (absolute paths,
+/// `..`/`.`/empty segments and symlink escapes are rejected). Every rejection
+/// yields the same "File not found" message as a missing file, so the command
+/// cannot be used to probe which paths exist outside the music directory.
 // Only the fingerprint-enabled handler calls this, but its unit tests run in
 // both configurations, so keep it compiled rather than cfg-ing it out.
 #[cfg_attr(not(feature = "fingerprint"), allow(dead_code))]
@@ -99,37 +99,8 @@ fn resolve_music_path(state: &AppState, uri: &str) -> Result<PathBuf, String> {
         .music_dir
         .as_ref()
         .ok_or_else(|| "Music directory not configured".to_string())?;
-
-    // Remove leading slash if present
-    let uri = uri.strip_prefix('/').unwrap_or(uri);
-
-    // Security: Prevent path traversal attacks
-    if uri.contains("..") {
-        return Err("Path traversal not allowed".to_string());
-    }
-
-    let path = PathBuf::from(music_dir).join(uri);
-
-    // Canonicalize to resolve symlinks and check bounds
-    match path.canonicalize() {
-        Ok(canonical) => {
-            // Ensure the path is still within music_dir
-            let music_dir_canonical = PathBuf::from(music_dir)
-                .canonicalize()
-                .map_err(|e| format!("Invalid music directory: {e}"))?;
-
-            if canonical.starts_with(&music_dir_canonical) {
-                Ok(canonical)
-            } else {
-                Err("Path outside music directory".to_string())
-            }
-        }
-        Err(_) => {
-            // File doesn't exist or can't be accessed, but return the path anyway
-            // for better error messages
-            Ok(path)
-        }
-    }
+    super::database::resolve_safe_music_path(music_dir, uri)
+        .map_err(|()| format!("File not found: {uri}"))
 }
 
 #[cfg(test)]
@@ -140,10 +111,24 @@ mod tests {
     fn test_resolve_music_path_traversal() {
         let state = AppState::with_paths("/tmp/db".to_string(), "/music".to_string());
 
-        // Should reject path traversal
+        // Rejected with the same message as a missing file (no oracle).
         let result = resolve_music_path(&state, "../etc/passwd");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("traversal"));
+        assert_eq!(result.unwrap_err(), "File not found: ../etc/passwd");
+    }
+
+    #[test]
+    fn test_resolve_music_path_rejects_absolute_and_accepts_dotted_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        let state = AppState::with_paths("/tmp/db".to_string(), dir);
+
+        // An absolute URI must not replace the music directory.
+        assert!(resolve_music_path(&state, "//etc/passwd").is_err());
+        assert!(resolve_music_path(&state, "/etc/passwd").is_err());
+        // A file name merely containing ".." is legitimate.
+        std::fs::write(tmp.path().join("a..b.flac"), b"x").unwrap();
+        let resolved = resolve_music_path(&state, "a..b.flac").unwrap();
+        assert!(resolved.ends_with("a..b.flac"));
     }
 
     #[test]

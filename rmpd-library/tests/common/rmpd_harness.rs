@@ -6,6 +6,7 @@
 /// This harness provides a convenient interface for testing the Scanner,
 /// Database, and MetadataExtractor in isolation.
 use rmpd_core::error::Result;
+use rmpd_core::filter::{CompareOp, FilterExpression};
 use rmpd_core::song::{Song, intern_tag_key};
 use rmpd_library::database::Database;
 use rmpd_library::metadata::{Artwork, MetadataExtractor};
@@ -66,9 +67,17 @@ impl RmpdTestHarness {
         self.database.find_songs("album", album)
     }
 
-    /// Search songs using FTS
+    /// Case-insensitive substring search over every tag, the same filter the
+    /// protocol's `search any <query>` runs.
     pub fn search(&self, query: &str) -> Result<Vec<Song>> {
-        self.database.search_songs(query)
+        let filter = FilterExpression::Compare {
+            tag: "any".to_string(),
+            op: CompareOp::Contains,
+            value: query.to_string(),
+            case_sensitive: false,
+            negated: false,
+        };
+        self.database.find_songs_filter(&filter)
     }
 
     /// Count total songs

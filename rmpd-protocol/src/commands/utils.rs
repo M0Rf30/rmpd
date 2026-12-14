@@ -145,115 +145,180 @@ pub fn apply_range<T>(items: &[T], range: Option<(u32, u32)>) -> &[T] {
     }
 }
 
-/// Append `songs` to the queue, then — if `position` is before the queue's
-/// prior end — move the newly-added block there in one pass. Mirrors MPD's
-/// `handle_match_add` (`AddFromDatabase` followed by `Partition::MoveRange`
-/// when the insert position isn't a plain append). `position` beyond the
-/// queue's prior length is rejected with MPD's `"Bad song index"` instead of
-/// silently clamping.
+/// `Number too large: N`, MPD's `ParseCommandArgUnsigned` overflow ACK.
+pub(crate) fn number_too_large(command: &str, n: u32) -> String {
+    ResponseBuilder::error(ACK_ERROR_ARG, 0, command, &format!("Number too large: {n}"))
+}
+
+/// The current song's queue position and the queue length, read together
+/// (one queue lock, so `position < len` always holds) — MPD's
+/// `RequireCurrentPosition` (PositionArg.cxx).
+///
+/// The song is found by id first: `status.current_song.position` can be stale
+/// between a queue edit and the re-anchoring that follows it. Only when the id
+/// is not queued is the recorded position used, and only if it still lies in
+/// the queue; otherwise there is "No current song". Either way
+/// `position < len` holds, so callers' `len - position - 1` cannot underflow.
+pub(crate) async fn require_current_position(
+    state: &crate::state::AppState,
+    command: &str,
+) -> Result<(u32, u32), String> {
+    let current = state.status.read().await.current_song;
+    let queue = state.queue.read().await;
+    let len = queue.len() as u32;
+    current
+        .and_then(|c| {
+            queue
+                .get_by_id(c.id)
+                .map(|item| item.position)
+                .or((c.position < len).then_some(c.position))
+        })
+        .map(|position| (position, len))
+        .ok_or_else(|| ResponseBuilder::error(ACK_ERROR_PLAYER_SYNC, 0, command, "No current song"))
+}
+
+/// Resolve an insert POSITION argument (`+N`/`-N`/absolute: `add`, `addid`,
+/// `load`, `findadd`, `searchadd`, `searchaddpl`) into an absolute queue
+/// index, mirroring MPD's `ParseInsertPosition` (PositionArg.cxx). The error
+/// is a ready-made ACK response.
+pub async fn resolve_insert_position(
+    state: &crate::state::AppState,
+    spec: crate::parser::InsertPosition,
+    command: &str,
+) -> Result<u32, String> {
+    use crate::parser::InsertPosition;
+
+    match spec {
+        InsertPosition::Absolute(n) => {
+            let queue_len = state.queue.read().await.len() as u32;
+            if n > queue_len {
+                return Err(number_too_large(command, n));
+            }
+            Ok(n)
+        }
+        InsertPosition::After(n) => {
+            let (current, queue_len) = require_current_position(state, command).await?;
+            // `current < queue_len` by construction.
+            if n > queue_len - current - 1 {
+                return Err(number_too_large(command, n));
+            }
+            Ok(current + 1 + n)
+        }
+        InsertPosition::Before(n) => {
+            let (current, _) = require_current_position(state, command).await?;
+            if n > current {
+                return Err(number_too_large(command, n));
+            }
+            Ok(current - n)
+        }
+    }
+}
+
+/// Resolve the optional `position` argument of the add family; `None` means
+/// "append" and passes through unchanged.
+pub async fn resolve_add_position(
+    state: &crate::state::AppState,
+    spec: Option<crate::parser::InsertPosition>,
+    command: &str,
+) -> Result<Option<u32>, String> {
+    match spec {
+        Some(spec) => resolve_insert_position(state, spec, command)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Move the half-open range `[start, end)` to destination `to` (already
+/// resolved, absolute, and bounds-checked against `queue_len - (end -
+/// start)`) by repeatedly moving individual items — mirrors MPD's
+/// `Queue::MoveRange`. `to` is the range's final absolute start position
+/// in the *resulting* queue (i.e. the moved block ends up occupying
+/// `[to, to + range_size)`), not an index into the post-removal array.
+/// Returns `false` if a move failed (shouldn't happen for validated inputs).
+pub(crate) fn move_range_in_queue(
+    queue: &mut rmpd_core::queue::Queue,
+    start: u32,
+    end: u32,
+    to: u32,
+) -> bool {
+    let range_size = end - start;
+    if to <= start {
+        // Each move removes the item now sitting at `start + i` (the next
+        // not-yet-moved member of the range — items already moved out no
+        // longer occupy `start`) and reinserts it at `to + i`.
+        for i in 0..range_size {
+            if !queue.move_item(start + i, to + i) {
+                return false;
+            }
+        }
+    } else {
+        // Moving forward: repeatedly pop the item still at `start` (every
+        // prior pop shifts the next range member down into `start`) and
+        // reinsert it at the block's final last slot, `to + range_size -
+        // 1`; later reinsertions push earlier ones back to keep the whole
+        // block landing at `[to, to + range_size)` in order.
+        let target = to + range_size - 1;
+        for _ in 0..range_size {
+            if !queue.move_item(start, target) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Append `songs` to the queue, moving the new block to `position` when that
+/// is before the queue's prior end. Mirrors MPD's `handle_match_add`
+/// (`AddFromDatabase` followed by `Partition::MoveRange`). `position` beyond
+/// the queue's prior length is rejected with MPD's `"Bad song index"`
+/// instead of silently clamping.
+///
+/// Everything — the length checks, the append and the move — happens under
+/// one queue write lock, so concurrent adds can neither push the queue past
+/// `max_playlist_length` nor displace the block between append and move.
 pub async fn add_songs_at_position(
     state: &crate::state::AppState,
     songs: Vec<rmpd_core::song::Song>,
     position: Option<u32>,
     command: &str,
 ) -> Result<(), String> {
-    let start = state.queue.read().await.len() as u32;
-    if let Some(pos) = position
-        && pos > start
-    {
-        return Err(ResponseBuilder::error(
-            ACK_ERROR_ARG,
-            0,
-            command,
-            "Bad song index",
-        ));
-    }
-    if songs.is_empty() {
-        return Ok(());
-    }
-    let added = songs.len() as u32;
     {
         let mut queue = state.queue.write().await;
+        let start = queue.len() as u32;
+        if position.is_some_and(|pos| pos > start) {
+            return Err(ResponseBuilder::error(
+                ACK_ERROR_ARG,
+                0,
+                command,
+                "Bad song index",
+            ));
+        }
+        if songs.is_empty() {
+            return Ok(());
+        }
+        if start as usize + songs.len() > state.max_playlist_length as usize {
+            return Err(ResponseBuilder::error(
+                ACK_ERROR_PLAYLIST_MAX,
+                0,
+                command,
+                "playlist is at the max size",
+            ));
+        }
         for song in songs {
             queue.add(song);
         }
-    }
-    if let Some(pos) = position
-        && pos < start
-    {
-        let mut queue = state.queue.write().await;
-        for i in 0..added {
-            queue.move_item(start, pos + i);
+        let end = queue.len() as u32;
+        if let Some(pos) = position
+            && pos < start
+        {
+            // Best-effort like MPD's `catch (...) { /* ignore */ }`; the
+            // validated range cannot fail.
+            move_range_in_queue(&mut queue, start, end, pos);
         }
     }
     crate::helpers::update_playlist_version(state).await;
     Ok(())
-}
-
-/// Resolve the optional 0.24 `position` argument of `findadd`/`searchadd`/
-/// `searchaddpl` (`+N`/`-N`/absolute — same grammar as `addid`) into an
-/// absolute queue index, mirroring MPD's `ParseInsertPosition`
-/// (`PositionArg.cxx`). `None` means "append" and passes through unchanged.
-pub async fn resolve_add_position(
-    state: &crate::state::AppState,
-    spec: Option<crate::parser::InsertPosition>,
-    command: &str,
-) -> Result<Option<u32>, String> {
-    use crate::parser::InsertPosition;
-
-    let Some(spec) = spec else {
-        return Ok(None);
-    };
-    let queue_len = state.queue.read().await.len() as u32;
-    let resolved = match spec {
-        InsertPosition::Absolute(n) => {
-            if n > queue_len {
-                return Err(ResponseBuilder::error(
-                    ACK_ERROR_ARG,
-                    0,
-                    command,
-                    &format!("Number too large: {n}"),
-                ));
-            }
-            n
-        }
-        InsertPosition::After(n) | InsertPosition::Before(n) => {
-            let current = match state.status.read().await.current_song {
-                Some(pos) => pos.position,
-                None => {
-                    return Err(ResponseBuilder::error(
-                        ACK_ERROR_PLAYER_SYNC,
-                        0,
-                        command,
-                        "No current song",
-                    ));
-                }
-            };
-            if let InsertPosition::After(n) = spec {
-                let max = queue_len - current - 1;
-                if n > max {
-                    return Err(ResponseBuilder::error(
-                        ACK_ERROR_ARG,
-                        0,
-                        command,
-                        &format!("Number too large: {n}"),
-                    ));
-                }
-                current + 1 + n
-            } else {
-                if n > current {
-                    return Err(ResponseBuilder::error(
-                        ACK_ERROR_ARG,
-                        0,
-                        command,
-                        &format!("Number too large: {n}"),
-                    ));
-                }
-                current - n
-            }
-        }
-    };
-    Ok(Some(resolved))
 }
 
 /// Insert `song` into the queue at `position`, rejecting an out-of-range

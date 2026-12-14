@@ -2904,6 +2904,7 @@ dependencies = [
  "notify",
  "playcore",
  "rand 0.10.5",
+ "regex",
  "rusqlite",
  "serde",
  "symphonia",

@@ -329,8 +329,8 @@ fn test_any_tag_sentinel() {
 fn test_base_filter() {
     let expr = FilterExpression::parse("(base 'Music/Rock')", false).unwrap();
     let (sql, params) = expr.to_sql();
-    assert_eq!(sql, "(path = ? OR path LIKE ? ESCAPE '\\')");
-    assert_eq!(params, vec!["Music/Rock", "Music/Rock/%"]);
+    assert_eq!(sql, "(path = ? OR (path >= ? AND path < ?))");
+    assert_eq!(params, vec!["Music/Rock", "Music/Rock/", "Music/Rock0"]);
 }
 
 #[test]

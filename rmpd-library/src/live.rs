@@ -228,8 +228,8 @@ impl LiveLibrary {
     /// Walk directory `uri` recursively in MPD's tree order: in each
     /// directory its files first, then each subdirectory followed by its
     /// contents, both sorted by name. A subdirectory that cannot be read is
-    /// logged and skipped; a directory reached twice (a symlink loop) is
-    /// visited once.
+    /// logged and skipped; a symlink back to an ancestor directory (a loop)
+    /// is not entered.
     pub fn walk(
         &self,
         uri: &str,
@@ -253,7 +253,8 @@ impl LiveLibrary {
             f(LiveWalkEntry::File(&file.entry))?;
         }
         for child in dirs {
-            if !visited.insert((child.meta.dev(), child.meta.ino())) {
+            let key = (child.meta.dev(), child.meta.ino());
+            if !visited.insert(key) {
                 continue;
             }
             f(LiveWalkEntry::Directory(&child.entry))?;
@@ -270,6 +271,9 @@ impl LiveLibrary {
                 }
                 Err(e) => warn!("skipping {}: {}", resolved.path.display(), e),
             }
+            // `visited` is the ancestor chain only: a directory reachable by
+            // two paths is listed under each, a loop back to an ancestor once.
+            visited.remove(&key);
         }
         Ok(())
     }

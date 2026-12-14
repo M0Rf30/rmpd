@@ -3,9 +3,10 @@
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use rmpd_core::discovery::{DiscoveryCache, NetworkNeighbor};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 
 /// Service types to discover on the network
@@ -21,6 +22,10 @@ const SERVICE_TYPES: &[&str] = &[
 pub struct DiscoveryService {
     cache: Arc<RwLock<DiscoveryCache>>,
     mdns: ServiceDaemon,
+    /// Serializes scans: concurrent `listneighbors` calls share one scan
+    /// instead of each browsing every type (and `stop_browse`-ing the
+    /// browses the others are waiting on).
+    scan_lock: Mutex<()>,
 }
 
 impl DiscoveryService {
@@ -29,7 +34,11 @@ impl DiscoveryService {
         let cache = Arc::new(RwLock::new(DiscoveryCache::new(Duration::from_secs(300))));
         let mdns = ServiceDaemon::new()?;
 
-        Ok(Arc::new(Self { cache, mdns }))
+        Ok(Arc::new(Self {
+            cache,
+            mdns,
+            scan_lock: Mutex::new(()),
+        }))
     }
 
     /// Scan for network services and return discovered neighbors
@@ -39,6 +48,17 @@ impl DiscoveryService {
             let cache = self.cache.read().await;
             if cache.is_valid() {
                 debug!("returning cached discovery results");
+                return Ok(cache.get().to_vec());
+            }
+        }
+
+        // Single-flight: only one scan runs at a time. Callers that waited
+        // for it find the cache freshly filled and return its results.
+        let _scan = self.scan_lock.lock().await;
+        {
+            let cache = self.cache.read().await;
+            if cache.is_valid() {
+                debug!("returning discovery results from a concurrent scan");
                 return Ok(cache.get().to_vec());
             }
         }
@@ -85,18 +105,16 @@ impl DiscoveryService {
         let deadline = tokio::time::Instant::now() + timeout;
 
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout_at(deadline, Self::recv_async(receiver.clone())).await {
+            // `recv_async` is cancel-safe and parks no thread, so a timeout
+            // leaves nothing behind (unlike `spawn_blocking(recv)`).
+            match tokio::time::timeout_at(deadline, receiver.recv_async()).await {
                 Ok(Ok(event)) => match event {
                     ServiceEvent::ServiceResolved(info) => {
                         let protocol = Self::protocol_from_service_type(service_type);
 
-                        // Get the best address (prefer IPv4)
-                        if let Some(address) = info.get_addresses().iter().next() {
-                            let addr_str = if info.get_port() > 0 {
-                                format!("{}:{}", address, info.get_port())
-                            } else {
-                                address.to_string()
-                            };
+                        let addresses = info.get_addresses().iter().map(|a| a.to_ip_addr());
+                        if let Some(address) = preferred_address(addresses) {
+                            let addr_str = format_address(address, info.get_port());
 
                             neighbors.push(NetworkNeighbor {
                                 protocol: protocol.to_string(),
@@ -139,27 +157,6 @@ impl DiscoveryService {
         Ok(neighbors)
     }
 
-    /// Convert async receiver to tokio-compatible async operation
-    async fn recv_async(
-        receiver: mdns_sd::Receiver<ServiceEvent>,
-    ) -> Result<ServiceEvent, Box<dyn std::error::Error + Send + Sync>> {
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio::task::spawn_blocking(move || receiver.recv()),
-        )
-        .await
-        {
-            Ok(result) => result
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
-            Err(_) => {
-                tracing::warn!("discovery operation timed out after 30s");
-                Err(Box::new(std::sync::mpsc::RecvError)
-                    as Box<dyn std::error::Error + Send + Sync>)
-            }
-        }
-    }
-
     /// Extract protocol name from mDNS service type
     fn protocol_from_service_type(service_type: &str) -> &str {
         if service_type.starts_with("_mpd.") {
@@ -185,9 +182,47 @@ impl DiscoveryService {
     }
 }
 
+/// Pick the address to report for a resolved service: IPv4 first (it is
+/// unambiguous and universally routable), then IPv6; ties are broken by
+/// address value so the choice does not depend on hash-set order.
+fn preferred_address(addresses: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
+    addresses.into_iter().min_by_key(|a| (a.is_ipv6(), *a))
+}
+
+/// Render `address[:port]`; an IPv6 address is bracketed when a port follows
+/// so `fe80::1:6600` can't be misread as a different address.
+fn format_address(address: IpAddr, port: u16) -> String {
+    match (address, port) {
+        (a, 0) => a.to_string(),
+        (IpAddr::V4(a), p) => format!("{a}:{p}"),
+        (IpAddr::V6(a), p) => format!("[{a}]:{p}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_address_picks_ipv4_over_ipv6_deterministically() {
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        let a: IpAddr = "192.168.1.20".parse().unwrap();
+        let b: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(preferred_address([v6, a, b]), Some(b));
+        assert_eq!(preferred_address([b, a, v6]), Some(b));
+        assert_eq!(preferred_address([v6]), Some(v6));
+        assert_eq!(preferred_address([]), None);
+    }
+
+    #[test]
+    fn format_address_brackets_ipv6_only_with_a_port() {
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        let v4: IpAddr = "192.168.1.20".parse().unwrap();
+        assert_eq!(format_address(v6, 6600), "[fe80::1]:6600");
+        assert_eq!(format_address(v6, 0), "fe80::1");
+        assert_eq!(format_address(v4, 6600), "192.168.1.20:6600");
+        assert_eq!(format_address(v4, 0), "192.168.1.20");
+    }
 
     #[test]
     fn test_protocol_from_service_type() {

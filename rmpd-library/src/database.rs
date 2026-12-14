@@ -63,34 +63,6 @@ const SONG_COLUMNS: &str = "id, path, duration, sample_rate, channels, bits_per_
      replay_gain_album_gain, replay_gain_album_peak,
      added_at, last_modified, range_start, range_end";
 
-/// Same columns with `s.` table alias.
-const SONG_COLUMNS_ALIASED: &str =
-    "s.id, s.path, s.duration, s.sample_rate, s.channels, s.bits_per_sample, s.bitrate,
-     s.replay_gain_track_gain, s.replay_gain_track_peak,
-     s.replay_gain_album_gain, s.replay_gain_album_peak,
-     s.added_at, s.last_modified, s.range_start, s.range_end";
-
-/// FTS5 full-text index over song tags. Contentless (`content=''`) — sync is
-/// maintained manually by `update_fts_for_song` and the `songs_fts_delete`
-/// trigger. `contentless_delete=1` (SQLite >= 3.43) is REQUIRED: it lets a row
-/// be removed with a plain `DELETE` on its rowid. Without it, a contentless 'delete' must
-/// repeat the originally-indexed column values; supplying empty strings writes
-/// bad tombstones that corrupt the index (surfacing later as "database disk
-/// image is malformed" when a row DELETE fires the trigger).
-const SONGS_FTS_CREATE_SQL: &str = "
-    CREATE VIRTUAL TABLE IF NOT EXISTS songs_fts USING fts5(
-        title, artist, album, album_artist, genre, composer,
-        content='', contentless_delete=1
-    )";
-
-/// Trigger that removes a song's FTS row when the song row is deleted. With
-/// `contentless_delete=1` the row is removed by a plain `DELETE` on its rowid
-/// (the special 'delete' insert command is rejected on such tables).
-const SONGS_FTS_DELETE_TRIGGER_SQL: &str = "
-    CREATE TRIGGER IF NOT EXISTS songs_fts_delete AFTER DELETE ON songs BEGIN
-        DELETE FROM songs_fts WHERE rowid = old.id;
-    END";
-
 /// Construct a Song (without tags) from a database row.
 /// Tags are loaded separately via `load_tags_for_songs`.
 fn song_from_row(row: &Row<'_>) -> rusqlite::Result<Song> {
@@ -149,18 +121,15 @@ fn open_connection(path: &str) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Escape `%`, `_`, and `\` for a SQL `LIKE ... ESCAPE '\'` value, and append
-/// a `/%` wildcard suffix — matching `find_songs_by_prefix`'s pattern so a
-/// directory prefix only matches its own subtree, not sibling paths that
-/// merely share the same string prefix.
-fn like_dir_prefix(value: &str) -> String {
-    format!(
-        "{}/%",
-        value
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    )
+/// Half-open byte range `[lower, upper)` covering every path strictly below
+/// directory `dir` (`dir/…`). `'0'` is the byte after `'/'`.
+///
+/// SQLite `LIKE` folds ASCII case, so `Rock/%` would also match `rock/…` on a
+/// case-sensitive filesystem; the `BINARY`-collation range is case-exact, needs
+/// no wildcard escaping, and can use the `UNIQUE(path)` index.
+fn dir_range(dir: &str) -> (String, String) {
+    let dir = dir.trim_end_matches('/');
+    (format!("{dir}/"), format!("{dir}0"))
 }
 
 /// Sticker domain for songs (the only domain pre-0.24 stickers had).
@@ -365,8 +334,7 @@ impl Database {
     /// Perform schema migrations for existing databases.
     ///   v1→v2: Remove UNIQUE(song_id, tag, value) from song_tags to allow duplicate tag values
     ///   v2→v3: Add songs.source column for remote catalog origin
-    ///   v3→v4: Recreate songs_fts with contentless_delete=1 (fixes FTS index
-    ///          corruption triggered by row deletes such as clear_source)
+    ///   v3→v4: (retired) songs_fts rebuild; the FTS index itself is dropped in v7→v8
     ///   v4→v5: Add songs.file_size column so change detection can catch a
     ///          same-mtime content swap, not just an advanced mtime
     fn migrate_schema(&self) -> Result<()> {
@@ -384,24 +352,30 @@ impl Database {
         if let Some(sql) = table_sql {
             // If the table was created with a UNIQUE constraint, migrate it.
             if sql.contains("UNIQUE") {
-                self.conn.execute_batch(
-                    "
-                    PRAGMA foreign_keys = OFF;
-                    BEGIN;
-                    CREATE TABLE song_tags_new (
-                        song_id INTEGER NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
-                        tag TEXT NOT NULL,
-                        value TEXT NOT NULL DEFAULT ''
-                    );
-                    INSERT INTO song_tags_new SELECT song_id, tag, value FROM song_tags;
-                    DROP TABLE song_tags;
-                    ALTER TABLE song_tags_new RENAME TO song_tags;
-                    -- Reset all song mtimes to 0 so the next scan re-reads tags
-                    UPDATE songs SET last_modified = 0;
-                    COMMIT;
-                    PRAGMA foreign_keys = ON;
-                ",
-                )?;
+                // `PRAGMA foreign_keys` is a no-op inside a transaction, so toggle
+                // it around one. A failure rolls back and always re-enables
+                // enforcement, so `open` never returns mid-transaction or with
+                // foreign keys off.
+                self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+                let migrated = self.with_transaction(|db| {
+                    db.conn.execute_batch(
+                        "
+                        CREATE TABLE song_tags_new (
+                            song_id INTEGER NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
+                            tag TEXT NOT NULL,
+                            value TEXT NOT NULL DEFAULT ''
+                        );
+                        INSERT INTO song_tags_new SELECT song_id, tag, value FROM song_tags;
+                        DROP TABLE song_tags;
+                        ALTER TABLE song_tags_new RENAME TO song_tags;
+                        -- Reset all song mtimes to 0 so the next scan re-reads tags
+                        UPDATE songs SET last_modified = 0;
+                        ",
+                    )?;
+                    Ok(())
+                });
+                self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+                migrated?;
             }
         }
 
@@ -468,48 +442,6 @@ impl Database {
             }
         }
 
-        // v3→v4: songs_fts must be declared with contentless_delete=1 (SQLite >= 3.43)
-        // so its delete trigger and re-index path can delete by rowid alone. Pre-fix DBs
-        // created the contentless table without that option and maintained it with
-        // empty-string 'delete' commands that write bad tombstones and corrupt the index
-        // — surfacing only as "database disk image is malformed" when a later row DELETE
-        // fires the trigger (e.g. clear_source). Detect the old definition (its stored SQL
-        // lacks "contentless_delete"); drop the index + trigger, recreate both with the
-        // new form, and rebuild the index from song_tags. Wrapped in a transaction so an
-        // interrupted migration rolls back and re-runs on the next open instead of leaving
-        // a silently-incomplete index the guard would not retry.
-        let fts_sql: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='songs_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(sql) = fts_sql
-            && !sql.contains("contentless_delete")
-        {
-            self.conn.execute_batch(
-                "BEGIN;
-                 DROP TRIGGER IF EXISTS songs_fts_delete;
-                 DROP TABLE IF EXISTS songs_fts;",
-            )?;
-            self.conn.execute(SONGS_FTS_CREATE_SQL, [])?;
-            self.conn.execute(SONGS_FTS_DELETE_TRIGGER_SQL, [])?;
-            // Rebuild from song_tags: re-run the canonical per-song FTS insert for
-            // every song. The table is freshly empty, so each insert's rowid-only
-            // pre-delete is a harmless no-op.
-            let ids: Vec<i64> = {
-                let mut stmt = self.conn.prepare("SELECT id FROM songs")?;
-                stmt.query_map([], |row| row.get(0))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for id in ids {
-                self.update_fts_for_song(id as u64)?;
-            }
-            self.conn.execute_batch("COMMIT;")?;
-        }
-
         // v6→v7: stickers gain a `type` column (MPD 0.24 sticker domains:
         // song, playlist, filter, tag names) and uniqueness moves from
         // (uri, name) to (type, uri, name). SQLite cannot alter a UNIQUE
@@ -555,6 +487,15 @@ impl Database {
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS playlist_items;
              DROP TABLE IF EXISTS playlists;",
+        )?;
+
+        // Drop the never-queried FTS index (no live command used it, yet every
+        // song insert paid for it, and its contentless_delete requirement made
+        // opening old databases fragile). The delete trigger goes first: it
+        // references the table.
+        self.conn.execute_batch(
+            "DROP TRIGGER IF EXISTS songs_fts_delete;
+             DROP TABLE IF EXISTS songs_fts;",
         )?;
 
         Ok(())
@@ -676,9 +617,6 @@ impl Database {
             [],
         )?;
 
-        // Full-text search index over song tags. See SONGS_FTS_CREATE_SQL.
-        self.conn.execute(SONGS_FTS_CREATE_SQL, [])?;
-
         // Indexes on song_tags
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_song_tags_tag_value ON song_tags(tag, value)",
@@ -714,9 +652,6 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_artwork_hash ON artwork(hash)",
             [],
         )?;
-
-        // Keep the FTS index in sync on song deletes. See SONGS_FTS_DELETE_TRIGGER_SQL.
-        self.conn.execute(SONGS_FTS_DELETE_TRIGGER_SQL, [])?;
 
         Ok(())
     }
@@ -779,62 +714,6 @@ impl Database {
         Ok(())
     }
 
-    /// Update the FTS index for a song by reading its tags from song_tags.
-    fn update_fts_for_song(&self, song_id: u64) -> Result<()> {
-        // Single query to get all needed tags at once
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT tag, value FROM song_tags WHERE song_id = ?1 AND tag IN ('title', 'artist', 'album', 'albumartist', 'genre', 'composer')"
-        )?;
-
-        let mut title = String::new();
-        let mut artist = String::new();
-        let mut album = String::new();
-        let mut album_artist = String::new();
-        let mut genre = String::new();
-        let mut composer = String::new();
-
-        let rows = stmt.query_map(params![song_id as i64], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-
-        for row in rows {
-            let (tag, value) = row?;
-            match tag.as_str() {
-                "title" => title = value,
-                "artist" => artist = value,
-                "album" => album = value,
-                "albumartist" => album_artist = value,
-                "genre" => genre = value,
-                "composer" => composer = value,
-                _ => {}
-            }
-        }
-
-        // Remove any prior FTS entry for this rowid, then insert the current tags.
-        // contentless_delete=1 tables are deleted with a plain DELETE by rowid (the
-        // 'delete' insert command is rejected); deleting a not-yet-indexed rowid is a
-        // clean no-op, so this also covers the brand-new-song case.
-        self.conn.execute(
-            "DELETE FROM songs_fts WHERE rowid = ?1",
-            params![song_id as i64],
-        )?;
-
-        self.conn.execute(
-            "INSERT INTO songs_fts(rowid, title, artist, album, album_artist, genre, composer)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                song_id as i64,
-                title,
-                artist,
-                album,
-                album_artist,
-                genre,
-                composer
-            ],
-        )?;
-        Ok(())
-    }
-
     pub fn add_song(&self, song: &Song) -> Result<u64> {
         self.add_song_with_size(song, None)
     }
@@ -847,6 +726,25 @@ impl Database {
         let root_path = Utf8PathBuf::from("/");
         let dir_path = song.path.parent().unwrap_or(root_path.as_path());
         let dir_id = self.get_or_create_directory(dir_path)?;
+
+        // The upsert below keeps the row (so `artwork`'s ON DELETE CASCADE never
+        // fires): drop the cached cover whenever the file changed on disk, or a
+        // replaced embedded picture would be served from the cache forever.
+        let new_size = file_size.map(|s| s as i64);
+        let previous: Option<(i64, Option<i64>)> = self
+            .conn
+            .prepare_cached("SELECT last_modified, file_size FROM songs WHERE path = ?1")?
+            .query_row(params![song.path.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        if let Some((old_mtime, old_size)) = previous
+            && (old_mtime != song.last_modified || old_size != new_size)
+        {
+            self.conn
+                .prepare_cached("DELETE FROM artwork WHERE song_path = ?1")?
+                .execute(params![song.path.as_str()])?;
+        }
 
         // Insert or update the song row (audio properties only).
         // On conflict (same path): update audio props and last_modified, but preserve added_at.
@@ -889,7 +787,7 @@ impl Database {
                 song.replay_gain_track_peak,
                 song.replay_gain_album_gain,
                 song.replay_gain_album_peak,
-                file_size.map(|s| s as i64),
+                new_size,
                 song.range.map(|(s, _)| s),
                 song.range.map(|(_, e)| e),
             ],
@@ -910,9 +808,6 @@ impl Database {
             tag_stmt.execute(params![song_id as i64, tag, value])?;
         }
 
-        // Update FTS index
-        self.update_fts_for_song(song_id)?;
-
         Ok(song_id)
     }
 
@@ -931,10 +826,30 @@ impl Database {
                AND directory_id = (SELECT id FROM directories WHERE path = ?1)",
             params![container_path],
         )?;
+        if tracks.is_empty() {
+            // No virtual tracks left: the container is a plain file again, so
+            // its (now empty) virtual directory row must not linger.
+            self.delete_directory_by_path(container_path)?;
+        }
         for track in tracks {
             self.add_song_with_size(track, None)?;
         }
         Ok(())
+    }
+
+    /// Stored `(last_modified, file_size)` for change detection, from a single
+    /// cached statement (`None` if no row exists; the size is `None` when it
+    /// was never recorded, e.g. a pre-migration row). Cheaper than
+    /// `get_song_by_path`, which also loads every tag.
+    pub fn get_song_change_stamp(&self, path: &str) -> Result<Option<(i64, Option<u64>)>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT last_modified, file_size FROM songs WHERE path = ?1")?
+            .query_row(params![path], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .optional()?
+            .map(|(mtime, size)| (mtime, size.map(|s| s as u64))))
     }
 
     /// Stored file size for change detection (`None` if the song row doesn't
@@ -984,22 +899,23 @@ impl Database {
 
     /// Find songs whose path equals `prefix` (exact match as a song) or starts with `prefix/` (directory prefix).
     /// Returns songs sorted by path, matching MPD's behavior for `playlistadd <directory>`.
+    /// An empty `prefix` is the whole library.
     pub fn find_songs_by_prefix(&self, prefix: &str) -> Result<Vec<Song>> {
-        let dir_prefix = if prefix.ends_with('/') {
-            prefix.to_string()
+        let mut songs: Vec<Song> = if prefix.is_empty() {
+            let query = format!("SELECT {SONG_COLUMNS} FROM songs ORDER BY path");
+            let mut stmt = self.conn.prepare(&query)?;
+            stmt.query_map([], song_from_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
-            format!("{prefix}/")
+            let (lower, upper) = dir_range(prefix);
+            let query = format!(
+                "SELECT {SONG_COLUMNS} FROM songs
+                 WHERE path = ?1 OR (path >= ?2 AND path < ?3) ORDER BY path"
+            );
+            let mut stmt = self.conn.prepare(&query)?;
+            stmt.query_map(params![prefix, lower, upper], song_from_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
         };
-        let query = format!(
-            "SELECT {SONG_COLUMNS} FROM songs WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\' ORDER BY path"
-        );
-        let like_prefix = like_string_prefix(&dir_prefix);
-        let mut stmt = self.conn.prepare(&query)?;
-        let songs: Result<Vec<Song>> = stmt
-            .query_map(params![prefix, like_prefix], song_from_row)?
-            .map(|r| r.map_err(Into::into))
-            .collect();
-        let mut songs = songs?;
         self.load_tags_for_songs(&mut songs)?;
         Ok(songs)
     }
@@ -1056,15 +972,25 @@ impl Database {
         path: &camino::Utf8Path,
         dir_mtime: Option<i64>,
     ) -> Result<i64> {
-        if let Some(id) = self
+        if let Some((id, stored_mtime)) = self
             .conn
             .query_row(
-                "SELECT id FROM directories WHERE path = ?1",
+                "SELECT id, mtime FROM directories WHERE path = ?1",
                 params![path.as_str()],
-                |row| row.get::<_, i64>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()?
         {
+            // Keep the stored mtime tracking the filesystem so a directory's
+            // `Last-Modified` in `lsinfo` doesn't freeze at first-scan time.
+            if let Some(mtime) = dir_mtime
+                && mtime != stored_mtime
+            {
+                self.conn.execute(
+                    "UPDATE directories SET mtime = ?1 WHERE id = ?2",
+                    params![mtime, id],
+                )?;
+            }
             return Ok(id);
         }
         let parent_id = if let Some(parent) = path.parent() {
@@ -1081,117 +1007,69 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Escape FTS5 query by wrapping the whole input in double quotes so FTS5 treats it as
-    /// a phrase. Embedded `"` are escaped as `""` per SQLite FTS5 rules. This prevents
-    /// operator injection for inputs like `"Rock AND Roll"` where the old word-boundary
-    /// check missed operators embedded in multi-word strings.
-    fn escape_fts_query(query: &str) -> String {
-        // Quote the query as a phrase so embedded boolean operators
-        // (AND/OR/NOT/NEAR) are treated literally, while preserving a trailing
-        // `*` (FTS5 prefix search) OUTSIDE the quotes. Embedded quotes doubled.
-        let (body, suffix) = match query.strip_suffix('*') {
-            Some(stripped) => (stripped, "*"),
-            None => (query, ""),
-        };
-        format!("\"{}\"{}", body.replace('"', "\"\""), suffix)
+    /// SQL yielding one `(value, dur)` row per tag value of every song, with
+    /// MPD's fallback semantics (`Song::tag_values_with_fallback`): a song's
+    /// values come from the *first* tag of `chain` that has any `song_tags`
+    /// row (even an empty value), and a song with no row anywhere in the chain
+    /// contributes a single `''`. Songs that are the container of embedded-cue
+    /// tracks are skipped when `hide_playlist_targets` is on. Parameters
+    /// `?1..?n` are the chain's tag names.
+    fn tag_value_rows_sql(&self, chain: &[&str]) -> String {
+        let mut chosen = String::from("CASE");
+        for i in 1..=chain.len() {
+            chosen.push_str(&format!(
+                " WHEN EXISTS (SELECT 1 FROM song_tags x WHERE x.song_id = s.id AND x.tag = ?{i}) THEN ?{i}"
+            ));
+        }
+        chosen.push_str(" END");
+        format!(
+            "SELECT COALESCE(st.value, '') AS value, p.dur AS dur FROM (
+                 SELECT s.id AS id, COALESCE(s.duration, 0) AS dur, {chosen} AS chosen
+                 FROM songs s WHERE 1 {hide}
+             ) p LEFT JOIN song_tags st ON st.song_id = p.id AND st.tag = p.chosen",
+            hide = self.hide_playlist_targets_clause("s.path"),
+        )
     }
 
-    pub fn search_songs(&self, query: &str) -> Result<Vec<Song>> {
-        let escaped_query = Self::escape_fts_query(query);
-        let sql = format!(
-            "SELECT {SONG_COLUMNS_ALIASED}
-             FROM songs s
-             JOIN songs_fts ON songs_fts.rowid = s.id
-             WHERE songs_fts MATCH ?1
-             ORDER BY rank"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut songs: Vec<Song> = stmt
-            .query_map(params![escaped_query], song_from_row)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        self.load_tags_for_songs(&mut songs)?;
-        Ok(songs)
-    }
-
-    /// List unique values for any tag, with MPD-style fallback.
-    /// Sorted with ICU root-locale collation to match MPD's IcuCollate().
+    /// List unique values for any tag, with MPD-style fallback (see
+    /// [`Self::tag_value_rows_sql`]). Sorted bytewise (MPD keeps these in a
+    /// `std::map<std::string>`), the empty value first.
     pub fn list_tag_values(&self, tag: &str) -> Result<Vec<String>> {
         let tag_lower = tag.to_lowercase();
         let chain = tag_fallback_chain(&tag_lower);
-
-        let mut values: Vec<String> = if chain.len() == 1 {
-            // Simple case — single tag
-            let query = "SELECT DISTINCT value FROM song_tags WHERE tag = ?1";
-            let mut stmt = self.conn.prepare(query)?;
-            stmt.query_map(params![chain[0]], |row| row.get(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        } else {
-            // Fallback chain: for each song, use the first tag in the chain that has a value.
-            // Simplified: UNION all values from each fallback level, excluding songs that
-            // already have a value at a higher priority level.
-            let primary = chain[0];
-            let mut all_values: Vec<String> = Vec::new();
-
-            // Get values from primary tag
-            let mut stmt = self
-                .conn
-                .prepare("SELECT DISTINCT value FROM song_tags WHERE tag = ?1")?;
-            let primary_vals: Vec<String> = stmt
-                .query_map(params![primary], |row| row.get(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            all_values.extend(primary_vals);
-
-            // For each fallback level, get values for songs that don't have the primary tag
-            let mut stmt = self.conn.prepare(
-                "SELECT DISTINCT st.value FROM song_tags st
-                 WHERE st.tag = ?1
-                   AND st.song_id NOT IN (SELECT song_id FROM song_tags WHERE tag = ?2)",
-            )?;
-            for fallback in &chain[1..] {
-                let vals: Vec<String> = stmt
-                    .query_map(params![fallback, primary], |row| row.get(0))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                all_values.extend(vals);
-            }
-
-            // Deduplicate
-            all_values.sort();
-            all_values.dedup();
-            all_values
-        };
-
-        // MPD includes an empty string entry for songs that have no value for this tag.
-        // Check if any song lacks all tags in the fallback chain.
-        let has_missing: bool = {
-            let tag_list: Vec<&str> = chain.clone();
-            let placeholders = tag_list
-                .iter()
-                .enumerate()
-                .map(|(i, _)| format!("?{}", i + 1))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT EXISTS(SELECT 1 FROM songs WHERE id NOT IN \
-                 (SELECT DISTINCT song_id FROM song_tags WHERE tag IN ({placeholders}) AND value != ''))"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            stmt.query_row(rusqlite::params_from_iter(tag_list.iter()), |row| {
-                row.get(0)
-            })
-            .unwrap_or(false)
-        };
-        if has_missing {
-            values.push(String::new());
-        }
-        // Sort with lexicographic order to match MPD which uses std::map<std::string>
-        // (pure byte/codepoint order). Empties sort first (matching MPD's empty string behavior).
-        values.sort_by(|a, b| match (a.is_empty(), b.is_empty()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => a.cmp(b),
-        });
+        let sql = format!(
+            "SELECT DISTINCT value FROM ({}) ORDER BY value",
+            self.tag_value_rows_sql(&chain)
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let values = stmt
+            .query_map(rusqlite::params_from_iter(chain.iter()), |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
         Ok(values)
+    }
+
+    /// `(value, occurrences, total duration in seconds)` for every value of
+    /// `tag`, with the same per-song fallback, `''` and hiding semantics as
+    /// [`Self::list_tag_values`]. A song with several values of the tag counts
+    /// once, and adds its duration once, per value. Sorted bytewise by value.
+    pub fn count_by_tag(&self, tag: &str) -> Result<Vec<(String, u64, f64)>> {
+        let tag_lower = tag.to_lowercase();
+        let chain = tag_fallback_chain(&tag_lower);
+        let sql = format!(
+            "SELECT value, COUNT(*), SUM(dur) FROM ({}) GROUP BY value ORDER BY value",
+            self.tag_value_rows_sql(&chain)
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chain.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, f64>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn list_filtered(
@@ -1349,7 +1227,8 @@ impl Database {
     /// (see `crate::embedded_cue`), also drops every virtual track stored
     /// under it (their `directory_id` resolves to `path` itself, since a
     /// container's virtual tracks live at `<path>/trackNNNN`) so deleting the
-    /// physical file never leaves orphaned range rows behind.
+    /// physical file never leaves orphaned range rows behind, nor the
+    /// container's own (now empty) virtual directory row.
     pub fn delete_song_by_path(&self, path: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM songs WHERE range_start IS NOT NULL
@@ -1360,7 +1239,26 @@ impl Database {
             "DELETE FROM songs WHERE path = ?1 AND source IS NULL",
             params![path],
         )?;
+        self.delete_directory_by_path(path)?;
         Ok(())
+    }
+
+    /// Delete every local embedded-cue virtual track (`range_start` set) at or
+    /// under `prefix`, as `embedded_cue_as_directory = false` requires, and
+    /// return their paths. The containers' virtual directory rows are left to
+    /// the empty-directory pruning that follows a scan.
+    pub fn delete_local_range_tracks_under(&self, prefix: &str) -> Result<Vec<String>> {
+        let (lower, upper) = dir_range(prefix);
+        let mut stmt = self.conn.prepare(
+            "DELETE FROM songs
+             WHERE source IS NULL AND range_start IS NOT NULL
+               AND (?1 = '' OR path = ?1 OR (path >= ?2 AND path < ?3))
+             RETURNING path",
+        )?;
+        let paths = stmt
+            .query_map(params![prefix, lower, upper], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(paths)
     }
 
     /// List the paths of every local song at or under `prefix`, ordered by path.
@@ -1386,19 +1284,15 @@ impl Database {
             return Ok(paths);
         }
 
-        let dir_prefix = if prefix.ends_with('/') {
-            prefix.to_string()
-        } else {
-            format!("{prefix}/")
-        };
-        let like_prefix = like_string_prefix(&dir_prefix);
+        let (lower, upper) = dir_range(prefix);
         let mut stmt = self.conn.prepare(
             "SELECT path FROM songs
-             WHERE source IS NULL AND range_start IS NULL AND (path = ?1 OR path LIKE ?2 ESCAPE '\\')
+             WHERE source IS NULL AND range_start IS NULL
+               AND (path = ?1 OR (path >= ?2 AND path < ?3))
              ORDER BY path",
         )?;
         let paths = stmt
-            .query_map(params![prefix, like_prefix], |row| row.get::<_, String>(0))?
+            .query_map(params![prefix, lower, upper], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(paths)
     }
@@ -1419,6 +1313,12 @@ impl Database {
                    AND directory_id = (SELECT id FROM directories WHERE path = ?1)",
             )?;
             let mut stmt = tx.prepare("DELETE FROM songs WHERE path = ?1 AND source IS NULL")?;
+            // The container's own virtual directory row, once its tracks are gone.
+            let mut dir_stmt = tx.prepare(
+                "DELETE FROM directories WHERE path = ?1 AND parent_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM songs s WHERE s.directory_id = directories.id)
+                   AND NOT EXISTS (SELECT 1 FROM directories c WHERE c.parent_id = directories.id)",
+            )?;
             for path in paths {
                 // Drop this path's own embedded-cue virtual tracks first (see
                 // `delete_song_by_path`'s doc comment) so a vanished container
@@ -1426,6 +1326,7 @@ impl Database {
                 container_stmt.execute(params![path])?;
                 if stmt.execute(params![path])? > 0 {
                     deleted.push(path.clone());
+                    dir_stmt.execute(params![path])?;
                 }
             }
         }
@@ -1655,8 +1556,6 @@ impl Database {
         for (tag, value) in &song.tags {
             tag_stmt.execute(params![song_id, tag.as_ref(), value])?;
         }
-        self.update_fts_for_song(song_id as u64)?;
-
         Ok(song_id)
     }
 
@@ -1824,11 +1723,13 @@ impl Database {
             stmt.query_map([], song_from_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
+            let (lower, upper) = dir_range(path);
             let sql = format!(
-                "SELECT {SONG_COLUMNS} FROM songs WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'"
+                "SELECT {SONG_COLUMNS} FROM songs
+                 WHERE path = ?1 OR (path >= ?2 AND path < ?3)"
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            stmt.query_map(params![path, like_dir_prefix(path)], song_from_row)?
+            stmt.query_map(params![path, lower, upper], song_from_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?
         };
         self.load_tags_for_songs(&mut songs)?;
@@ -2084,15 +1985,15 @@ impl Database {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?
         } else if sticker_type == STICKER_TYPE_SONG {
+            let (lower, upper) = dir_range(uri);
             let mut stmt = self.conn.prepare(
                 "SELECT uri, value FROM stickers
-                 WHERE type = ?1 AND (uri = ?2 OR uri LIKE ?3 ESCAPE '\\') AND name = ?4
+                 WHERE type = ?1 AND (uri = ?2 OR (uri >= ?3 AND uri < ?4)) AND name = ?5
                  ORDER BY uri",
             )?;
-            stmt.query_map(
-                params![sticker_type, uri, like_dir_prefix(uri), name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
+            stmt.query_map(params![sticker_type, uri, lower, upper, name], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
@@ -2240,7 +2141,7 @@ mod tests {
         assert_eq!(db.clear_local_library().expect("clear"), 2);
 
         assert!(db.get_song_by_path("b.flac").expect("get").is_none());
-        assert!(db.search_songs("A").expect("search").is_empty());
+        assert!(db.find_songs("title", "A").expect("find").is_empty());
         assert!(
             db.get_song_by_path("srv/Remote/x.flac")
                 .expect("get")
@@ -2363,5 +2264,197 @@ mod tests {
             )
             .expect("query");
         assert_eq!(remaining, 0);
+    }
+
+    /// Directory prefixes are case-exact: `Rock` must not pull in `rock/…`
+    /// (SQLite `LIKE` would), and an empty prefix is the whole library.
+    #[test]
+    fn prefix_lookups_are_case_exact() {
+        let (_dir, db) = open_temp();
+        for p in ["Rock/a.flac", "rock/b.flac", "Rock2/c.flac", "top.flac"] {
+            db.add_song(&song(p, None)).expect("add");
+        }
+        let paths =
+            |v: Vec<Song>| -> Vec<String> { v.into_iter().map(|s| s.path.to_string()).collect() };
+
+        assert_eq!(
+            paths(db.find_songs_by_prefix("Rock").expect("find")),
+            ["Rock/a.flac"]
+        );
+        assert_eq!(
+            paths(db.find_songs_by_prefix("rock/").expect("find")),
+            ["rock/b.flac"]
+        );
+        assert_eq!(
+            paths(db.list_directory_recursive("Rock").expect("walk")),
+            ["Rock/a.flac"]
+        );
+        assert_eq!(
+            db.list_local_song_paths_under("Rock").expect("list"),
+            ["Rock/a.flac"]
+        );
+        assert_eq!(db.find_songs_by_prefix("").expect("all").len(), 4);
+    }
+
+    /// A rescanned song whose file changed must not keep serving its old cached
+    /// cover; an unchanged re-add keeps it.
+    #[test]
+    fn changed_file_invalidates_cached_artwork() {
+        let (_dir, db) = open_temp();
+        let mut s = song("a.flac", Some("A"));
+        s.last_modified = 100;
+        db.add_song_with_size(&s, Some(10)).expect("add");
+        db.store_artwork("a.flac", "front", "image/png", b"old", "h")
+            .expect("store");
+
+        db.add_song_with_size(&s, Some(10))
+            .expect("re-add unchanged");
+        assert!(db.has_artwork("a.flac", "front").expect("has"));
+
+        s.last_modified = 200;
+        db.add_song_with_size(&s, Some(10)).expect("re-add mtime");
+        assert!(!db.has_artwork("a.flac", "front").expect("has"));
+
+        db.store_artwork("a.flac", "front", "image/png", b"new", "h2")
+            .expect("store");
+        db.add_song_with_size(&s, Some(11)).expect("re-add size");
+        assert!(!db.has_artwork("a.flac", "front").expect("has"));
+    }
+
+    #[test]
+    fn change_stamp_reports_mtime_and_size() {
+        let (_dir, db) = open_temp();
+        assert_eq!(db.get_song_change_stamp("a.flac").expect("stamp"), None);
+        let mut s = song("a.flac", None);
+        s.last_modified = 42;
+        db.add_song_with_size(&s, Some(7)).expect("add");
+        assert_eq!(
+            db.get_song_change_stamp("a.flac").expect("stamp"),
+            Some((42, Some(7)))
+        );
+    }
+
+    #[test]
+    fn existing_directory_mtime_follows_the_filesystem() {
+        let (_dir, db) = open_temp();
+        let dir = camino::Utf8Path::new("Album");
+        db.get_or_create_directory_with_mtime(dir, Some(100))
+            .expect("create");
+        db.get_or_create_directory_with_mtime(dir, Some(250))
+            .expect("update");
+        assert_eq!(db.get_directory_mtime("Album").expect("mtime"), Some(250));
+        // A caller without an mtime must not clobber it.
+        db.get_or_create_directory(dir).expect("get");
+        assert_eq!(db.get_directory_mtime("Album").expect("mtime"), Some(250));
+    }
+
+    fn tagged(path: &str, duration_secs: u64, tags: &[(&str, &str)]) -> Song {
+        let mut s = song(path, None);
+        s.duration = Some(std::time::Duration::from_secs(duration_secs));
+        s.tags = tags
+            .iter()
+            .map(|(k, v)| (intern_tag_key(k), (*v).to_owned()))
+            .collect();
+        s
+    }
+
+    /// `list`/`count group` use the first fallback level that has any row:
+    /// `albumartistsort` is not a union of its 4-level chain, a song without
+    /// any row contributes one `""`, and values are deduplicated and sorted.
+    #[test]
+    fn tag_values_follow_per_song_fallback_chain() {
+        let (_dir, db) = open_temp();
+        db.add_song(&tagged(
+            "1.flac",
+            10,
+            &[("albumartistsort", "Zed"), ("artist", "Alpha")],
+        ))
+        .unwrap();
+        db.add_song(&tagged(
+            "2.flac",
+            20,
+            &[("albumartist", "Beta"), ("artist", "Alpha")],
+        ))
+        .unwrap();
+        db.add_song(&tagged("3.flac", 30, &[("artist", "Alpha")]))
+            .unwrap();
+        db.add_song(&tagged("4.flac", 40, &[("title", "t")]))
+            .unwrap();
+        db.add_song(&tagged("5.flac", 50, &[("albumartistsort", "")]))
+            .unwrap();
+
+        assert_eq!(
+            db.list_tag_values("albumartistsort").unwrap(),
+            ["", "Alpha", "Beta", "Zed"]
+        );
+        assert_eq!(
+            db.count_by_tag("albumartistsort").unwrap(),
+            [
+                ("".to_owned(), 2, 90.0),
+                ("Alpha".to_owned(), 1, 30.0),
+                ("Beta".to_owned(), 1, 20.0),
+                ("Zed".to_owned(), 1, 10.0),
+            ]
+        );
+    }
+
+    /// A multi-valued tag counts (and sums the song's duration) once per value.
+    #[test]
+    fn count_by_tag_counts_each_value_row() {
+        let (_dir, db) = open_temp();
+        db.add_song(&tagged("1.flac", 10, &[("genre", "A"), ("genre", "B")]))
+            .unwrap();
+        db.add_song(&tagged("2.flac", 5, &[("genre", "A")]))
+            .unwrap();
+        assert_eq!(
+            db.count_by_tag("genre").unwrap(),
+            [("A".to_owned(), 2, 15.0), ("B".to_owned(), 1, 10.0)]
+        );
+    }
+
+    fn container_with_track(db: &Database) {
+        db.add_song(&song("x.flac", Some("X"))).unwrap();
+        let mut track = song("x.flac/track0001", Some("T"));
+        track.range = Some((0.0, 1.0));
+        db.sync_container_tracks("x.flac", &[track]).unwrap();
+        assert!(db.get_directory_mtime("x.flac").unwrap().is_some());
+    }
+
+    /// Deleting an embedded-cue container leaves neither virtual tracks nor
+    /// the container's own empty virtual directory row.
+    #[test]
+    fn deleting_a_container_removes_its_virtual_directory() {
+        let (_dir, db) = open_temp();
+        container_with_track(&db);
+        db.delete_song_by_path("x.flac").unwrap();
+        assert!(db.get_song_by_path("x.flac/track0001").unwrap().is_none());
+        assert!(db.get_directory_mtime("x.flac").unwrap().is_none());
+
+        container_with_track(&db);
+        db.delete_songs_by_paths(&["x.flac".to_owned()]).unwrap();
+        assert!(db.get_directory_mtime("x.flac").unwrap().is_none());
+
+        container_with_track(&db);
+        db.sync_container_tracks("x.flac", &[]).unwrap();
+        assert!(db.get_directory_mtime("x.flac").unwrap().is_none());
+        assert!(db.get_song_by_path("x.flac").unwrap().is_some());
+    }
+
+    #[test]
+    fn range_tracks_are_deleted_only_under_the_prefix() {
+        let (_dir, db) = open_temp();
+        for container in ["a/x.flac", "b/y.flac"] {
+            db.add_song(&song(container, None)).unwrap();
+            let mut track = song(&format!("{container}/track0001"), None);
+            track.range = Some((0.0, 1.0));
+            db.sync_container_tracks(container, &[track]).unwrap();
+        }
+        assert_eq!(
+            db.delete_local_range_tracks_under("a").unwrap(),
+            ["a/x.flac/track0001"]
+        );
+        assert!(db.get_song_by_path("b/y.flac/track0001").unwrap().is_some());
+        assert!(db.get_song_by_path("a/x.flac").unwrap().is_some());
+        assert_eq!(db.delete_local_range_tracks_under("").unwrap().len(), 1);
     }
 }

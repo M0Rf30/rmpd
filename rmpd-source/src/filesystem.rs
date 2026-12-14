@@ -110,14 +110,20 @@ impl MusicSource for FilesystemSource {
         .map_err(|e| SourceError::Protocol(format!("spawn_blocking panicked: {e}")))?
     }
 
-    /// Server-side search — delegates to `Database::search_songs`.
+    /// Server-side search: a case-insensitive "any tag contains" filter.
     async fn search(&self, query: &str) -> SourceResult<Vec<Song>> {
         let db_path = self.db_path.clone();
         let query = query.to_owned();
         tokio::task::spawn_blocking(move || {
             let db = Database::open(&db_path).map_err(|e| SourceError::Protocol(e.to_string()))?;
-            db.search_songs(&query)
-                .map_err(|e| SourceError::Protocol(e.to_string()))
+            db.find_songs_filter(&rmpd_core::filter::FilterExpression::Compare {
+                tag: "any".into(),
+                op: rmpd_core::filter::CompareOp::Contains,
+                value: query,
+                case_sensitive: false,
+                negated: false,
+            })
+            .map_err(|e| SourceError::Protocol(e.to_string()))
         })
         .await
         .map_err(|e| SourceError::Protocol(format!("spawn_blocking panicked: {e}")))?

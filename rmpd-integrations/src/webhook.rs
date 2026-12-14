@@ -324,6 +324,10 @@ impl Integration for Webhook {
         let this = *self;
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            // A redirect would forward the configured headers and the HMAC
+            // signature to whatever the endpoint points at, and turn a POST
+            // into a GET: a 3xx is a delivery failure.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("rmpd/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| {

@@ -586,9 +586,9 @@ fn test_add_source_song_directory_traversal() {
     assert_eq!(found.tag("title"), Some("Track 42"));
 }
 
-/// (b2) A synced source song is found by catalog search: full-text (`search`)
-/// and case-insensitive substring tag match. Proves the FTS index + tag table
-/// are populated for remote rows, so client `search`/`find` works.
+/// (b2) A synced source song is found by catalog search: exact (`find`)
+/// and case-insensitive substring tag match. Proves the tag table
+/// is populated for remote rows, so client `search`/`find` works.
 #[test]
 fn test_source_song_searchable_by_tag() {
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -606,11 +606,11 @@ fn test_source_song_searchable_by_tag() {
     ));
     db.add_source_song(&song, "subsonic:alarm-music").unwrap();
 
-    // Full-text search over indexed tags returns the remote song.
-    let fts = db.search_songs("Echoes").unwrap();
-    assert_eq!(fts.len(), 1, "FTS search should return the source song");
+    // Exact tag lookup returns the remote song.
+    let exact = db.find_songs("title", "Echoes").unwrap();
+    assert_eq!(exact.len(), 1, "find should return the source song");
     assert_eq!(
-        fts[0].path.as_str(),
+        exact[0].path.as_str(),
         "alarm-music/Pink Floyd/Meddle/echoes-1.flac"
     );
 
@@ -718,26 +718,20 @@ fn test_prune_empty_source_directories_scoped_to_mount() {
     assert!(db.list_directory("srv").unwrap().directories.is_empty());
 }
 
-/// Regression: deleting song rows fires the `songs_fts_delete` trigger, which
-/// must NOT corrupt the contentless FTS index. Before the `contentless_delete=1`
-/// fix, every `add_*` wrote an empty-string 'delete' tombstone and the trigger
-/// issued another, leaving the index malformed; the first row DELETE then raised
-/// "database disk image is malformed". This adds local + remote songs, deletes a
-/// subset by path and by source, and asserts `search_songs` returns exactly the
-/// survivors — and that a fresh insert is still searchable afterwards (proving
-/// the index stays writable, which the older source tests never exercised).
+/// Deleting song rows by path and by source leaves the survivors queryable and
+/// the table writable (regression for the retired FTS delete trigger, which
+/// used to corrupt the database on row deletes).
 #[test]
-fn test_search_after_delete_no_fts_corruption() {
+fn test_queries_after_delete() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let db_path = temp_dir
         .path()
-        .join("fts_regression.db")
+        .join("delete_regression.db")
         .to_string_lossy()
         .to_string();
     let db = rmpd_library::database::Database::open(&db_path).unwrap();
 
     // Two local songs (deleted by path) and two remote songs (deleted by source).
-    // Distinct single-token titles keep the FTS match unambiguous.
     db.add_song(&make_virtual_song("music/a/keepalpha.flac", "keepalpha"))
         .unwrap();
     db.add_song(&make_virtual_song("music/a/dropbeta.flac", "dropbeta"))
@@ -753,15 +747,10 @@ fn test_search_after_delete_no_fts_corruption() {
     )
     .unwrap();
 
-    // All four are searchable before any delete.
-    assert_eq!(db.search_songs("keepalpha").unwrap().len(), 1);
-    assert_eq!(db.search_songs("dropbeta").unwrap().len(), 1);
-    assert_eq!(db.search_songs("keepgamma").unwrap().len(), 1);
-    assert_eq!(db.search_songs("dropdelta").unwrap().len(), 1);
+    for title in ["keepalpha", "dropbeta", "keepgamma", "dropdelta"] {
+        assert_eq!(db.find_songs("title", title).unwrap().len(), 1, "{title}");
+    }
 
-    // Delete a subset: one local song by path, both remote songs by source. Each
-    // DELETE fires songs_fts_delete; under the old code the first of these threw
-    // "database disk image is malformed".
     db.delete_song_by_path("music/a/dropbeta.flac").unwrap();
     let cleared = db.clear_source("subsonic:srv").unwrap();
     assert_eq!(cleared, 2, "expected 2 remote songs cleared, got {cleared}");
@@ -771,44 +760,24 @@ fn test_search_after_delete_no_fts_corruption() {
         "only the kept local song remains"
     );
 
-    // Survivor still matches; deleted/cleared rows return nothing.
-    let survivors = db.search_songs("keepalpha").unwrap();
-    assert_eq!(
-        survivors.len(),
-        1,
-        "surviving local song must still be searchable"
-    );
+    let survivors = db.find_songs("title", "keepalpha").unwrap();
+    assert_eq!(survivors.len(), 1);
     assert_eq!(survivors[0].path.as_str(), "music/a/keepalpha.flac");
-    assert!(
-        db.search_songs("dropbeta").unwrap().is_empty(),
-        "deleted local song must not match"
-    );
-    assert!(
-        db.search_songs("keepgamma").unwrap().is_empty(),
-        "cleared remote song must not match"
-    );
-    assert!(
-        db.search_songs("dropdelta").unwrap().is_empty(),
-        "cleared remote song must not match"
-    );
+    for title in ["dropbeta", "keepgamma", "dropdelta"] {
+        assert!(db.find_songs("title", title).unwrap().is_empty(), "{title}");
+    }
 
-    // A fresh insert after the deletes must be searchable: proves the index is
-    // intact and still writable (not just that reads happen to filter rows).
     db.add_song(&make_virtual_song("music/a/newone.flac", "newepsilon"))
         .unwrap();
-    let added = db.search_songs("newepsilon").unwrap();
-    assert_eq!(added.len(), 1, "post-delete insert must be searchable");
+    let added = db.find_songs("title", "newepsilon").unwrap();
+    assert_eq!(added.len(), 1, "post-delete insert must be queryable");
     assert_eq!(added[0].path.as_str(), "music/a/newone.flac");
 }
 
-/// v3→v4 migration from a legacy on-disk DB: a `songs_fts` created WITHOUT
-/// `contentless_delete=1` must be transparently migrated on open. We hand-build
-/// a legacy DB with raw SQL (the public API can no longer produce the old
-/// definition), open it through `Database`, and assert the index was rebuilt
-/// from `song_tags` (search still works), the delete path is now safe (no
-/// "database disk image is malformed"), and re-opening is a no-op.
+/// A legacy on-disk DB carrying the retired `songs_fts` index (and its delete
+/// trigger) must lose both on open, keep its song rows, and stay deletable.
 #[test]
-fn test_fts_contentless_delete_migration_from_legacy_db() {
+fn test_legacy_fts_index_dropped_on_open() {
     use rusqlite::Connection;
 
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -818,10 +787,6 @@ fn test_fts_contentless_delete_migration_from_legacy_db() {
         .to_string_lossy()
         .to_string();
 
-    // Build a legacy-format DB: a `songs` table (with the v2→v3 `source` column
-    // already present, so only the FTS migration is under test), `song_tags`,
-    // and an OLD `songs_fts` declared `content=''` WITHOUT contentless_delete,
-    // populated for two songs the way the pre-fix code did.
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -846,64 +811,41 @@ fn test_fts_contentless_delete_migration_from_legacy_db() {
              CREATE VIRTUAL TABLE songs_fts USING fts5(
                  title, artist, album, album_artist, genre, composer, content=''
              );
+             CREATE TRIGGER songs_fts_delete AFTER DELETE ON songs BEGIN
+                 INSERT INTO songs_fts(songs_fts, rowid, title) VALUES ('delete', old.id, '');
+             END;
              INSERT INTO songs (id, path, directory_id, mtime) VALUES
                  (1, 'music/legacone.flac', 1, 0),
                  (2, 'music/legactwo.flac', 1, 0);
              INSERT INTO song_tags (song_id, tag, value) VALUES
                  (1, 'title', 'legacalpha'),
-                 (2, 'title', 'legacbeta');
-             INSERT INTO songs_fts (rowid, title, artist, album, album_artist, genre, composer) VALUES
-                 (1, 'legacalpha', '', '', '', '', ''),
-                 (2, 'legacbeta', '', '', '', '', '');",
+                 (2, 'title', 'legacbeta');",
         )
         .unwrap();
-        // Precondition: the legacy table genuinely lacks the option.
-        let legacy_sql: String = conn
+    }
+
+    let db = rmpd_library::database::Database::open(&db_path).unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let left: i64 = conn
             .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='songs_fts'",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'songs_fts%'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(
-            !legacy_sql.contains("contentless_delete"),
-            "precondition: legacy songs_fts must lack contentless_delete"
-        );
+        assert_eq!(left, 0, "FTS table and trigger must be gone after open");
     }
 
-    // Open through Database → migrate_schema runs the v3→v4 step.
-    let db = rmpd_library::database::Database::open(&db_path).unwrap();
-
-    // The index was rebuilt from song_tags: both legacy songs are searchable.
-    let alpha = db.search_songs("legacalpha").unwrap();
-    assert_eq!(
-        alpha.len(),
-        1,
-        "rebuilt index must return the first legacy song"
-    );
-    assert_eq!(alpha[0].path.as_str(), "music/legacone.flac");
-    assert_eq!(db.search_songs("legacbeta").unwrap().len(), 1);
-
-    // Delete one song: under the legacy table this would corrupt the index;
-    // after migration it succeeds and only the survivor remains searchable.
+    assert_eq!(db.find_songs("title", "legacalpha").unwrap().len(), 1);
     db.delete_song_by_path("music/legacone.flac").unwrap();
-    assert!(
-        db.search_songs("legacalpha").unwrap().is_empty(),
-        "deleted legacy song must not match after migration"
-    );
-    let beta = db.search_songs("legacbeta").unwrap();
-    assert_eq!(
-        beta.len(),
-        1,
-        "surviving legacy song must remain searchable"
-    );
-    assert_eq!(beta[0].path.as_str(), "music/legactwo.flac");
+    assert!(db.find_songs("title", "legacalpha").unwrap().is_empty());
+    assert_eq!(db.find_songs("title", "legacbeta").unwrap().len(), 1);
 
-    // Re-opening is idempotent: the guard now sees contentless_delete and the
-    // migration body is skipped, leaving data intact.
+    // Re-opening is a no-op.
     let db2 = rmpd_library::database::Database::open(&db_path).unwrap();
     assert_eq!(db2.count_songs().unwrap(), 1);
-    assert_eq!(db2.search_songs("legacbeta").unwrap().len(), 1);
 }
 
 /// LIB-01/SEC-13: `list_directory_recursive` must respect a `/` boundary and

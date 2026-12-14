@@ -14,7 +14,8 @@
     feature = "jellyfin",
     feature = "podcast",
     feature = "radio",
-    feature = "soulseek"
+    feature = "soulseek",
+    feature = "subsonic"
 ))]
 mod common;
 pub mod filesystem;
@@ -226,7 +227,15 @@ pub async fn sync_source(source: &dyn MusicSource, db_path: &str) -> Result<usiz
         let db = rmpd_library::Database::open(&db_path)
             .map_err(|e| SourceError::Protocol(format!("failed to open database: {e}")))?;
         db.with_transaction(|db| {
-            db.clear_source(&token)?;
+            let removed = db.clear_source(&token)?;
+            if songs.is_empty() && removed > 0 {
+                // An empty catalog over a populated one is a transient or
+                // broken server answer far more often than a deleted library;
+                // erroring rolls the transaction back and keeps the old rows.
+                return Err(rmpd_core::error::RmpdError::Library(format!(
+                    "source '{mount}' returned an empty catalog; keeping {removed} cached songs"
+                )));
+            }
             for song in &songs {
                 db.add_source_song(song, &token)?;
             }
@@ -422,6 +431,37 @@ mod tests {
             remaining, 1,
             "resync must remove rows dropped from the source"
         );
+    }
+
+    /// An empty `list_all` over a populated catalog must not wipe it.
+    #[tokio::test]
+    async fn sync_source_refuses_empty_catalog_over_populated_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let db_path = db_path.to_str().expect("utf8 path").to_owned();
+
+        let full = MockSource {
+            name: "mock",
+            songs: vec![make_song("mock/a/one.mp3"), make_song("mock/a/two.mp3")],
+        };
+        sync_source(&full, &db_path).await.expect("first sync");
+
+        let empty = MockSource {
+            name: "mock",
+            songs: Vec::new(),
+        };
+        assert!(sync_source(&empty, &db_path).await.is_err());
+
+        let db = rmpd_library::Database::open(&db_path).expect("reopen db");
+        assert_eq!(db.list_all_songs().expect("list").len(), 2);
+
+        // An empty catalog over an empty one is fine.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let db2 = dir2.path().join("t2.db");
+        let n = sync_source(&empty, db2.to_str().unwrap())
+            .await
+            .expect("empty sync");
+        assert_eq!(n, 0);
     }
 
     /// A resync whose virtual paths moved (e.g. a Subsonic `layout` change

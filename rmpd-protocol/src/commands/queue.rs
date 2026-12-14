@@ -11,86 +11,31 @@ use crate::response::ResponseBuilder;
 use crate::state::AppState;
 
 use super::utils::{
-    ACK_ERROR_ARG, ACK_ERROR_NO_EXIST, ACK_ERROR_PERMISSION, ACK_ERROR_PLAYER_SYNC,
-    ACK_ERROR_PLAYLIST_MAX, ACK_ERROR_SYS, add_at_checked, add_queue_item_metadata, apply_range,
-    internal_error, open_db,
+    ACK_ERROR_ARG, ACK_ERROR_NO_EXIST, ACK_ERROR_PERMISSION, ACK_ERROR_PLAYLIST_MAX, ACK_ERROR_SYS,
+    add_at_checked, add_queue_item_metadata, add_songs_at_position, apply_range, internal_error,
+    move_range_in_queue, number_too_large, open_db, require_current_position,
+    resolve_insert_position,
 };
-
-fn number_too_large(command: &str, n: u32) -> String {
-    ResponseBuilder::error(ACK_ERROR_ARG, 0, command, &format!("Number too large: {n}"))
-}
-
-/// Look up the position of the currently-playing/paused song, mirroring
-/// MPD's `RequireCurrentPosition` (PositionArg.cxx). Errors when nothing is
-/// current (e.g. an empty queue, or playback never started).
-async fn require_current_position(state: &AppState, command: &str) -> Result<u32, String> {
-    match state.status.read().await.current_song {
-        Some(pos) => Ok(pos.position),
-        None => Err(ResponseBuilder::error(
-            ACK_ERROR_PLAYER_SYNC,
-            0,
-            command,
-            "No current song",
-        )),
-    }
-}
-
-/// Resolve an `add`/`addid` POSITION argument (`+N`/`-N`/absolute) into an
-/// absolute queue index, mirroring MPD's `ParseInsertPosition`
-/// (PositionArg.cxx).
-async fn resolve_insert_position(
-    state: &AppState,
-    spec: crate::parser::InsertPosition,
-    command: &str,
-) -> Result<u32, String> {
-    use crate::parser::InsertPosition;
-
-    let queue_len = state.queue.read().await.len() as u32;
-    match spec {
-        InsertPosition::Absolute(n) => {
-            if n > queue_len {
-                return Err(number_too_large(command, n));
-            }
-            Ok(n)
-        }
-        InsertPosition::After(n) => {
-            let current = require_current_position(state, command).await?;
-            let max = queue_len - current - 1;
-            if n > max {
-                return Err(number_too_large(command, n));
-            }
-            Ok(current + 1 + n)
-        }
-        InsertPosition::Before(n) => {
-            let current = require_current_position(state, command).await?;
-            if n > current {
-                return Err(number_too_large(command, n));
-            }
-            Ok(current - n)
-        }
-    }
-}
 
 /// Resolve a `move`/`moveid` TO argument (`+N`/`-N`/absolute) into an
 /// absolute queue index, mirroring MPD's `ParseMoveDestination`
 /// (PositionArg.cxx). `range` is the half-open `[start, end)` source range
-/// being moved; it must already be non-empty and within `[0, queue_len]`.
+/// being moved; it must already be non-empty and within the queue.
 async fn resolve_move_destination(
     state: &AppState,
     to: crate::parser::InsertPosition,
     range: (u32, u32),
-    queue_len: u32,
     command: &str,
 ) -> Result<u32, String> {
     use crate::parser::InsertPosition;
 
     let (start, end) = range;
-    let count = i64::from(end - start);
+    let count = end - start;
 
     let n = match to {
         InsertPosition::Absolute(n) => {
-            let max = i64::from(queue_len) - count;
-            if i64::from(n) > max {
+            let queue_len = state.queue.read().await.len() as u32;
+            if n > queue_len.saturating_sub(count) {
                 return Err(number_too_large(command, n));
             }
             return Ok(n);
@@ -98,8 +43,8 @@ async fn resolve_move_destination(
         InsertPosition::After(n) | InsertPosition::Before(n) => n,
     };
 
-    let mut current = i64::from(require_current_position(state, command).await?);
-    if current >= i64::from(start) && current < i64::from(end) {
+    let (mut current, queue_len) = require_current_position(state, command).await?;
+    if (start..end).contains(&current) {
         return Err(ResponseBuilder::error(
             ACK_ERROR_ARG,
             0,
@@ -107,60 +52,23 @@ async fn resolve_move_destination(
             "Cannot move current song relative to itself",
         ));
     }
-    if current >= i64::from(end) {
+    if current >= end {
         current -= count;
     }
-    let max = i64::from(queue_len) - current - count;
-    if i64::from(n) > max {
-        return Err(number_too_large(command, n));
-    }
-    let resolved = if matches!(to, InsertPosition::After(_)) {
-        current + 1 + i64::from(n)
-    } else {
-        current - i64::from(n)
-    };
-    if resolved < 0 {
-        return Err(ResponseBuilder::error(
-            ACK_ERROR_ARG,
-            0,
-            command,
-            "Bad song index",
-        ));
-    }
-    Ok(resolved as u32)
-}
-/// Move the half-open range `[start, end)` to destination `to` (already
-/// resolved, absolute, and bounds-checked against `queue_len - (end -
-/// start)`) by repeatedly moving individual items — mirrors MPD's
-/// `Queue::MoveRange`. `to` is the range's final absolute start position
-/// in the *resulting* queue (i.e. the moved block ends up occupying
-/// `[to, to + range_size)`), not an index into the post-removal array.
-/// Returns `false` if a move failed (shouldn't happen for validated inputs).
-fn move_range_in_queue(queue: &mut rmpd_core::queue::Queue, start: u32, end: u32, to: u32) -> bool {
-    let range_size = end - start;
-    if to <= start {
-        // Each move removes the item now sitting at `start + i` (the next
-        // not-yet-moved member of the range — items already moved out no
-        // longer occupy `start`) and reinserts it at `to + i`.
-        for i in 0..range_size {
-            if !queue.move_item(start + i, to + i) {
-                return false;
-            }
+    // `current` is now an index into the queue without the moved range, so
+    // `current <= queue_len - count - 1`.
+    if matches!(to, InsertPosition::After(_)) {
+        let max = queue_len - count - current - 1;
+        if n > max {
+            return Err(number_too_large(command, n));
         }
+        Ok(current + 1 + n)
     } else {
-        // Moving forward: repeatedly pop the item still at `start` (every
-        // prior pop shifts the next range member down into `start`) and
-        // reinsert it at the block's final last slot, `to + range_size -
-        // 1`; later reinsertions push earlier ones back to keep the whole
-        // block landing at `[to, to + range_size)` in order.
-        let target = to + range_size - 1;
-        for _ in 0..range_size {
-            if !queue.move_item(start, target) {
-                return false;
-            }
+        if n > current {
+            return Err(number_too_large(command, n));
         }
+        Ok(current - n)
     }
-    true
 }
 
 /// Result of resolving `add`'s URI: a single song, or every song under a
@@ -189,6 +97,17 @@ fn resolve_live_add(
     let files = live
         .files_under(uri)
         .map_err(|e| super::database::directory_lookup_ack("add", &e))?;
+    // Reject before reading any tags: probing thousands of files only to hit
+    // the queue cap afterwards is wasted I/O.
+    let queued = state.queue.blocking_read().len();
+    if queued + files.len() > state.max_playlist_length as usize {
+        return Err(ResponseBuilder::error(
+            ACK_ERROR_PLAYLIST_MAX,
+            0,
+            "add",
+            "playlist is at the max size",
+        ));
+    }
     let mut songs: Vec<rmpd_core::song::Song> = live.songs(&files).into_iter().flatten().collect();
     if uri.is_empty() {
         let db = open_db(state, "add")?;
@@ -273,7 +192,10 @@ pub async fn handle_add_command(
     uri: &str,
     position: Option<crate::parser::InsertPosition>,
 ) -> String {
-    debug!("add command received with URI: [{}]", uri);
+    debug!(
+        "add command received with URI: [{}]",
+        rmpd_core::path::redact_uri(uri)
+    );
     let position = match position {
         Some(spec) => match resolve_insert_position(state, spec, "add").await {
             Ok(pos) => Some(pos),
@@ -374,35 +296,13 @@ pub async fn handle_add_command(
             Err(resp) => resp,
         },
         AddOutcome::Directory(songs) => {
-            let mut queue = state.queue.write().await;
-            let old_size = queue.len() as u32;
-            if old_size >= state.max_playlist_length
-                || old_size as usize + songs.len() > state.max_playlist_length as usize
-            {
-                return ResponseBuilder::error(
-                    ACK_ERROR_PLAYLIST_MAX,
-                    0,
-                    "add",
-                    "playlist is at the max size",
-                );
+            // Appends, then moves the block to POSITION only when it was
+            // requested and lands before where it was appended; the cap and
+            // the move happen under the same queue lock.
+            match add_songs_at_position(state, songs, position, "add").await {
+                Ok(()) => ResponseBuilder::new().ok(),
+                Err(resp) => resp,
             }
-            for song in songs {
-                queue.add(song);
-            }
-            let new_size = queue.len() as u32;
-            // Mirror MPD: move the appended block to POSITION only when it
-            // was requested and lands before where it was appended; a
-            // failed move is ignored (best-effort, matches handle_add's
-            // `catch (...) { /* ignore */ }`).
-            if let Some(pos) = position
-                && pos < old_size
-                && new_size > old_size
-            {
-                move_range_in_queue(&mut queue, old_size, new_size, pos);
-            }
-            drop(queue);
-            helpers::update_playlist_version(state).await;
-            ResponseBuilder::new().ok()
         }
     }
 }
@@ -441,10 +341,7 @@ pub async fn handle_delete_command(
         // Empty range: no-op
         return ResponseBuilder::new().ok();
     }
-    // Delete from highest to lowest to avoid position shifts
-    for pos in (start..end).rev() {
-        queue.delete(pos);
-    }
+    queue.delete_range(start, end);
     drop(queue);
     helpers::update_playlist_version(state).await;
     // If the playing song was among them, carry on with what took its place.
@@ -457,7 +354,10 @@ pub async fn handle_addid_command(
     uri: &str,
     position: Option<crate::parser::InsertPosition>,
 ) -> String {
-    debug!("addid command received with URI: [{}]", uri);
+    debug!(
+        "addid command received with URI: [{}]",
+        rmpd_core::path::redact_uri(uri)
+    );
     let position = match position {
         Some(spec) => match resolve_insert_position(state, spec, "addid").await {
             Ok(pos) => Some(pos),
@@ -575,24 +475,17 @@ pub async fn handle_moveid_command(
     id: u32,
     to: crate::parser::InsertPosition,
 ) -> String {
-    let (queue_len, position) = {
-        let queue = state.queue.read().await;
-        let queue_len = queue.len() as u32;
-        match queue.get_by_id(id) {
-            Some(item) => (queue_len, item.position),
-            None => {
-                return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "moveid", "No such song");
-            }
+    let position = match state.queue.read().await.get_by_id(id) {
+        Some(item) => item.position,
+        None => {
+            return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "moveid", "No such song");
         }
     };
 
-    let to =
-        match resolve_move_destination(state, to, (position, position + 1), queue_len, "moveid")
-            .await
-        {
-            Ok(pos) => pos,
-            Err(resp) => return resp,
-        };
+    let to = match resolve_move_destination(state, to, (position, position + 1), "moveid").await {
+        Ok(pos) => pos,
+        Err(resp) => return resp,
+    };
 
     if state.queue.write().await.move_by_id(id, to) {
         helpers::update_playlist_version(state).await;
@@ -632,7 +525,7 @@ pub async fn handle_move_command(
         return ResponseBuilder::error(ACK_ERROR_ARG, 0, "move", "Bad song index");
     }
 
-    let to = match resolve_move_destination(state, to, (start, end), queue_len, "move").await {
+    let to = match resolve_move_destination(state, to, (start, end), "move").await {
         Ok(pos) => pos,
         Err(resp) => return resp,
     };

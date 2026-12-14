@@ -422,9 +422,12 @@ impl FilterExpression {
                     // non-empty path (i.e. every real song).
                     ("path != ''".to_string(), Vec::new())
                 } else {
+                    // Byte-wise range scan over `value/` .. `value0` ('0' is
+                    // '/' + 1): case-exact (SQLite `LIKE` folds ASCII case, so
+                    // `Rock` would also match `rock/…`) and index-friendly.
                     (
-                        "(path = ? OR path LIKE ? ESCAPE '\\')".to_string(),
-                        vec![value.clone(), format!("{}/%", escape_like_value(value))],
+                        "(path = ? OR (path >= ? AND path < ?))".to_string(),
+                        vec![value.clone(), format!("{value}/"), format!("{value}0")],
                     )
                 }
             }
@@ -590,11 +593,14 @@ fn compare_sql(
         ),
         CompareOp::Regex => {
             // No per-row case-sensitivity flag on the custom `regexp()`
-            // SQLite function, so fold case via an inline regex flag instead.
+            // SQLite function, so fold case via a scoped inline flag group.
+            // The parser has already checked `value` is a complete, valid
+            // regex on its own, so wrapping it in `(?i:…)` cannot be escaped
+            // or unbalanced by the client.
             let pattern = if case_sensitive {
                 value.to_string()
             } else {
-                format!("(?i){value}")
+                format!("(?i:{value})")
             };
             (format!("{column} REGEXP ?"), vec![pattern])
         }
@@ -924,6 +930,10 @@ impl<'a> Parser<'a> {
     fn parse_compare_tail(&mut self, tag: &str, fold_case: bool) -> Result<FilterExpression> {
         let (op, case_sensitive_override, negated) = self.parse_string_operator()?;
         let value = self.expect_quoted()?;
+        if op == CompareOp::Regex {
+            regex::Regex::new(&value)
+                .map_err(|e| RmpdError::ParseError(format!("Invalid regular expression: {e}")))?;
+        }
         Ok(FilterExpression::Compare {
             tag: tag.to_string(),
             op,
@@ -1006,6 +1016,21 @@ mod tests {
         assert!(sql.contains("REGEXP"), "SQL should contain REGEXP: {sql}");
         assert!(!sql.contains("LIKE"), "SQL must not contain LIKE: {sql}");
         assert_eq!(params, vec!["artist", "Radio.*"]);
+    }
+
+    #[test]
+    fn test_invalid_regex_is_a_parse_error() {
+        assert!(FilterExpression::parse("(title =~ '(')", false).is_err());
+        assert!(FilterExpression::parse("(title !~ '[a-')", true).is_err());
+        // A value that only becomes valid once wrapped must still be rejected.
+        assert!(FilterExpression::parse("(title =~ 'a)|(b')", true).is_err());
+    }
+
+    #[test]
+    fn test_case_insensitive_regex_scopes_the_fold_flag() {
+        let expr = parse("(title =~ 'a|b')", true);
+        let (_, params) = expr.to_sql();
+        assert_eq!(params, vec!["title", "(?i:a|b)"]);
     }
 
     #[test]
@@ -1146,8 +1171,8 @@ mod tests {
     fn test_base_filter() {
         let expr = parse("(base 'Music/Rock')", false);
         let (sql, params) = expr.to_sql();
-        assert_eq!(sql, "(path = ? OR path LIKE ? ESCAPE '\\')");
-        assert_eq!(params, vec!["Music/Rock", "Music/Rock/%"]);
+        assert_eq!(sql, "(path = ? OR (path >= ? AND path < ?))");
+        assert_eq!(params, vec!["Music/Rock", "Music/Rock/", "Music/Rock0"]);
     }
 
     #[test]
