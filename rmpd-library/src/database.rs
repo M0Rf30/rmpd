@@ -1032,7 +1032,7 @@ impl Database {
     }
 
     /// List unique values for any tag, with MPD-style fallback (see
-    /// [`Self::tag_value_rows_sql`]). Sorted bytewise (MPD keeps these in a
+    /// `tag_value_rows_sql`). Sorted bytewise (MPD keeps these in a
     /// `std::map<std::string>`), the empty value first.
     pub fn list_tag_values(&self, tag: &str) -> Result<Vec<String>> {
         let tag_lower = tag.to_lowercase();
