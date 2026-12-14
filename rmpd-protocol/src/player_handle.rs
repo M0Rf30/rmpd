@@ -277,12 +277,36 @@ impl PlayerHandle for ServerPlayerHandle {
 
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<BrowseEntry>, PluginError> {
+            let mut out = Vec::new();
+            // Filesystem mode: local directories are read from disk. The root
+            // goes on to the database too, for the source mounts.
+            if let Some(live) = state.live_for(&path) {
+                let listing = live
+                    .list_directory(&path)
+                    .map_err(|e| PluginError::Runtime(e.to_string()))?;
+                for dir in listing.directories {
+                    out.push(BrowseEntry {
+                        kind: BrowseKind::Directory,
+                        name: last_segment(&dir.uri),
+                        uri: dir.uri,
+                    });
+                }
+                for file in listing.files {
+                    out.push(BrowseEntry {
+                        kind: BrowseKind::Track,
+                        name: last_segment(&file.uri),
+                        uri: file.uri,
+                    });
+                }
+                if !path.is_empty() {
+                    return Ok(out);
+                }
+            }
             let db =
                 open_db(&state, "browse").map_err(|e| PluginError::Runtime(e.trim().to_owned()))?;
             let listing = db
                 .list_directory(&path)
                 .map_err(|e| PluginError::Runtime(e.to_string()))?;
-            let mut out = Vec::new();
             for (dir, _mtime) in &listing.directories {
                 let dir = display_path(dir, music_dir.as_deref());
                 out.push(BrowseEntry {

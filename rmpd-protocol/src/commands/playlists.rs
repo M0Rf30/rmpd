@@ -619,12 +619,10 @@ pub async fn handle_load_command(
             paths = paths[start..end].to_vec();
         }
 
-        // Look up songs from DB; fall back to stub Song if not found
+        // Look up songs (from the DB, or from disk in filesystem mode); fall
+        // back to stub Song if not found
         let db = open_db(&state_clone, "load")?;
-        let found: Vec<Option<rmpd_core::song::Song>> = paths
-            .iter()
-            .map(|path| db.get_song_by_path(path).ok().flatten())
-            .collect();
+        let found = state_clone.lookup_songs(Some(&db), &paths);
         let missing: Vec<String> = paths
             .iter()
             .zip(&found)
@@ -1055,12 +1053,15 @@ pub async fn handle_listplaylistinfo_command(
 
         let on_demand =
             handle.block_on(lookup_on_demand_entries(&state.sources, &paths[start..end]));
+        // Filesystem mode: local entries are read from disk (`None` for every
+        // other path, which the database lookup below answers).
+        let live = state.lookup_songs(None, &paths[start..end]);
         let mut resp = ResponseBuilder::new();
         for (i, path) in paths.iter().enumerate().take(end).skip(start) {
             // On-demand source entries are never in the database: use what
             // the source's `lookup` returned (absent on failure -> falls
             // through to the #EXTINF / bare `file:` fallbacks below).
-            if let Some(song) = on_demand.get(path.as_str()) {
+            if let Some(song) = on_demand.get(path.as_str()).or(live[i - start].as_ref()) {
                 resp.song(song, None, None, None);
                 continue;
             }
@@ -1176,32 +1177,47 @@ pub async fn handle_playlistadd_command(
             Err(e) => return e,
         };
 
-        // Look up songs matching the URI in the database (song or directory prefix)
-        let songs = if let Some(songs) = on_demand_songs {
-            songs
+        let no_such_directory =
+            || ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "playlistadd", "No such directory");
+        // Collect new paths to insert/append (matching MPD behavior)
+        let new_paths: Vec<String> = if let Some(songs) = on_demand_songs {
+            songs.iter().map(|s| s.path.to_string()).collect()
         } else if crate::helpers::is_stream_uri(&uri) {
             // A network stream (radio) is not in the database: store the URL
             // itself, as `add` queues it.
-            vec![crate::helpers::create_stream_song(&uri)]
-        } else {
-            match db.find_songs_by_prefix(&uri) {
-                Ok(s) if !s.is_empty() => s,
-                Ok(_) => {
-                    return ResponseBuilder::error(
-                        ACK_ERROR_NO_EXIST,
-                        0,
-                        "playlistadd",
-                        "No such directory",
-                    );
+            vec![crate::helpers::create_stream_song(&uri).path.to_string()]
+        } else if let Some(live) = state.live_for(&uri) {
+            // Filesystem mode: the file, or every file below the directory
+            // (the root also takes the remote catalog, as from the database).
+            // Only paths are stored, so no file is read.
+            let mut found = if live.file(&uri).is_some() {
+                vec![uri.clone()]
+            } else {
+                match live.files_under(&uri) {
+                    Ok(files) => files,
+                    Err(e) => return super::database::directory_lookup_ack("playlistadd", &e),
                 }
+            };
+            if uri.is_empty() {
+                match db.find_songs_by_prefix("") {
+                    Ok(songs) => found.extend(songs.iter().map(|s| s.path.to_string())),
+                    Err(e) => return sys_error("playlistadd", e),
+                }
+            }
+            if found.is_empty() {
+                return no_such_directory();
+            }
+            found
+        } else {
+            // Song or directory prefix in the database.
+            match db.find_songs_by_prefix(&uri) {
+                Ok(s) if !s.is_empty() => s.iter().map(|s| s.path.to_string()).collect(),
+                Ok(_) => return no_such_directory(),
                 Err(e) => {
                     return sys_error("playlistadd", e);
                 }
             }
         };
-
-        // Collect new paths to insert/append (matching MPD behavior)
-        let new_paths: Vec<String> = songs.iter().map(|s| s.path.to_string()).collect();
         if let Some(pos) = position {
             let pos = pos as usize;
             for (i, p) in new_paths.into_iter().enumerate() {
@@ -1625,19 +1641,17 @@ pub async fn handle_playlistlength_command(state: &AppState, name: &str) -> Stri
             Err(e) => return e,
         };
 
-        let mut total_duration = 0.0_f64;
-        let mut count = 0usize;
-        for path in &paths {
-            if let Ok(Some(song)) = db.get_song_by_path(path) {
-                total_duration += song.duration.map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                count += 1;
-            } else {
-                count += 1; // count even if not in DB
-            }
-        }
+        // Every entry counts, known or not; only known songs add playtime.
+        let total_duration: f64 = state
+            .lookup_songs(Some(&db), &paths)
+            .iter()
+            .flatten()
+            .filter_map(|song| song.duration)
+            .map(|d| d.as_secs_f64())
+            .sum();
 
         let mut resp = ResponseBuilder::new();
-        resp.field("songs", count.to_string());
+        resp.field("songs", paths.len().to_string());
         resp.field("playtime", round_playtime_secs(total_duration));
         resp.ok()
     })

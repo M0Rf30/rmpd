@@ -147,6 +147,17 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
         config.playlist.embedded_cue_as_directory,
         config.database.hide_playlist_targets,
     );
+    state.set_database_mode(config.database.mode);
+    if state.live_library.is_some() {
+        info!("serving {music_dir} live from the filesystem (database mode \"filesystem\")");
+        // Rows from an earlier scan would answer find/search with files that
+        // may be gone; local files are now read from disk only.
+        match rmpd_library::Database::open(&db_path).and_then(|db| db.clear_local_library()) {
+            Ok(0) => {}
+            Ok(n) => info!("removed {n} scanned local songs from the database"),
+            Err(e) => warn!("cannot remove scanned local songs from the database: {e}"),
+        }
+    }
     // Before the first scan/playback: every probe shares this scan limit.
     if !playcore::format::configure_probe(config.general.max_probe_depth) {
         tracing::warn!(
@@ -337,7 +348,7 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
     let music_dir_exists = std::path::Path::new(&music_dir).is_dir();
 
     // Trigger an initial library scan on startup when auto-update is enabled.
-    if config.database.auto_update {
+    if config.database.auto_update && state.live_library.is_none() {
         if music_dir_exists {
             info!("auto-update enabled: scanning music directory");
             state.spawn_library_update(false).await;
@@ -393,24 +404,25 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
     // Start the filesystem watcher so the database stays in sync with on-disk
     // changes. Kept alive (`_watcher`) for the lifetime of the server; dropping
     // it would stop watching.
-    let _watcher = if config.database.filesystem_watch && music_dir_exists {
-        match start_filesystem_watch(
-            &state,
-            &db_path,
-            &music_dir,
-            config.database.auto_update_depth,
-        )
-        .await
-        {
-            Ok(w) => Some(w),
-            Err(e) => {
-                warn!("filesystem watch disabled: {}", e);
-                None
+    let _watcher =
+        if config.database.filesystem_watch && music_dir_exists && state.live_library.is_none() {
+            match start_filesystem_watch(
+                &state,
+                &db_path,
+                &music_dir,
+                config.database.auto_update_depth,
+            )
+            .await
+            {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    warn!("filesystem watch disabled: {}", e);
+                    None
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     // Track volume moved outside rmpd (hardware mixers) for `idle mixer`.
     state.spawn_mixer_watch();
@@ -680,8 +692,9 @@ fn resume_target(saved: Option<PlayerState>, restore_paused: bool) -> Option<Pla
     }
 }
 
-/// Rebuild the queue from the saved entries. Entries are looked up in the
-/// database; stream URIs, which never are, are rebuilt as stream songs.
+/// Rebuild the queue from the saved entries. Entries are looked up with
+/// `AppState::lookup_songs` (the database, or the disk for local files in
+/// filesystem mode); stream URIs, which never are, are rebuilt as stream songs.
 /// Returns the saved current position shifted left for every skipped entry.
 async fn restore_queue(
     state: &AppState,
@@ -709,14 +722,12 @@ async fn restore_queue(
         }
     };
 
+    let found = state.lookup_songs(db.as_ref(), &saved_state.playlist_paths);
     let mut queue = state.queue.write().await;
     let mut missing = 0usize;
 
-    for (orig_idx, path) in saved_state.playlist_paths.iter().enumerate() {
-        let song = db
-            .as_ref()
-            .and_then(|db| db.get_song_by_path(path).ok().flatten())
-            .or_else(|| rmpd_core::path::is_uri(path).then(|| stream_song(path)));
+    for (orig_idx, (path, song)) in saved_state.playlist_paths.iter().zip(found).enumerate() {
+        let song = song.or_else(|| rmpd_core::path::is_uri(path).then(|| stream_song(path)));
         let Some(song) = song else {
             missing += 1;
             // A missing song shifts every later song left; shift the

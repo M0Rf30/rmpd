@@ -129,6 +129,36 @@ pub(crate) fn is_mpdignore_excluded(patterns: &[IgnorePattern], name: &str) -> b
     patterns.iter().any(|p| glob_match(p, name))
 }
 
+/// Whether a symlink at `path` should be followed, applying the split
+/// inside/outside policy (mpd `src/db/update/Config.cxx`): a target that
+/// resolves inside `music_dir` obeys `follow_inside`, one that resolves
+/// outside obeys `follow_outside`. Only meaningful when `path` is actually a
+/// symlink; callers check that first.
+pub(crate) fn follow_symlink(
+    music_dir: Option<&Path>,
+    path: &Path,
+    follow_inside: bool,
+    follow_outside: bool,
+) -> bool {
+    if follow_inside == follow_outside {
+        return follow_inside;
+    }
+    let Some(music_dir) = music_dir else {
+        return follow_outside;
+    };
+    let Ok(target) = fs::canonicalize(path) else {
+        // Dangling symlink: target can't be resolved, so it can't be
+        // "inside" music_directory either.
+        return follow_outside;
+    };
+    let inside = fs::canonicalize(music_dir).is_ok_and(|root| target.starts_with(root));
+    if inside {
+        follow_inside
+    } else {
+        follow_outside
+    }
+}
+
 impl Scanner {
     /// `follow_symlinks` sets both the inside- and outside-`music_directory`
     /// policies to the same value. Use `with_symlink_policy` to set them
@@ -382,27 +412,12 @@ impl Scanner {
     /// one that resolves outside obeys `follow_outside_symlinks`. Only
     /// meaningful when `path` is actually a symlink; callers check that first.
     fn should_follow_symlink(&self, path: &Path) -> bool {
-        if self.follow_inside_symlinks && self.follow_outside_symlinks {
-            return true;
-        }
-        if !self.follow_inside_symlinks && !self.follow_outside_symlinks {
-            return false;
-        }
-        let Some(music_dir) = &self.music_directory else {
-            return self.follow_outside_symlinks;
-        };
-        let Ok(target) = fs::canonicalize(path) else {
-            // Dangling symlink: target can't be resolved, so it can't be
-            // "inside" music_directory either.
-            return self.follow_outside_symlinks;
-        };
-        let inside =
-            fs::canonicalize(music_dir.as_std_path()).is_ok_and(|root| target.starts_with(root));
-        if inside {
-            self.follow_inside_symlinks
-        } else {
-            self.follow_outside_symlinks
-        }
+        follow_symlink(
+            self.music_directory.as_deref().map(|d| d.as_std_path()),
+            path,
+            self.follow_inside_symlinks,
+            self.follow_outside_symlinks,
+        )
     }
 
     /// Whether `path` is excluded because it's a symlink the effective

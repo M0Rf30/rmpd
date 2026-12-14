@@ -98,6 +98,8 @@ pub fn map_err(e: SubsonicError) -> SourceError {
         SubsonicError::Url(e) => SourceError::Protocol(e.to_string()),
         SubsonicError::Parse(msg) => SourceError::Protocol(msg),
         SubsonicError::Other(msg) => SourceError::Protocol(msg),
+        // `Error` is `#[non_exhaustive]`: variants added upstream are protocol errors.
+        e => SourceError::Protocol(e.to_string()),
     }
 }
 
@@ -808,7 +810,7 @@ impl MusicSource for SubsonicSource {
     /// With `layout = "folders"` the catalog is instead the server's directory
     /// tree, walked through `getIndexes` + `getMusicDirectory`.
     async fn list_all(&self) -> SourceResult<Vec<Song>> {
-        use opensubsonic::AlbumListType;
+        use opensubsonic::{AlbumListOptions, AlbumListType};
 
         if self.layout == Layout::Folders {
             return self.list_folders().await;
@@ -827,12 +829,7 @@ impl MusicSource for SubsonicSource {
                 .client
                 .get_album_list2(
                     AlbumListType::AlphabeticalByName,
-                    Some(PAGE),
-                    Some(offset),
-                    None,
-                    None,
-                    None,
-                    None,
+                    &AlbumListOptions::new().size(PAGE).offset(offset),
                 )
                 .await
                 .map_err(map_err)?;
@@ -882,7 +879,7 @@ impl MusicSource for SubsonicSource {
     async fn search(&self, query: &str) -> SourceResult<Vec<Song>> {
         let results = self
             .client
-            .search3(query, None, None, None, None, Some(100), None, None)
+            .search3(query, &opensubsonic::Search3Options::new().song_count(100))
             .await
             .map_err(map_err)?;
 
@@ -894,12 +891,15 @@ impl MusicSource for SubsonicSource {
     /// `song_id` is the raw Subsonic id extracted from the virtual path's
     /// trailing segment by `SourceRegistry::resolve_stream_uri`.
     async fn resolve_stream_uri(&self, song_id: &str) -> SourceResult<String> {
+        let mut options = opensubsonic::StreamOptions::new();
+        if let Some(bitrate) = self.max_bitrate {
+            options = options.max_bit_rate(bitrate as i32);
+        }
+        if let Some(format) = &self.format {
+            options = options.format(format.as_str());
+        }
         self.client
-            .stream_url(
-                song_id,
-                self.max_bitrate.map(|b| b as i32),
-                self.format.as_deref(),
-            )
+            .stream_url(song_id, &options)
             .map(|u| u.to_string())
             .map_err(map_err)
     }
