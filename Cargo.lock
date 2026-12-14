@@ -2888,6 +2888,7 @@ dependencies = [
  "rmpd-stream",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "tracing-journald",
  "tracing-subscriber",

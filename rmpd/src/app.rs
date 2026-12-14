@@ -1219,6 +1219,11 @@ mod device_loss_tests {
         let listed = names(&["Speakers"]);
         assert_eq!(lost_device(None, Some("Speakers"), &listed), None);
     }
+}
+
+#[cfg(test)]
+mod http_api_warning_tests {
+    use super::unprotected_http_apis;
 
     #[test]
     fn http_api_without_token_is_flagged_only_when_mpd_has_a_password() {
