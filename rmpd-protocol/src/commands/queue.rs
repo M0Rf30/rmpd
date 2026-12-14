@@ -171,6 +171,32 @@ pub(super) enum AddOutcome {
     Directory(Vec<rmpd_core::song::Song>),
 }
 
+/// Resolve `add`'s local `uri` in filesystem mode: a file is read now; a
+/// directory adds every file below it, read in parallel, in tree order (files
+/// that cannot be read are skipped). The root also adds the remote catalog,
+/// as `add /` does from the database.
+fn resolve_live_add(
+    state: &AppState,
+    live: &rmpd_library::LiveLibrary,
+    uri: &str,
+) -> Result<AddOutcome, String> {
+    let sys = |e: rmpd_core::error::RmpdError| {
+        ResponseBuilder::error(ACK_ERROR_SYS, 0, "add", &e.to_string())
+    };
+    if let Some(song) = live.song(uri).map_err(sys)? {
+        return Ok(AddOutcome::Song(song));
+    }
+    let files = live
+        .files_under(uri)
+        .map_err(|e| super::database::directory_lookup_ack("add", &e))?;
+    let mut songs: Vec<rmpd_core::song::Song> = live.songs(&files).into_iter().flatten().collect();
+    if uri.is_empty() {
+        let db = open_db(state, "add")?;
+        songs.extend(db.list_directory_recursive("").map_err(sys)?);
+    }
+    Ok(AddOutcome::Directory(songs))
+}
+
 /// Resolve `uri` under an [`rmpd_source::SyncPolicy::OnDemand`] source mount.
 ///
 /// Returns `None` when no on-demand source owns the URI (caller falls back
@@ -293,6 +319,9 @@ pub async fn handle_add_command(
         res
     } else {
         match tokio::task::spawn_blocking(move || {
+            if let Some(live) = state_clone.live_for(&uri_owned) {
+                return resolve_live_add(&state_clone, live, &uri_owned);
+            }
             let db = open_db(&state_clone, "add")?;
             match db.get_song_by_path(&uri_owned) {
                 Ok(Some(s)) => Ok(AddOutcome::Song(s)),
@@ -484,8 +513,11 @@ pub async fn handle_addid_command(
     let uri_owned = uri.to_string();
     let song_result: Result<rmpd_core::song::Song, String> =
         match tokio::task::spawn_blocking(move || {
-            let db = open_db(&state_clone, "addid")?;
-            match db.get_song_by_path(&uri_owned) {
+            let found = match state_clone.live_for(&uri_owned) {
+                Some(live) => live.song(&uri_owned),
+                None => open_db(&state_clone, "addid")?.get_song_by_path(&uri_owned),
+            };
+            match found {
                 Ok(Some(s)) => Ok(s),
                 Ok(None) => Err(ResponseBuilder::error(
                     ACK_ERROR_NO_EXIST,

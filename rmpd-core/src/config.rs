@@ -432,8 +432,24 @@ pub fn unknown_setting_messages(
         .collect()
 }
 
+/// Where local files in `music_directory` are served from.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseMode {
+    /// Scan `music_directory` into the database and serve it from there.
+    #[default]
+    Scan,
+    /// Read `music_directory` live: directories are listed from disk and tags
+    /// are read when a song is queued, with no scan and no watcher. `find`,
+    /// `search` and `list` see no local files. Music sources still use the
+    /// database.
+    Filesystem,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct DatabaseConfig {
+    #[serde(default)]
+    pub mode: DatabaseMode,
     #[serde(default = "default_true")]
     pub auto_update: bool,
     #[serde(default = "default_true")]
@@ -456,6 +472,7 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
+            mode: DatabaseMode::Scan,
             auto_update: true,
             filesystem_watch: true,
             auto_update_depth: None,
@@ -940,6 +957,7 @@ const AUDIO_KEYS: &[&str] = &[
 ];
 
 const DATABASE_KEYS: &[&str] = &[
+    "mode",
     "auto_update",
     "filesystem_watch",
     "auto_update_depth",

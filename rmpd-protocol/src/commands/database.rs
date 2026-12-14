@@ -38,7 +38,7 @@ fn strip_music_dir_prefix<'a>(path: &'a str, music_dir: Option<&str>) -> &'a str
 /// "not found". `rmpd_library::Database::list_directory`/`walk_recursive`
 /// only ever produce the literal `"No such directory"` message for the
 /// former; any other message is the latter.
-fn directory_lookup_ack(command: &str, err: &rmpd_core::error::RmpdError) -> String {
+pub(super) fn directory_lookup_ack(command: &str, err: &rmpd_core::error::RmpdError) -> String {
     let msg = err.to_string();
     let msg = msg.strip_prefix("Library error: ").unwrap_or(&msg);
     if msg == "No such directory" {
@@ -46,6 +46,92 @@ fn directory_lookup_ack(command: &str, err: &rmpd_core::error::RmpdError) -> Str
     } else {
         ResponseBuilder::error(ACK_ERROR_SYS, 0, command, msg)
     }
+}
+
+/// `key: uri` plus `Last-Modified` for each entry of a live listing.
+fn live_entries(resp: &mut ResponseBuilder, key: &str, entries: &[rmpd_library::LiveEntry]) {
+    for entry in entries {
+        resp.field(key, &entry.uri);
+        if entry.mtime > 0 {
+            resp.field("Last-Modified", format_iso8601_timestamp(entry.mtime));
+        }
+    }
+}
+
+/// `listall`/`listallinfo` lines for every entry under live directory `uri`
+/// (`file`/`directory`, plus `Last-Modified` when `info`).
+fn live_walk(
+    resp: &mut ResponseBuilder,
+    live: &rmpd_library::LiveLibrary,
+    uri: &str,
+    info: bool,
+) -> rmpd_core::error::Result<()> {
+    live.walk(uri, &mut |entry| {
+        let (key, entry) = match entry {
+            rmpd_library::LiveWalkEntry::File(e) => ("file", e),
+            rmpd_library::LiveWalkEntry::Directory(e) => ("directory", e),
+        };
+        if info {
+            live_entries(resp, key, std::slice::from_ref(entry));
+        } else {
+            resp.field(key, &entry.uri);
+        }
+        Ok(())
+    })
+}
+
+/// `listall`/`listallinfo` of a non-root local path in filesystem mode. A
+/// file path lists just that file (`listallinfo` reads its tags).
+fn listall_live(live: &rmpd_library::LiveLibrary, uri: &str, info: bool) -> String {
+    let cmd = if info { "listallinfo" } else { "listall" };
+    let mut resp = ResponseBuilder::new();
+    resp.field("directory", uri);
+    let Err(e) = live_walk(&mut resp, live, uri, info) else {
+        return resp.ok();
+    };
+    let mut resp = ResponseBuilder::new();
+    if info {
+        match live.song(uri) {
+            Ok(Some(song)) => {
+                resp.song(&song, None, None, None);
+                return resp.ok();
+            }
+            Ok(None) => {}
+            Err(err) => return ResponseBuilder::error(ACK_ERROR_SYS, 0, cmd, &err.to_string()),
+        }
+    } else if live.file(uri).is_some() {
+        resp.field("file", uri);
+        return resp.ok();
+    }
+    directory_lookup_ack(cmd, &e)
+}
+
+/// `lsinfo` of a non-root local path in filesystem mode: the directory read
+/// from disk, or the song when `uri` is a file.
+async fn lsinfo_live(state: &AppState, uri: &str) -> String {
+    let Some(live) = state.live_library.clone() else {
+        return internal_error("lsinfo");
+    };
+    let uri = uri.to_owned();
+    let result = tokio::task::spawn_blocking(move || match live.list_directory(&uri) {
+        Ok(listing) => {
+            let mut resp = ResponseBuilder::new();
+            live_entries(&mut resp, "file", &listing.files);
+            live_entries(&mut resp, "directory", &listing.directories);
+            resp.ok()
+        }
+        Err(e) => match live.song(&uri) {
+            Ok(Some(song)) => {
+                let mut resp = ResponseBuilder::new();
+                resp.song(&song, None, None, None);
+                resp.ok()
+            }
+            Ok(None) => directory_lookup_ack("lsinfo", &e),
+            Err(err) => ResponseBuilder::error(ACK_ERROR_SYS, 0, "lsinfo", &err.to_string()),
+        },
+    })
+    .await;
+    result.unwrap_or_else(|_| internal_error("lsinfo"))
 }
 use super::utils::{
     ACK_ERROR_ARG, ACK_ERROR_NO_EXIST, ACK_ERROR_PLAYLIST_MAX, ACK_ERROR_SYS,
@@ -542,7 +628,10 @@ async fn remote_artwork_for(
         let uri = uri.to_string();
         tokio::task::spawn_blocking(move || {
             let db = open_db(&state, command).ok()?;
-            let song = db.get_song_by_path(&uri).ok().flatten()?;
+            let song = state
+                .lookup_songs(Some(&db), std::slice::from_ref(&uri))
+                .pop()
+                .flatten()?;
             let key = rmpd_plugin::artwork_cache_key(&song)?;
             let extractor = rmpd_library::AlbumArtExtractor::new(db);
             if let Some((cache_key, absolute_path)) = embedded
@@ -1041,6 +1130,13 @@ pub async fn handle_lsinfo_command(state: &AppState, path: Option<&str>) -> Stri
     {
         return lsinfo_on_demand(state, p).await;
     }
+    if let Some(p) = path
+        && !p.is_empty()
+        && p != "/"
+        && state.live_for(p).is_some()
+    {
+        return lsinfo_live(state, p).await;
+    }
     let state = state.clone();
     let path = path.map(|s| s.to_string());
     match tokio::task::spawn_blocking(move || {
@@ -1052,6 +1148,23 @@ pub async fn handle_lsinfo_command(state: &AppState, path: Option<&str>) -> Stri
 
         let path_str = path.unwrap_or("");
         let music_dir = state.music_dir.as_deref();
+        // Filesystem mode: the root shows `music_directory` read from disk,
+        // next to the source mounts the database (now holding no local
+        // songs) still lists.
+        let live_root = if path_str.is_empty() || path_str == "/" {
+            state
+                .live_library
+                .as_deref()
+                .and_then(|live| match live.list_directory("") {
+                    Ok(listing) => Some(listing),
+                    Err(e) => {
+                        tracing::warn!("cannot list music directory: {e}");
+                        None
+                    }
+                })
+        } else {
+            None
+        };
 
         // Directory listing takes priority over an exact-path song match: an
         // embedded-cue FLAC (`rmpd_library::embedded_cue`) is both a plain
@@ -1064,11 +1177,17 @@ pub async fn handle_lsinfo_command(state: &AppState, path: Option<&str>) -> Stri
                 let mut resp = ResponseBuilder::new();
 
                 // Songs first, then directories (matches MPD's lsinfo output order)
+                if let Some(live) = &live_root {
+                    live_entries(&mut resp, "file", &live.files);
+                }
                 for song in &listing.songs {
                     let display_path = strip_music_dir_prefix(song.path.as_str(), music_dir);
                     let mut display_song = song.clone();
                     display_song.path = display_path.into();
                     resp.song(&display_song, None, None, None);
+                }
+                if let Some(live) = &live_root {
+                    live_entries(&mut resp, "directory", &live.directories);
                 }
                 for (dir, mtime) in &listing.directories {
                     let display_dir = strip_music_dir_prefix(dir, music_dir);
@@ -1151,17 +1270,24 @@ pub async fn handle_listall_command(state: &AppState, path: Option<&str>) -> Str
     let path = path.map(|s| s.to_string());
     match tokio::task::spawn_blocking(move || {
         let path = path.as_deref();
+        let path_str = path.unwrap_or("");
+        let is_specific_path = !path_str.is_empty() && path_str != "/";
+        if is_specific_path && let Some(live) = state.live_for(path_str) {
+            return listall_live(live, path_str, false);
+        }
         let db = match open_db(&state, "listall") {
             Ok(d) => d,
             Err(e) => return e,
         };
 
-        let path_str = path.unwrap_or("");
         let mut resp = ResponseBuilder::new();
-        let is_specific_path = !path_str.is_empty() && path_str != "/";
 
         if is_specific_path {
             resp.field("directory", path_str);
+        } else if let Some(live) = state.live_library.as_deref()
+            && let Err(e) = live_walk(&mut resp, live, "", false)
+        {
+            tracing::warn!("cannot list music directory: {e}");
         }
 
         let result = db.walk_recursive(path_str, &mut |entry| {
@@ -1204,14 +1330,17 @@ pub async fn handle_listallinfo_command(state: &AppState, path: Option<&str>) ->
     let path = path.map(|s| s.to_string());
     match tokio::task::spawn_blocking(move || {
         let path = path.as_deref();
+        let path_str = path.unwrap_or("");
+        let is_specific_path = !path_str.is_empty() && path_str != "/";
+        if is_specific_path && let Some(live) = state.live_for(path_str) {
+            return listall_live(live, path_str, true);
+        }
         let db = match open_db(&state, "listallinfo") {
             Ok(d) => d,
             Err(e) => return e,
         };
 
-        let path_str = path.unwrap_or("");
         let mut resp = ResponseBuilder::new();
-        let is_specific_path = !path_str.is_empty() && path_str != "/";
 
         if is_specific_path {
             resp.field("directory", path_str);
@@ -1220,6 +1349,10 @@ pub async fn handle_listallinfo_command(state: &AppState, path: Option<&str>) ->
             {
                 resp.field("Last-Modified", format_iso8601_timestamp(mtime));
             }
+        } else if let Some(live) = state.live_library.as_deref()
+            && let Err(e) = live_walk(&mut resp, live, "", true)
+        {
+            tracing::warn!("cannot list music directory: {e}");
         }
 
         let result = db.walk_recursive(path_str, &mut |entry| {

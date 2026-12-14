@@ -170,7 +170,18 @@ fn validate_uri(
 ) -> Result<String, String> {
     match domain {
         Domain::Song => {
-            require_song(db, uri)?;
+            match state.live_for(uri) {
+                Some(live) if live.file(uri).is_none() => {
+                    return Err(ResponseBuilder::error(
+                        ACK_ERROR_NO_EXIST,
+                        0,
+                        "sticker",
+                        "No such song",
+                    ));
+                }
+                Some(_) => {}
+                None => require_song(db, uri)?,
+            }
             Ok(uri.to_string())
         }
         Domain::Playlist => {

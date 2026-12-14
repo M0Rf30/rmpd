@@ -107,6 +107,9 @@ pub struct AppState {
     /// physical file underlying embedded-cue virtual tracks. Mirrors
     /// `database.hide_playlist_targets` from the config file.
     pub hide_playlist_targets: bool,
+    /// `music_directory` read live from disk (`[database] mode =
+    /// "filesystem"`); `None` when local files are scanned into the database.
+    pub live_library: Option<Arc<rmpd_library::LiveLibrary>>,
     /// Consecutive songs that failed to play since the user last started
     /// playback (MPD `playlist::error_count`). Once it reaches the queue
     /// length, skipping to the next song after a decoder error gives up and
@@ -215,6 +218,7 @@ impl AppState {
             follow_outside_symlinks: true,
             embedded_cue_as_directory: true,
             hide_playlist_targets: true,
+            live_library: None,
             playback_error_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             stop_on_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             job_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -352,6 +356,61 @@ impl AppState {
         self.hide_playlist_targets = hide_playlist_targets;
     }
 
+    /// Apply `[database].mode`. With `Filesystem`, local files are read live
+    /// from `music_directory` under the current symlink policy, so call this
+    /// after [`set_symlink_policy`](Self::set_symlink_policy).
+    pub fn set_database_mode(&mut self, mode: rmpd_core::config::DatabaseMode) {
+        self.live_library = match (mode, &self.music_dir) {
+            (rmpd_core::config::DatabaseMode::Filesystem, Some(dir)) => {
+                Some(Arc::new(rmpd_library::LiveLibrary::new(
+                    dir,
+                    self.follow_inside_symlinks,
+                    self.follow_outside_symlinks,
+                )))
+            }
+            _ => None,
+        };
+    }
+
+    /// The live library, when it serves `uri`: filesystem mode, and `uri` is
+    /// a local path (not a URL, not under a music-source mount).
+    pub fn live_for(&self, uri: &str) -> Option<&rmpd_library::LiveLibrary> {
+        let live = self.live_library.as_deref()?;
+        (!rmpd_core::path::is_uri(uri) && !self.sources.owns_path(uri)).then_some(live)
+    }
+
+    /// Look up songs by path, in input order. Paths the live library serves
+    /// are read from disk (in parallel); every other path comes from `db`.
+    /// `None` for a path that neither knows.
+    pub fn lookup_songs<S: AsRef<str> + Sync>(
+        &self,
+        db: Option<&rmpd_library::Database>,
+        paths: &[S],
+    ) -> Vec<Option<rmpd_core::song::Song>> {
+        let mut songs: Vec<Option<rmpd_core::song::Song>> = paths
+            .iter()
+            .map(|p| {
+                let p = p.as_ref();
+                if self.live_for(p).is_some() {
+                    return None;
+                }
+                db.and_then(|db| db.get_song_by_path(p).ok().flatten())
+            })
+            .collect();
+        if let Some(live) = self.live_library.as_deref() {
+            let (indices, local): (Vec<usize>, Vec<&str>) = paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, p.as_ref()))
+                .filter(|(_, p)| self.live_for(p).is_some())
+                .unzip();
+            for (i, song) in indices.into_iter().zip(live.songs(&local)) {
+                songs[i] = song;
+            }
+        }
+        songs
+    }
+
     /// Spawn a background library scan of the configured music directory.
     ///
     /// Shared by the `update`/`rescan` commands and by auto-update on
@@ -385,6 +444,20 @@ impl AppState {
             tracing::warn!("library update requested but database/music_dir not configured");
             return None;
         };
+        if self.live_library.is_some() {
+            // Filesystem mode: there is nothing to scan, every request already
+            // reads the disk. The job still completes, and its idle events
+            // tell clients to refresh what they show.
+            self.event_bus
+                .emit(rmpd_core::event::Event::DatabaseUpdateStarted);
+            self.event_bus
+                .emit(rmpd_core::event::Event::DatabaseUpdateFinished);
+            return Some(
+                self.job_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1,
+            );
+        }
         let follow_inside_symlinks = self.follow_inside_symlinks;
         let follow_outside_symlinks = self.follow_outside_symlinks;
         let embedded_cue_as_directory = self.embedded_cue_as_directory;

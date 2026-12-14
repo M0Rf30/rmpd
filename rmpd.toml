@@ -334,6 +334,13 @@ enabled = true
 # public = false
 
 [database]
+# Where local files in music_directory are served from:
+#   "scan"       -- scan them into the database (default)
+#   "filesystem" -- read them live: lsinfo/add/addid/load see new files at
+#                   once and tags are read when a song is queued. No scan and
+#                   no watcher run (auto_update and filesystem_watch are
+#                   ignored), and find/search/list return no local files.
+# mode = "scan"
 auto_update = true
 filesystem_watch = true
 # Maximum directory depth watched below music_directory by the filesystem

@@ -1433,6 +1433,27 @@ impl Database {
         Ok(deleted)
     }
 
+    /// Delete every local song row (embedded-cue virtual tracks included) and
+    /// every directory row left empty, in one transaction. Remote catalog rows
+    /// and the directories holding them stay. Used when local files are served
+    /// from the filesystem (`[database] mode = "filesystem"`), so stale rows
+    /// from an earlier scan never show up in `find`/`search`. Returns the
+    /// number of songs deleted.
+    pub fn clear_local_library(&self) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let deleted = tx.execute("DELETE FROM songs WHERE source IS NULL", [])?;
+        // Deleting a leaf can leave its parent empty: repeat until stable.
+        while tx.execute(
+            "DELETE FROM directories WHERE parent_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM songs s WHERE s.directory_id = directories.id)
+               AND NOT EXISTS (SELECT 1 FROM directories c WHERE c.parent_id = directories.id)",
+            [],
+        )? > 0
+        {}
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     /// Directory rows, deepest first, that hold no songs and no child directory
     /// rows. The root row (`parent_id IS NULL`) is never returned.
     ///
@@ -2203,6 +2224,32 @@ mod tests {
         let path = dir.path().join("t.db");
         let db = Database::open(path.to_str().expect("utf8")).expect("open");
         (dir, db)
+    }
+
+    /// Clearing the local library drops scanned songs and their emptied
+    /// directories, and keeps a source's songs and mount.
+    #[test]
+    fn clear_local_library_keeps_remote_catalog() {
+        let (_dir, db) = open_temp();
+        db.add_song(&song("Artist/Album/a.flac", Some("A")))
+            .expect("add");
+        db.add_song(&song("b.flac", Some("B"))).expect("add");
+        db.add_source_song(&song("srv/Remote/x.flac", Some("X")), "subsonic:srv")
+            .expect("add remote");
+
+        assert_eq!(db.clear_local_library().expect("clear"), 2);
+
+        assert!(db.get_song_by_path("b.flac").expect("get").is_none());
+        assert!(db.search_songs("A").expect("search").is_empty());
+        assert!(
+            db.get_song_by_path("srv/Remote/x.flac")
+                .expect("get")
+                .is_some()
+        );
+        let root = db.list_directory("").expect("root");
+        let dirs: Vec<&str> = root.directories.iter().map(|(d, _)| d.as_str()).collect();
+        assert_eq!(dirs, ["srv"]);
+        assert!(root.songs.is_empty());
     }
 
     /// `_` and `%` in a directory name are literals in a prefix lookup, not
