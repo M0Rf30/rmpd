@@ -77,7 +77,11 @@ pub async fn handle_mount_command(state: &AppState, path: &str, uri: &str) -> St
 
     if !state.disable_actual_mount {
         // Tier 2: Perform actual mounting
-        tracing::info!("mounting {} to {}", uri, mountpoint.display());
+        tracing::info!(
+            "mounting {} to {}",
+            rmpd_core::path::redact_uri(uri),
+            mountpoint.display()
+        );
 
         // Create mountpoint directory if it doesn't exist
         if let Err(e) = tokio::fs::create_dir_all(&mountpoint).await {
@@ -100,7 +104,11 @@ pub async fn handle_mount_command(state: &AppState, path: &str, uri: &str) -> St
         .await
         {
             Ok(Ok(_)) => {
-                tracing::info!("successfully mounted {} to {}", uri, mountpoint.display());
+                tracing::info!(
+                    "successfully mounted {} to {}",
+                    rmpd_core::path::redact_uri(uri),
+                    mountpoint.display()
+                );
 
                 // Register as mounted in registry
                 if let Err(e) = state
@@ -207,9 +215,9 @@ pub async fn handle_unmount_command(state: &AppState, path: &str) -> String {
                 ResponseBuilder::new().ok()
             }
             Ok(Err(e)) => {
+                // The storage is still mounted at the OS level: keep it
+                // registered so a later `mount` cannot stack on top of it.
                 tracing::error!("unmount failed: {}", e);
-                // Still try to remove from registry
-                let _ = state.mount_registry.unmount(path).await;
                 ResponseBuilder::error(ACK_ERROR_SYS, 0, "unmount", &format!("Unmount failed: {e}"))
             }
             Err(_) => {

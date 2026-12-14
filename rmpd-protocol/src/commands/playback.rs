@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rmpd_core::error::RmpdError;
 use rmpd_core::event::Event;
-use rmpd_core::state::{ConsumeMode, PlayerState, QueuePosition};
+use rmpd_core::state::{ConsumeMode, PlayerState, QueuePosition, SingleMode};
 use tracing::{debug, error};
 
 use crate::helpers;
@@ -87,7 +87,7 @@ pub(crate) async fn engine_play_item(
         ));
     }
 
-    {
+    let random = {
         let mut status = state.status.write().await;
         status.state = PlayerState::Play;
         status.elapsed = Some(Duration::ZERO);
@@ -101,6 +101,11 @@ pub(crate) async fn engine_play_item(
         });
         let queue = state.queue.read().await;
         update_next_song(&mut status, &queue, position);
+        status.random
+    };
+    if random {
+        // Random mode plays every song once per round.
+        state.queue.write().await.mark_played(item_id);
     }
 
     Ok(StartedSong { song })
@@ -243,18 +248,22 @@ pub async fn handle_stop_command(state: &AppState) -> String {
 async fn playing_current(
     state: &AppState,
     command: &str,
-) -> Result<(QueuePosition, bool, bool, ConsumeMode), String> {
+) -> Result<(QueuePosition, bool, bool, ConsumeMode, SingleMode), String> {
     let status = state.status.read().await;
     match status.current_song {
-        Some(current) if player_state(state) != PlayerState::Stop => {
-            Ok((current, status.repeat, status.random, status.consume))
-        }
+        Some(current) if player_state(state) != PlayerState::Stop => Ok((
+            current,
+            status.repeat,
+            status.random,
+            status.consume,
+            status.single,
+        )),
         _ => Err(not_playing(command)),
     }
 }
 
 pub async fn handle_next_command(state: &AppState) -> String {
-    let (current, repeat, random, consume) = match playing_current(state, "next").await {
+    let (current, repeat, random, consume, single) = match playing_current(state, "next").await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -269,6 +278,7 @@ pub async fn handle_next_command(state: &AppState) -> String {
             repeat,
             random,
             consume != ConsumeMode::Off,
+            single != SingleMode::Off,
         )
     };
 
@@ -300,10 +310,11 @@ pub async fn handle_next_command(state: &AppState) -> String {
 }
 
 pub async fn handle_previous_command(state: &AppState) -> String {
-    let (current, repeat, random, _consume) = match playing_current(state, "previous").await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (current, repeat, random, _consume, _single) =
+        match playing_current(state, "previous").await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
 
     let target_pos = {
         let queue = state.queue.read().await;

@@ -3,7 +3,7 @@
 
 use crate::song::Song;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -170,6 +170,12 @@ pub struct Queue {
     /// Empty when none has been loaded since the last `clear`.
     #[serde(default)]
     last_loaded_playlist: String,
+    /// Ids of the songs already played in the current random-mode round.
+    /// Stands in for MPD's shuffled `order` array: random playback walks the
+    /// not-yet-played songs once, then ends (or, with `repeat`, starts a new
+    /// round). Runtime-only; never persisted.
+    #[serde(skip)]
+    played: HashSet<u32>,
 }
 
 impl Queue {
@@ -215,6 +221,7 @@ impl Queue {
     pub fn delete(&mut self, position: u32) -> Option<QueueItem> {
         if (position as usize) < self.items.len() {
             let item = self.items.remove(position as usize);
+            self.played.remove(&item.id);
             self.reindex();
             self.version += 1;
             self.stamp(position as usize..);
@@ -227,6 +234,7 @@ impl Queue {
     pub fn delete_id(&mut self, id: u32) -> Option<QueueItem> {
         if let Some(idx) = self.items.iter().position(|item| item.id == id) {
             let item = self.items.remove(idx);
+            self.played.remove(&item.id);
             self.reindex();
             self.version += 1;
             self.stamp(idx..);
@@ -236,8 +244,27 @@ impl Queue {
         }
     }
 
+    /// Delete the half-open position range `[start, end)` (clamped to the
+    /// queue) with a single drain and reindex, instead of one O(n) delete per
+    /// item. An empty range changes nothing (and leaves the version alone).
+    pub fn delete_range(&mut self, start: u32, end: u32) {
+        let len = self.items.len();
+        let end = (end as usize).min(len);
+        let start = start as usize;
+        if start >= end {
+            return;
+        }
+        for item in self.items.drain(start..end) {
+            self.played.remove(&item.id);
+        }
+        self.reindex();
+        self.version += 1;
+        self.stamp(start..);
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
+        self.played.clear();
         self.last_loaded_playlist.clear();
         self.version += 1;
     }
@@ -287,27 +314,54 @@ impl Queue {
     /// `exclude` (typically the currently playing position). Returns `None`
     /// for an empty queue or when `exclude` is the only item.
     pub fn weighted_random_pos(&self, exclude: Option<u32>) -> Option<u32> {
+        self.pick_weighted(|i, _| Some(i) != exclude)
+    }
+
+    /// Like [`Self::weighted_random_pos`], but only among the songs not yet
+    /// played in the current random round (see [`Self::mark_played`]).
+    pub fn weighted_unplayed_random_pos(&self, exclude: Option<u32>) -> Option<u32> {
+        self.pick_weighted(|i, it| Some(i) != exclude && !self.played.contains(&it.id))
+    }
+
+    fn pick_weighted(&self, eligible: impl Fn(u32, &QueueItem) -> bool) -> Option<u32> {
         use rand::RngExt;
 
         let max_priority = self
             .items
             .iter()
             .enumerate()
-            .filter(|(i, _)| Some(*i as u32) != exclude)
+            .filter(|(i, it)| eligible(*i as u32, it))
             .map(|(_, it)| it.priority)
             .max()?;
         let candidates: Vec<u32> = self
             .items
             .iter()
             .enumerate()
-            .filter(|(i, it)| Some(*i as u32) != exclude && it.priority == max_priority)
+            .filter(|(i, it)| eligible(*i as u32, it) && it.priority == max_priority)
             .map(|(i, _)| i as u32)
             .collect();
-        if candidates.is_empty() {
-            return None;
-        }
         let idx = rand::rng().random_range(0..candidates.len());
         Some(candidates[idx])
+    }
+
+    /// Record that the song `id` started playing in random mode. Starting a
+    /// song that was already played in this round begins a new round (the
+    /// set restarts with just that song), like MPD reshuffling its order.
+    pub fn mark_played(&mut self, id: u32) {
+        if !self.played.insert(id) {
+            self.played.clear();
+            self.played.insert(id);
+        }
+    }
+
+    /// Forget which songs were played in the current random round.
+    pub fn clear_played(&mut self) {
+        self.played.clear();
+    }
+
+    /// Whether song `id` was already played in the current random round.
+    pub fn is_played(&self, id: u32) -> bool {
+        self.played.contains(&id)
     }
 
     pub fn shuffle(&mut self) {
@@ -644,5 +698,74 @@ mod tests {
             .collect();
         assert_eq!(newer, vec![1, 2]);
         assert!(versions(&queue)[0] <= base);
+    }
+
+    #[test]
+    fn delete_range_removes_the_range_and_restamps_the_tail_once() {
+        let mut queue = Queue::new();
+        for i in 0..6 {
+            queue.add(create_test_song(i as u64, &i.to_string()));
+        }
+        let ids: Vec<u32> = queue.items().iter().map(|i| i.id).collect();
+        let base = queue.version();
+        let first_version = queue.get(0).unwrap().version;
+
+        queue.delete_range(1, 4);
+
+        let left: Vec<u32> = queue.items().iter().map(|i| i.id).collect();
+        assert_eq!(left, vec![ids[0], ids[4], ids[5]]);
+        let positions: Vec<u32> = queue.items().iter().map(|i| i.position).collect();
+        assert_eq!(positions, vec![0, 1, 2]);
+        assert_eq!(queue.version(), base + 1, "a single version bump");
+        assert_eq!(versions(&queue), vec![first_version, base + 1, base + 1]);
+    }
+
+    #[test]
+    fn delete_range_clamps_and_ignores_empty_ranges() {
+        let mut queue = Queue::new();
+        for i in 0..3 {
+            queue.add(create_test_song(i as u64, &i.to_string()));
+        }
+        let base = queue.version();
+        queue.delete_range(2, 2);
+        queue.delete_range(5, 9);
+        assert_eq!((queue.len(), queue.version()), (3, base));
+
+        queue.delete_range(1, u32::MAX);
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn random_round_visits_every_song_once_and_a_replay_starts_a_new_round() {
+        let mut queue = Queue::new();
+        for i in 0..4 {
+            queue.add(create_test_song(i as u64, &i.to_string()));
+        }
+        let mut current = 0;
+        queue.mark_played(queue.get(current).unwrap().id);
+        let mut seen = vec![current];
+        while let Some(next) = queue.weighted_unplayed_random_pos(Some(current)) {
+            assert!(!seen.contains(&next), "no song twice in a round");
+            queue.mark_played(queue.get(next).unwrap().id);
+            seen.push(next);
+            current = next;
+        }
+        assert_eq!(seen.len(), 4);
+
+        // Starting an already-played song begins a fresh round.
+        let id = queue.get(2).unwrap().id;
+        queue.mark_played(id);
+        assert!(queue.is_played(id));
+        assert!(!queue.is_played(queue.get(0).unwrap().id));
+    }
+
+    #[test]
+    fn played_songs_are_forgotten_when_deleted() {
+        let mut queue = Queue::new();
+        let a = queue.add(create_test_song(0, "a"));
+        queue.add(create_test_song(1, "b"));
+        queue.mark_played(a);
+        queue.delete_range(0, 1);
+        assert!(!queue.is_played(a));
     }
 }

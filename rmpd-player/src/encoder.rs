@@ -93,7 +93,7 @@ impl Encoder for PcmEncoder {
     fn encode(&mut self, samples: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(samples.len() * 2);
         for &s in samples {
-            let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            let v = f32_to_i16(s);
             out.extend_from_slice(&v.to_le_bytes());
         }
         out
@@ -162,7 +162,7 @@ impl Encoder for WavEncoder {
     fn encode(&mut self, samples: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(samples.len() * 2);
         for &s in samples {
-            let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            let v = f32_to_i16(s);
             out.extend_from_slice(&v.to_le_bytes());
         }
         out
@@ -389,6 +389,19 @@ mod tests {
         let bytes = enc.encode(&[1.0_f32]);
         let v = i16::from_le_bytes([bytes[0], bytes[1]]);
         assert_eq!(v, i16::MAX);
+    }
+
+    /// 0.5 * 32767 = 16383.5: rounds up like the FLAC encoder and the pipe /
+    /// fifo / recorder converter instead of truncating down.
+    #[test]
+    fn pcm_and_wav_round_to_nearest_like_flac() {
+        let samples = [0.5_f32, -0.5];
+        let expected: Vec<u8> = [16384_i16, -16384]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(PcmEncoder::new(stereo_44100()).encode(&samples), expected);
+        assert_eq!(WavEncoder::new(stereo_44100()).encode(&samples), expected);
     }
 
     // ── Registry ────────────────────────────────────────────────────────────

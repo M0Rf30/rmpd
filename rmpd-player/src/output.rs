@@ -15,6 +15,21 @@ use rmpd_core::song::AudioFormat;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
+/// PCM sync-channel depth (in chunks) for a requested buffer time. Each chunk
+/// the engine sends holds ~4096 interleaved samples; the channel is sized to
+/// hold `buffer_time_ms` worth of audio and clamped to a minimum of 4 so the
+/// realtime callback never starves on a cold start. A `buffer_time_ms` of 0
+/// falls back to a safe default depth.
+pub(crate) fn channel_depth(buffer_time_ms: u32, sample_rate: u32, channels: usize) -> usize {
+    const SAMPLES_PER_CHUNK: u64 = 4096;
+    if buffer_time_ms == 0 {
+        return 32;
+    }
+    let samples_needed =
+        u64::from(buffer_time_ms) * u64::from(sample_rate) * channels as u64 / 1000;
+    samples_needed.div_ceil(SAMPLES_PER_CHUNK).max(4) as usize
+}
+
 pub struct CpalOutput {
     device: Device,
     stream: Option<Stream>,
@@ -187,16 +202,11 @@ impl CpalOutput {
         // loop writes BUFFER_SIZE = 4096 samples per iteration).  We divide the
         // desired buffer by the chunk size and clamp to a minimum of 4 so the
         // device callback never starves on a cold start.
-        const SAMPLES_PER_CHUNK: u64 = 4096;
-        let channel_depth = if self.buffer_time_ms == 0 {
-            32 // safe default if somehow zero
-        } else {
-            let samples_needed = (self.buffer_time_ms as u64
-                * self.config.sample_rate as u64
-                * self.config.channels as u64)
-                / 1000;
-            samples_needed.div_ceil(SAMPLES_PER_CHUNK).max(4) as usize
-        };
+        let channel_depth = channel_depth(
+            self.buffer_time_ms,
+            self.config.sample_rate,
+            self.config.channels as usize,
+        );
         let (tx, rx) = sync_channel::<Chunk<f32>>(channel_depth);
         // Queue plus the chunk in the callback's hands and one being built.
         let (recycle_tx, pool) = ChunkPool::new(channel_depth + 2);
@@ -465,7 +475,27 @@ impl AudioOutput for CpalOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::remap_channels;
+    use super::{channel_depth, remap_channels};
+
+    #[test]
+    fn channel_depth_scales_with_buffer_time() {
+        // 500 ms @ 48 kHz stereo = 48000 samples; 48000 / 4096 -> ceil = 12.
+        assert_eq!(channel_depth(500, 48_000, 2), 12);
+        // A larger buffer / higher rate scales up proportionally.
+        // 1000 ms @ 96 kHz stereo = 192000 samples; / 4096 -> ceil = 47.
+        assert_eq!(channel_depth(1_000, 96_000, 2), 47);
+    }
+
+    #[test]
+    fn channel_depth_zero_uses_safe_default() {
+        assert_eq!(channel_depth(0, 48_000, 2), 32);
+    }
+
+    #[test]
+    fn channel_depth_clamps_to_minimum() {
+        // Tiny buffer would round to 1 chunk, but we never go below 4.
+        assert_eq!(channel_depth(1, 8_000, 1), 4);
+    }
 
     #[test]
     fn mono_is_replicated_to_every_device_channel() {

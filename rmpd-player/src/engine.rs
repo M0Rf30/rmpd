@@ -28,6 +28,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 const BUFFER_SIZE: usize = 4096;
+/// Chunks queued in front of the primary output's worker.
+const PRIMARY_QUEUE_DEPTH: usize = 16;
 
 /// Commands that can be sent to the playback thread
 enum PlaybackCommand {
@@ -537,7 +539,10 @@ impl PlaybackEngine {
     }
 
     pub async fn play(&mut self, playback_song: rmpd_core::playback::PlaybackSong) -> Result<()> {
-        info!("starting playback: {}", playback_song.song.path);
+        info!(
+            "starting playback: {}",
+            rmpd_core::path::redact_uri(playback_song.song.path.as_str())
+        );
 
         // Stop current playback if any (internal stop, no events - caller will emit)
         self.stop_internal().await?;
@@ -1121,10 +1126,24 @@ impl PlaybackEngine {
                     }
                 }
                 let primary = &effective_outputs[0];
+                // The decoder runs ahead of real time by the primary's whole
+                // lead: its queue, the chunk its worker holds, and the device
+                // buffer behind it. A paced secondary drains at real time, so
+                // its queue must hold that lead (plus slack) or the burst
+                // after every start / seek is dropped.
+                let secondary_depth = PRIMARY_QUEUE_DEPTH
+                    + 1
+                    + crate::output::channel_depth(
+                        buffer_time_ms,
+                        format.sample_rate,
+                        usize::from(format.channels),
+                    )
+                    + 2;
                 let multi = crate::multi_output::MultiOutput::spawn_with_filters(
                     boxes,
                     chains,
-                    16,
+                    PRIMARY_QUEUE_DEPTH,
+                    secondary_depth,
                     format.channels,
                     control.clone(),
                 )
@@ -1179,7 +1198,7 @@ impl PlaybackEngine {
         // None nothing below changes.
         let mut range = range;
         Self::seek_to_range_start(&mut decoder, range);
-        let mut range_limit_samples = Self::range_limit(range, samples_per_second);
+        let mut range_limit_samples = Self::range_limit(range, format.sample_rate, format.channels);
         // ── Outer song loop ───────────────────────────────────────────────────
         // Each iteration decodes one song.  An in-thread advance (gapless or
         // crossfade) breaks the inner buffer loop, updates `decoder`, and loops
@@ -1190,6 +1209,14 @@ impl PlaybackEngine {
                 if stop_flag.load(Ordering::Acquire) {
                     break 'song;
                 }
+
+                // Flush generation this iteration's audio belongs to, sampled
+                // BEFORE anything is decoded: a seek/stop that flushes while a
+                // chunk is in flight makes it stale on arrival instead of
+                // being stamped with the new generation and played. A seek
+                // command was queued after its flush, so handling one below
+                // re-samples.
+                let mut chunk_gen = control.generation();
 
                 // ── Commands ──────────────────────────────────────────────────
                 if let Ok(cmd) = command_rx.try_recv() {
@@ -1214,6 +1241,7 @@ impl PlaybackEngine {
                                 &event_bus,
                                 reply,
                             );
+                            chunk_gen = control.generation();
                         }
                         PlaybackCommand::Wake => {}
                     }
@@ -1384,6 +1412,8 @@ impl PlaybackEngine {
                                 if stop_flag.load(Ordering::Acquire) {
                                     break 'song;
                                 }
+                                // Sampled before decoding, like `chunk_gen`.
+                                let cf_gen = control.generation();
 
                                 // Pause inside crossfade
                                 let st =
@@ -1463,8 +1493,25 @@ impl PlaybackEngine {
                                     break 'cf;
                                 }
 
+                                // A range (CUE) song ends at its range end, not
+                                // at the end of the underlying file: never read
+                                // past it during the overlap (the window may be
+                                // longer than the crossfade, e.g. a MixRamp one).
+                                let cur_cap = match range_limit_samples {
+                                    Some(limit) => {
+                                        let remaining = limit.saturating_sub(total_samples_played);
+                                        if remaining == 0 {
+                                            transitioned = true;
+                                            break 'cf;
+                                        }
+                                        usize::try_from(remaining)
+                                            .map_or(cf_cur.len(), |r| r.min(cf_cur.len()))
+                                    }
+                                    None => cf_cur.len(),
+                                };
+
                                 // Read from outgoing decoder
-                                let n_cur = decoder.read(&mut cf_cur)?;
+                                let n_cur = decoder.read(&mut cf_cur[..cur_cap])?;
                                 if n_cur == 0 {
                                     // Outgoing ended inside window → switch fully
                                     transitioned = true;
@@ -1481,7 +1528,7 @@ impl PlaybackEngine {
                                     for s in cf_cur[..n_cur].iter_mut() {
                                         *s *= gain_scale;
                                     }
-                                    if multi.write(Arc::from(&cf_cur[..n_cur])).is_err() {
+                                    if multi.write(Arc::from(&cf_cur[..n_cur]), cf_gen).is_err() {
                                         warn!("output disconnected (crossfade/next-eof)");
                                         if stop_flag.load(Ordering::Acquire) {
                                             break 'song;
@@ -1527,7 +1574,7 @@ impl PlaybackEngine {
                                     }
                                 }
 
-                                if multi.write(Arc::from(&cf_cur[..n_cur])).is_err() {
+                                if multi.write(Arc::from(&cf_cur[..n_cur]), cf_gen).is_err() {
                                     warn!("output disconnected during crossfade");
                                     if stop_flag.load(Ordering::Acquire) {
                                         break 'song;
@@ -1568,7 +1615,8 @@ impl PlaybackEngine {
                                 // Update gain for the now-active next song.
                                 gain_scale = next_gain_scale;
                                 range = ps.range;
-                                range_limit_samples = Self::range_limit(range, samples_per_second);
+                                range_limit_samples =
+                                    Self::range_limit(range, format.sample_rate, format.channels);
                                 // Natural (non-flushing) transition: nothing
                                 // queued is discarded (a `control.flush()` would
                                 // audibly interrupt the crossfade that just
@@ -1634,7 +1682,8 @@ impl PlaybackEngine {
                             // file; the previous song's range no longer applies.
                             range = ps.range;
                             Self::seek_to_range_start(&mut decoder, range);
-                            range_limit_samples = Self::range_limit(range, samples_per_second);
+                            range_limit_samples =
+                                Self::range_limit(range, format.sample_rate, format.channels);
                             *current_song.lock() = Some((*ps.song).clone());
                             event_bus.emit(Event::AdvancedToNext);
                             // Recompute gain for the new song (it has its own tags).
@@ -1733,7 +1782,7 @@ impl PlaybackEngine {
 
                 // Fan the chunk out to all outputs.
                 let chunk: Arc<[f32]> = Arc::from(&buffer[..samples_read]);
-                if multi.write(chunk).is_err() {
+                if multi.write(chunk, chunk_gen).is_err() {
                     warn!("primary output disconnected; stopping playback");
                     if stop_flag.load(Ordering::Acquire) {
                         break 'song;
@@ -1836,10 +1885,15 @@ impl PlaybackEngine {
     /// Samples after which a range song ends. An end at or before the start
     /// means "play to EOF" (CUE last track, or `rangeid id START:` with no
     /// end), as does no range at all.
-    fn range_limit(range: Option<(f64, f64)>, samples_per_second: u64) -> Option<u64> {
+    ///
+    /// Whole frames only: a limit that is not a multiple of `channels` would
+    /// end the final chunk mid-frame and shift every later sample of a reused
+    /// output by one channel.
+    fn range_limit(range: Option<(f64, f64)>, sample_rate: u32, channels: u8) -> Option<u64> {
         let (start, end) = range?;
         let span = end - start;
-        (span > 0.0).then(|| (span * samples_per_second as f64).round() as u64)
+        (span > 0.0)
+            .then(|| (span * f64::from(sample_rate)).round() as u64 * u64::from(channels.max(1)))
     }
 
     /// Seek `decoder` to `position` seconds of the song, clamped to its end
@@ -2573,6 +2627,47 @@ mod tests {
             "finished after {:?}, before the 2 s song played out",
             started.elapsed()
         );
+    }
+
+    /// Starting a song while paused reuses the cached output, whose backend
+    /// the pause left paused: the new song must still play in real time
+    /// instead of racing through the queue against a muted backend.
+    #[tokio::test]
+    async fn play_after_pause_resumes_the_reused_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("short.wav");
+        write_silent_wav(&wav, 2);
+
+        let (mut engine, bus, _) = test_engine("null");
+        let mut rx = bus.subscribe();
+        engine.play(playback_song("short.wav", &wav)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        engine.pause().await.unwrap();
+        // Let the worker reach its pause-hold.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+
+        let started = std::time::Instant::now();
+        engine.play(playback_song("short.wav", &wav)).await.unwrap();
+        wait_event(&mut rx, |e| matches!(e, Event::SongFinished).then_some(())).await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1800),
+            "finished after {:?}: the reused output stayed paused",
+            started.elapsed()
+        );
+    }
+
+    /// A range limit is a whole number of frames, so a range that does not
+    /// end on a frame boundary cannot end the last chunk mid-frame.
+    #[test]
+    fn range_limit_is_a_whole_number_of_frames() {
+        // 1.00005 s at 8 kHz is 8000.4 frames: rounding the SAMPLE count
+        // instead would give 16001 samples for stereo.
+        for channels in [1u8, 2, 3, 6] {
+            let limit = PlaybackEngine::range_limit(Some((0.0, 1.00005)), 8000, channels).unwrap();
+            assert_eq!(limit, 8000 * u64::from(channels));
+        }
+        assert_eq!(PlaybackEngine::range_limit(Some((2.0, 2.0)), 8000, 2), None);
+        assert_eq!(PlaybackEngine::range_limit(None, 8000, 2), None);
     }
 
     /// Elapsed time of a range (CUE) song is relative to the track, for both

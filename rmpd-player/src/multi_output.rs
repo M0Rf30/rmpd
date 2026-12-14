@@ -7,11 +7,14 @@
 //! (index 0) drives back-pressure: `write` blocks until it accepts a chunk,
 //! preserving the real-time clock.  Every secondary output receives chunks
 //! via `try_send`; if its channel is full the chunk is dropped so a stalled
-//! secondary can never block the primary.
+//! secondary can never block the primary. Secondary queues are sized to hold
+//! the primary's whole lead (see `secondary_depth`), so the burst a decoder
+//! makes after a start or a seek is absorbed instead of dropped.
 //!
 //! Chunks are shared as `Arc<[f32]>` — a single ref-count bump per secondary,
 //! no deep copies. Each chunk carries the [`OutputControl`] flush generation
-//! it was produced under.
+//! it was produced under (sampled by the caller BEFORE decoding it, so a
+//! flush that lands while the chunk is in flight makes it stale on arrival).
 //!
 //! ## Pause / flush responsiveness
 //!
@@ -20,24 +23,30 @@
 //! visible here (and in every backend's own real-time callback) the instant
 //! the engine sets them — no round trip through the decode thread required.
 //!
+//! Each worker derives the backend's own pause state ([`AudioOutput::pause`] /
+//! [`AudioOutput::resume`]) from `control.is_paused()` whenever it wakes
+//! (a chunk, or the best-effort wake-up message sent by `pause`/`resume`),
+//! so a lost wake-up on a full queue is harmless and a reused output whose
+//! backend was left paused by the previous song is resumed by its first chunk.
+//!
 //! A backend that reports [`AudioOutput::self_managed`] owns a real-time
 //! callback (cpal, PipeWire) that itself holds position on pause and drops
 //! stale-generation audio (including a partially-consumed chunk); its
 //! worker here just forwards every chunk unconditionally (subject to normal
 //! backpressure/drop-on-full for secondaries). A backend WITHOUT its own
 //! real-time callback (null/fifo/pipe/recorder/httpd) has pause-hold and
-//! flush-drop applied right here: the worker skips (does not call
-//! `AudioOutput::write`) a dequeued chunk while `control.is_paused()` or
-//! once its generation is stale — draining the backlog in one recv-loop
-//! pass rather than in real time, and still gets the legacy write-time
-//! [`VolumeFilter`].
+//! flush-drop applied right here: while `control.is_paused()` the worker
+//! HOLDS the dequeued chunk (and with it the queued backlog, so nothing is
+//! lost and the played-frame counters stay exact) until playback resumes, or
+//! drops it once its generation is stale; it still gets the legacy
+//! write-time [`VolumeFilter`].
 
 use crate::audio_output::AudioOutput;
 use playcore::control::OutputControl;
 use playcore::filter::{AudioFilter, FilterChain, VolumeFilter};
 use rmpd_core::error::{Result, RmpdError};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -46,8 +55,11 @@ use tracing::{debug, warn};
 enum OutputMsg {
     /// `(flush_generation, samples)`.
     Samples(u64, Arc<[f32]>),
-    Pause,
-    Resume,
+    /// Nudge an idle worker to re-read `control.is_paused()` (sent by
+    /// `pause`/`resume`). Losing it on a full queue is harmless: a busy worker
+    /// syncs before its next chunk anyway.
+    Wake,
+    /// Finish everything queued before this, then exit.
     Stop,
 }
 
@@ -55,6 +67,76 @@ struct Worker {
     tx: SyncSender<OutputMsg>,
     handle: Option<JoinHandle<()>>,
     primary: bool,
+    /// Abort now: the worker exits at its next chance without playing the
+    /// rest of its queue (set by `Drop` when a graceful `Stop` is not enough).
+    abort: Arc<AtomicBool>,
+}
+
+/// Poll interval while a non-self-managed worker holds a chunk during pause.
+const HOLD_POLL: Duration = Duration::from_millis(5);
+/// How many times a secondary retries a failed `start()` (the previous
+/// `MultiOutput` may still be releasing the same port or file).
+const SECONDARY_START_ATTEMPTS: u32 = 10;
+/// Pause between secondary `start()` attempts.
+const SECONDARY_START_RETRY: Duration = Duration::from_millis(200);
+
+/// Bring the backend's own pause state in line with `control`.
+fn sync_pause(out: &mut dyn AudioOutput, control: &OutputControl, backend_paused: &mut bool) {
+    let want = control.is_paused();
+    if want == *backend_paused {
+        return;
+    }
+    let _ = if want { out.pause() } else { out.resume() };
+    *backend_paused = want;
+}
+
+/// Non-self-managed pause-hold: block (holding the chunk, so the queued
+/// backlog stays intact) until playback resumes. Returns `false` when the
+/// chunk must be skipped instead: the worker is being aborted or a flush made
+/// the chunk stale.
+fn hold_while_paused(
+    out: &mut dyn AudioOutput,
+    control: &OutputControl,
+    backend_paused: &mut bool,
+    abort: &AtomicBool,
+    generation: u64,
+) -> bool {
+    loop {
+        sync_pause(out, control, backend_paused);
+        if !control.is_paused() {
+            return true;
+        }
+        if abort.load(Ordering::Acquire) || control.generation() != generation {
+            return false;
+        }
+        thread::sleep(HOLD_POLL);
+    }
+}
+
+/// Start a secondary output, retrying while a previous owner releases its
+/// resource. `false` if it never started or the worker was told to abort.
+fn start_secondary(out: &mut dyn AudioOutput, abort: &AtomicBool) -> bool {
+    for attempt in 1..=SECONDARY_START_ATTEMPTS {
+        match out.start() {
+            Ok(()) => return true,
+            Err(e) => {
+                warn!(
+                    "secondary output failed to start (attempt {attempt}/{SECONDARY_START_ATTEMPTS}): {e}"
+                );
+                if attempt == SECONDARY_START_ATTEMPTS {
+                    break;
+                }
+                let deadline = Instant::now() + SECONDARY_START_RETRY;
+                while Instant::now() < deadline {
+                    if abort.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    thread::sleep(SEND_POLL);
+                }
+            }
+        }
+    }
+    false
 }
 
 pub struct MultiOutput {
@@ -99,17 +181,23 @@ impl MultiOutput {
         channels: u8,
         control: Arc<OutputControl>,
     ) -> Result<Self> {
-        Self::spawn_with_filters(outputs, Vec::new(), depth, channels, control)
+        Self::spawn_with_filters(outputs, Vec::new(), depth, depth, channels, control)
     }
 
     /// Like [`Self::spawn_per_output`], plus one DSP [`FilterChain`] per
     /// output (same order; a missing entry means no filtering). The chain runs
     /// in the output's worker thread on every chunk, before the write-time
     /// volume and for self-managed backends as well.
+    ///
+    /// `secondary_depth` is the queue capacity of every secondary. A paced
+    /// secondary drains at real time while the decoder runs ahead by the
+    /// primary's whole lead (its queue plus the device buffer), so it must hold
+    /// at least that much or the start-up / post-seek burst is dropped.
     pub fn spawn_with_filters(
         outputs: Vec<(Box<dyn AudioOutput>, Arc<AtomicU8>)>,
         chains: Vec<FilterChain>,
         depth: usize,
+        secondary_depth: usize,
         channels: u8,
         control: Arc<OutputControl>,
     ) -> Result<Self> {
@@ -130,7 +218,13 @@ impl MultiOutput {
 
         for (idx, (mut out, vol_arc)) in outputs.into_iter().enumerate() {
             let primary = idx == 0;
-            let (tx, rx) = sync_channel::<OutputMsg>(depth);
+            let (tx, rx) = sync_channel::<OutputMsg>(if primary {
+                depth
+            } else {
+                secondary_depth.max(depth)
+            });
+            let abort = Arc::new(AtomicBool::new(false));
+            let worker_abort = abort.clone();
             let worker_control = control.clone();
             let mut chain = chains.next().unwrap_or_default();
             let counts_played = primary && worker_counts_played;
@@ -143,20 +237,17 @@ impl MultiOutput {
                     format!("rmpd-secondary-out-{idx}")
                 })
                 .spawn(move || {
-                    if let Err(e) = out.start() {
-                        warn!(
-                            "{} output worker failed to start: {}",
-                            if primary { "primary" } else { "secondary" },
-                            e
-                        );
-                        // The primary's caller is waiting for the verdict.
-                        if primary {
-                            let _ = start_tx.send(Err(e));
-                        }
-                        return;
-                    }
                     if primary {
+                        if let Err(e) = out.start() {
+                            warn!("primary output worker failed to start: {e}");
+                            // The caller is waiting for the verdict.
+                            let _ = start_tx.send(Err(e));
+                            return;
+                        }
                         let _ = start_tx.send(Ok(()));
+                    } else if !start_secondary(out.as_mut(), &worker_abort) {
+                        warn!("secondary output worker gave up starting");
+                        return;
                     }
                     debug!(
                         "{} output worker started",
@@ -164,7 +255,14 @@ impl MultiOutput {
                     );
                     let self_managed = out.self_managed();
                     let mut vol = VolumeFilter::new(vol_arc);
+                    // The backend's own pause state, kept in line with
+                    // `worker_control` by `sync_pause`.
+                    let mut backend_paused = false;
                     loop {
+                        if worker_abort.load(Ordering::Acquire) {
+                            let _ = out.stop();
+                            break;
+                        }
                         match rx.recv() {
                             Ok(OutputMsg::Samples(generation, arc)) => {
                                 // Stale (pre-flush) audio must never reach
@@ -183,20 +281,27 @@ impl MultiOutput {
                                 if generation != worker_control.generation() {
                                     continue;
                                 }
-                                // Pause-hold: only a non-self-managed
-                                // backend (no real-time callback of its own)
-                                // needs the worker to skip here. A
-                                // self-managed backend must keep receiving
-                                // current-generation audio while paused so
-                                // it is queued and ready the instant its own
-                                // callback resumes draining it.
-                                if !self_managed && worker_control.is_paused() {
-                                    // Paused: discard rather than play out a
-                                    // chunk queued before the transition —
-                                    // see module docs. Keeps the backlog
-                                    // drain instantaneous instead of
-                                    // real-time-paced.
-                                    continue;
+                                if self_managed {
+                                    // A self-managed backend must keep
+                                    // receiving current-generation audio
+                                    // while paused so it is queued and ready
+                                    // the instant its own callback resumes
+                                    // draining it.
+                                    sync_pause(out.as_mut(), &worker_control, &mut backend_paused);
+                                } else {
+                                    // No real-time callback of its own: hold
+                                    // the chunk (and the backlog behind it)
+                                    // until playback resumes.
+                                    if !hold_while_paused(
+                                        out.as_mut(),
+                                        &worker_control,
+                                        &mut backend_paused,
+                                        &worker_abort,
+                                        generation,
+                                    ) || generation != worker_control.generation()
+                                    {
+                                        continue;
+                                    }
                                 }
                                 let mut buf = arc.to_vec();
                                 if !chain.is_empty() {
@@ -228,11 +333,8 @@ impl MultiOutput {
                                     );
                                 }
                             }
-                            Ok(OutputMsg::Pause) => {
-                                let _ = out.pause();
-                            }
-                            Ok(OutputMsg::Resume) => {
-                                let _ = out.resume();
+                            Ok(OutputMsg::Wake) => {
+                                sync_pause(out.as_mut(), &worker_control, &mut backend_paused);
                             }
                             Ok(OutputMsg::Stop) => {
                                 let _ = out.stop();
@@ -275,6 +377,7 @@ impl MultiOutput {
                 tx,
                 handle: Some(handle),
                 primary,
+                abort,
             });
         }
 
@@ -285,14 +388,16 @@ impl MultiOutput {
         })
     }
 
-    /// Fan one chunk to all outputs, tagged with the live flush generation.
+    /// Fan one chunk to all outputs, tagged with `generation`: the flush
+    /// generation the caller sampled BEFORE it started decoding the chunk, so
+    /// a flush that lands while the chunk is in flight (a seek, a stop) makes
+    /// it stale instead of stamping pre-flush audio with the new generation.
     ///
     /// Waits on the primary for back-pressure; uses `try_send` (drop-on-full)
     /// for every secondary.  The wait gives up (dropping the chunk) once a
     /// flush makes it stale, so `stop`/`play`/seek never hang behind a stalled
     /// device.  Returns `Err` only if the primary worker is gone.
-    pub fn write(&self, chunk: Arc<[f32]>) -> Result<()> {
-        let generation = self.control.generation();
+    pub fn write(&self, chunk: Arc<[f32]>, generation: u64) -> Result<()> {
         for w in &self.workers {
             if w.primary {
                 self.send_primary(w, OutputMsg::Samples(generation, chunk.clone()), generation)?;
@@ -345,29 +450,31 @@ impl MultiOutput {
 
     /// Pause all outputs: sets the shared control flag (instant, read
     /// directly by every self-managed backend's real-time callback and by
-    /// non-self-managed workers above) and best-effort notifies the
-    /// hardware layer (e.g. `cpal::Stream::pause`).
+    /// non-self-managed workers above) and wakes the workers so they pause
+    /// their backend (e.g. `cpal::Stream::pause`). The wake-up is best-effort;
+    /// a worker whose queue is full is busy and syncs before its next chunk.
     pub fn pause(&self) {
         self.control.set_paused(true);
-        for w in &self.workers {
-            let _ = w.tx.try_send(OutputMsg::Pause);
-        }
+        self.wake_workers();
     }
 
-    /// Resume all outputs (instant control flag + best-effort hardware call).
+    /// Resume all outputs (instant control flag + worker wake-up).
     pub fn resume(&self) {
         self.control.set_paused(false);
+        self.wake_workers();
+    }
+
+    fn wake_workers(&self) {
         for w in &self.workers {
-            let _ = w.tx.try_send(OutputMsg::Resume);
+            let _ = w.tx.try_send(OutputMsg::Wake);
         }
     }
 
-    /// Stop all workers: sends `Stop` and joins the primary (bounded).
+    /// Stop all workers and join them (bounded, see `Drop`).
     ///
-    /// The primary is joined so the caller knows it has fully drained.
-    /// Secondaries are sent `Stop` on a best-effort basis (the channel may be
-    /// full if the secondary is stalled) and their threads are detached — they
-    /// will exit on their own once any blocking write returns.
+    /// The primary is asked to finish what is queued first; secondaries are
+    /// aborted right away, so none of them can still hold a port or file when
+    /// the caller builds a replacement.
     pub fn stop(self) {
         drop(self);
     }
@@ -377,19 +484,22 @@ impl MultiOutput {
 const SEND_POLL: Duration = Duration::from_millis(2);
 /// How long `Drop` waits to queue `Stop` on a full primary queue.
 const STOP_SEND_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long `Drop` waits for the primary worker to exit before detaching it.
+/// How long `Drop` lets the primary play out its queue before aborting it.
+const JOIN_GRACE: Duration = Duration::from_millis(500);
+/// How long `Drop` waits for the workers to exit before detaching them.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Drop for MultiOutput {
     fn drop(&mut self) {
         // A flush just before this (engine-side, on seek/stop/song-change)
-        // already makes self-managed callbacks silence almost instantly; this
-        // still sends Stop so workers exit promptly. Nothing here may block
-        // forever on a stalled device: a worker stuck inside a write is
-        // abandoned after the timeouts (dropping the sender also makes it
-        // exit once the write returns).
-        for w in &self.workers {
+        // already makes self-managed callbacks silence almost instantly.
+        // Nothing here may block forever on a stalled device: a worker stuck
+        // inside a write is abandoned after the timeouts (dropping the sender
+        // also makes it exit once the write returns).
+        let mut joinable = Vec::with_capacity(self.workers.len());
+        for w in std::mem::take(&mut self.workers) {
             if w.primary {
+                // Graceful: `Stop` queues behind the remaining chunks.
                 let deadline = Instant::now() + STOP_SEND_TIMEOUT;
                 let mut msg = OutputMsg::Stop;
                 loop {
@@ -397,6 +507,7 @@ impl Drop for MultiOutput {
                         Ok(()) | Err(TrySendError::Disconnected(_)) => break,
                         Err(TrySendError::Full(returned)) => {
                             if Instant::now() >= deadline {
+                                w.abort.store(true, Ordering::Release);
                                 break;
                             }
                             msg = returned;
@@ -405,25 +516,58 @@ impl Drop for MultiOutput {
                     }
                 }
             } else {
+                // A secondary's backlog can be seconds of paced audio: abort.
+                w.abort.store(true, Ordering::Release);
                 let _ = w.tx.try_send(OutputMsg::Stop);
             }
+            // Dropping the sender wakes a worker idle in `recv`.
+            let Worker {
+                handle,
+                primary,
+                abort,
+                tx,
+            } = w;
+            drop(tx);
+            if let Some(handle) = handle {
+                joinable.push((handle, abort, primary));
+            }
         }
-        for w in &mut self.workers {
-            let Some(handle) = w.handle.take() else {
-                continue;
-            };
-            if !w.primary {
-                continue; // detach
+
+        let start = Instant::now();
+        let grace = start + JOIN_GRACE;
+        let deadline = start + JOIN_TIMEOUT;
+        let mut aborted = false;
+        while !joinable.is_empty() {
+            let mut i = 0;
+            while i < joinable.len() {
+                if joinable[i].0.is_finished() {
+                    let _ = joinable.swap_remove(i).0.join();
+                } else {
+                    i += 1;
+                }
             }
-            let deadline = Instant::now() + JOIN_TIMEOUT;
-            while !handle.is_finished() && Instant::now() < deadline {
-                thread::sleep(SEND_POLL);
+            if joinable.is_empty() {
+                break;
             }
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                warn!("primary output worker did not stop in time; detaching it");
+            let now = Instant::now();
+            if now >= deadline {
+                for (_, _, primary) in &joinable {
+                    warn!(
+                        "{} output worker did not stop in time; detaching it",
+                        if *primary { "primary" } else { "secondary" }
+                    );
+                }
+                break;
             }
+            if !aborted && now >= grace {
+                // The primary is not draining in time (held while paused, or
+                // a long paced backlog): stop waiting for the queue to play.
+                for (_, abort, _) in &joinable {
+                    abort.store(true, Ordering::Release);
+                }
+                aborted = true;
+            }
+            thread::sleep(SEND_POLL);
         }
     }
 }
@@ -433,11 +577,16 @@ mod tests {
     use super::*;
     use crate::audio_output::PauseState;
     use parking_lot::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::AtomicUsize;
 
     fn control() -> Arc<OutputControl> {
         Arc::new(OutputControl::new())
+    }
+
+    /// Write a chunk tagged with the live generation (what an engine that has
+    /// just sampled it does).
+    fn put(multi: &MultiOutput, chunk: Arc<[f32]>) -> rmpd_core::error::Result<()> {
+        multi.write(chunk, multi.control().generation())
     }
 
     // ── Test outputs ──────────────────────────────────────────────────────────
@@ -609,7 +758,7 @@ mod tests {
         let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
         for _ in 0..100 {
             assert!(
-                multi.write(Arc::clone(&chunk)).is_ok(),
+                put(&multi, Arc::clone(&chunk)).is_ok(),
                 "write must not fail"
             );
         }
@@ -628,52 +777,373 @@ mod tests {
         );
     }
 
-    /// Pausing must not wait for already-queued chunks to be *played*: it
-    /// should discard them so the audible effect is near-instant instead of
-    /// paced out over `depth` chunks worth of real time.
+    /// Pausing keeps the queued backlog: nothing is played (or counted as
+    /// played) while paused, and resuming plays every queued chunk, so the
+    /// audible position stays exact.
     #[test]
-    fn pause_discards_queued_backlog_instead_of_playing_it_out() {
+    fn pause_holds_queued_backlog_and_resume_plays_it() {
         let count = Arc::new(AtomicUsize::new(0));
-        let depth = 16;
+        let ctl = control();
+        let queued = 8;
 
         let primary = SlowOutput {
             count: Arc::clone(&count),
-            delay: Duration::from_millis(50),
+            delay: Duration::from_millis(30),
             state: PauseState::new(),
         };
-
         let multi = MultiOutput::spawn(
             vec![Box::new(primary)],
-            depth,
+            16,
+            Arc::new(AtomicU8::new(100)),
+            2,
+            Arc::clone(&ctl),
+        )
+        .expect("spawn failed");
+
+        let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
+        for _ in 0..queued {
+            put(&multi, Arc::clone(&chunk)).expect("write must not fail");
+        }
+        multi.pause();
+        // Let a chunk that was already inside `write` finish.
+        std::thread::sleep(Duration::from_millis(100));
+        let while_paused = count.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            while_paused,
+            "nothing may be played while paused"
+        );
+        assert!(while_paused < queued, "the backlog must still be queued");
+        assert_eq!(ctl.played_frames(), while_paused as u64 * 32);
+
+        multi.resume();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while count.load(Ordering::SeqCst) < queued && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            queued,
+            "resume must play the whole held backlog"
+        );
+        assert_eq!(ctl.played_frames(), queued as u64 * 32);
+        multi.stop();
+    }
+
+    /// Backend that records its pause state and whether it was paused at
+    /// each write.
+    struct PauseTrackingOutput {
+        paused: Arc<AtomicBool>,
+        writes_while_paused: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
+        gate: Option<std::sync::mpsc::Receiver<()>>,
+        state: PauseState,
+    }
+
+    impl AudioOutput for PauseTrackingOutput {
+        fn start(&mut self) -> rmpd_core::error::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+            if let Some(gate) = self.gate.take() {
+                let _ = gate.recv();
+            }
+            if self.paused.load(Ordering::SeqCst) {
+                self.writes_while_paused.fetch_add(1, Ordering::SeqCst);
+            }
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop(&mut self) -> rmpd_core::error::Result<()> {
+            Ok(())
+        }
+        fn pause(&mut self) -> rmpd_core::error::Result<()> {
+            self.paused.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn resume(&mut self) -> rmpd_core::error::Result<()> {
+            self.paused.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn pause_state(&self) -> &PauseState {
+            &self.state
+        }
+        fn pause_state_mut(&mut self) -> &mut PauseState {
+            &mut self.state
+        }
+    }
+
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A cached output whose backend was paused by the previous song is
+    /// resumed by its first chunk when the engine merely cleared the shared
+    /// pause flag (as `stop_internal` does) without calling `resume()`.
+    #[test]
+    fn reused_output_left_paused_resumes_with_the_control_flag() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let writes_while_paused = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let ctl = control();
+        let multi = MultiOutput::spawn(
+            vec![Box::new(PauseTrackingOutput {
+                paused: Arc::clone(&paused),
+                writes_while_paused: Arc::clone(&writes_while_paused),
+                writes: Arc::clone(&writes),
+                gate: None,
+                state: PauseState::new(),
+            })],
+            4,
+            Arc::new(AtomicU8::new(100)),
+            2,
+            Arc::clone(&ctl),
+        )
+        .expect("spawn failed");
+
+        multi.pause();
+        wait_until("the backend to pause", || paused.load(Ordering::SeqCst));
+
+        // The next song: the flag is cleared behind MultiOutput's back.
+        ctl.set_paused(false);
+        ctl.flush();
+        put(&multi, Arc::from(vec![0.0f32; 64].as_slice())).unwrap();
+        wait_until("the chunk to be written", || {
+            writes.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(
+            writes_while_paused.load(Ordering::SeqCst),
+            0,
+            "the backend must be resumed before it gets the chunk"
+        );
+        multi.stop();
+    }
+
+    /// A pause whose wake-up cannot be queued (the worker's queue is full)
+    /// still reaches the backend, and the following resume does too.
+    #[test]
+    fn pause_and_resume_are_not_lost_on_a_full_queue() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let multi = MultiOutput::spawn(
+            vec![Box::new(PauseTrackingOutput {
+                paused: Arc::clone(&paused),
+                writes_while_paused: Arc::new(AtomicUsize::new(0)),
+                writes: Arc::clone(&writes),
+                gate: Some(gate_rx),
+                state: PauseState::new(),
+            })],
+            2,
             Arc::new(AtomicU8::new(100)),
             2,
             control(),
         )
         .expect("spawn failed");
 
-        // Fill the channel to capacity, then pause immediately. If pause
-        // waited for the backlog to be *played*, draining `depth` chunks at
-        // 50ms each would take ~800ms.
+        // One chunk parks the worker in `write`; two more fill the queue.
         let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
-        for _ in 0..depth {
-            multi
-                .write(Arc::clone(&chunk))
-                .expect("write must not fail");
+        for _ in 0..3 {
+            put(&multi, Arc::clone(&chunk)).unwrap();
         }
-        multi.pause();
+        multi.pause(); // the wake-up finds the queue full
+        gate_tx.send(()).unwrap();
+        wait_until("the backend to pause", || paused.load(Ordering::SeqCst));
 
-        // Give the worker enough time to drain the backlog if it's discarding
-        // (near-instant) but nowhere near enough to have played it all out
-        // for real (~800ms).
-        std::thread::sleep(Duration::from_millis(150));
+        multi.resume();
+        wait_until("the backend to resume", || !paused.load(Ordering::SeqCst));
+        wait_until("the held backlog to play", || {
+            writes.load(Ordering::SeqCst) == 3
+        });
+        multi.stop();
+    }
 
-        let played = count.load(Ordering::SeqCst);
+    /// A chunk stamped with a generation that a flush has since replaced
+    /// (decoded before the flush) never reaches the backend.
+    #[test]
+    fn chunk_decoded_before_a_flush_is_stale_on_arrival() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let ctl = control();
+        let multi = MultiOutput::spawn(
+            vec![Box::new(RecordingOutput {
+                log: Arc::clone(&log),
+                state: PauseState::new(),
+                gate: None,
+            })],
+            4,
+            Arc::new(AtomicU8::new(100)),
+            2,
+            Arc::clone(&ctl),
+        )
+        .expect("spawn failed");
+
+        let sampled = ctl.generation();
+        ctl.flush();
+        multi
+            .write(Arc::from(vec![1.0f32; 64].as_slice()), sampled)
+            .unwrap();
+        put(&multi, Arc::from(vec![2.0f32; 64].as_slice())).unwrap();
+        multi.stop();
+        assert_eq!(*log.lock(), vec![2.0], "only the post-flush chunk plays");
+    }
+
+    /// A paced secondary gets the decoder's whole start-up burst when its
+    /// queue is sized for it.
+    #[test]
+    fn deep_secondary_queue_absorbs_the_startup_burst() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let chunks = 30;
+        let outputs: Vec<(Box<dyn AudioOutput>, Arc<AtomicU8>)> = vec![
+            (
+                Box::new(CountingOutput {
+                    count: Arc::new(AtomicUsize::new(0)),
+                    state: PauseState::new(),
+                }),
+                Arc::new(AtomicU8::new(100)),
+            ),
+            (
+                Box::new(SlowOutput {
+                    count: Arc::clone(&count),
+                    delay: Duration::from_millis(5),
+                    state: PauseState::new(),
+                }),
+                Arc::new(AtomicU8::new(100)),
+            ),
+        ];
+        let multi = MultiOutput::spawn_with_filters(outputs, Vec::new(), 4, 40, 2, control())
+            .expect("spawn failed");
+        let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
+        for _ in 0..chunks {
+            put(&multi, Arc::clone(&chunk)).unwrap();
+        }
+        wait_until("the secondary to play every chunk", || {
+            count.load(Ordering::SeqCst) == chunks
+        });
+        multi.stop();
+    }
+
+    /// Output that records when it has been stopped, with a slow `write`.
+    struct StopFlagOutput {
+        stopped: Arc<AtomicBool>,
+        state: PauseState,
+    }
+
+    impl AudioOutput for StopFlagOutput {
+        fn start(&mut self) -> rmpd_core::error::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(())
+        }
+        fn stop(&mut self) -> rmpd_core::error::Result<()> {
+            self.stopped.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn pause_state(&self) -> &PauseState {
+            &self.state
+        }
+        fn pause_state_mut(&mut self) -> &mut PauseState {
+            &mut self.state
+        }
+    }
+
+    /// Dropping a `MultiOutput` releases its secondaries before returning, so
+    /// a replacement can claim the same port or file, even with a backlog.
+    #[test]
+    fn drop_releases_secondaries_before_returning() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let outputs: Vec<(Box<dyn AudioOutput>, Arc<AtomicU8>)> = vec![
+            (
+                Box::new(CountingOutput {
+                    count: Arc::new(AtomicUsize::new(0)),
+                    state: PauseState::new(),
+                }),
+                Arc::new(AtomicU8::new(100)),
+            ),
+            (
+                Box::new(StopFlagOutput {
+                    stopped: Arc::clone(&stopped),
+                    state: PauseState::new(),
+                }),
+                Arc::new(AtomicU8::new(100)),
+            ),
+        ];
+        let multi = MultiOutput::spawn_with_filters(outputs, Vec::new(), 4, 16, 2, control())
+            .expect("spawn failed");
+        let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
+        for _ in 0..16 {
+            put(&multi, Arc::clone(&chunk)).unwrap();
+        }
+        drop(multi); // the secondary still has ~0.8 s of backlog queued
         assert!(
-            played < depth,
-            "pause should have discarded most of the backlog instead of playing it \
-             out (played {played} of {depth} queued chunks within 150ms at 50ms/chunk)"
+            stopped.load(Ordering::SeqCst),
+            "the secondary must be stopped when the MultiOutput is dropped"
         );
+    }
 
+    /// Output whose `start` fails a few times first.
+    struct FlakyStartOutput {
+        failures_left: usize,
+        count: Arc<AtomicUsize>,
+        state: PauseState,
+    }
+
+    impl AudioOutput for FlakyStartOutput {
+        fn start(&mut self) -> rmpd_core::error::Result<()> {
+            if self.failures_left > 0 {
+                self.failures_left -= 1;
+                return Err(RmpdError::Player("address in use".into()));
+            }
+            Ok(())
+        }
+        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop(&mut self) -> rmpd_core::error::Result<()> {
+            Ok(())
+        }
+        fn pause_state(&self) -> &PauseState {
+            &self.state
+        }
+        fn pause_state_mut(&mut self) -> &mut PauseState {
+            &mut self.state
+        }
+    }
+
+    /// A secondary that cannot start at first (its port is still being
+    /// released) is retried instead of staying dead.
+    #[test]
+    fn secondary_start_failure_is_retried() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let multi = MultiOutput::spawn(
+            vec![
+                Box::new(CountingOutput {
+                    count: Arc::new(AtomicUsize::new(0)),
+                    state: PauseState::new(),
+                }),
+                Box::new(FlakyStartOutput {
+                    failures_left: 2,
+                    count: Arc::clone(&count),
+                    state: PauseState::new(),
+                }),
+            ],
+            4,
+            Arc::new(AtomicU8::new(100)),
+            2,
+            control(),
+        )
+        .expect("spawn failed");
+        put(&multi, Arc::from(vec![0.0f32; 64].as_slice())).unwrap();
+        wait_until("the retried secondary to play the chunk", || {
+            count.load(Ordering::SeqCst) == 1
+        });
         multi.stop();
     }
 
@@ -708,15 +1178,13 @@ mod tests {
 
         // A first chunk parks the worker inside `write` until the gate opens
         // (FIFO order: it is always the first one the worker takes).
-        multi
-            .write(Arc::from(vec![0.0f32; 64].as_slice()))
-            .expect("write must not fail");
+        put(&multi, Arc::from(vec![0.0f32; 64].as_slice())).expect("write must not fail");
 
         // Queue a batch of old-generation ("stale") chunks, each starting
         // with a distinctive 1.0 sample.
         for _ in 0..8 {
             let chunk: Arc<[f32]> = Arc::from(vec![1.0f32; 64].as_slice());
-            multi.write(chunk).expect("write must not fail");
+            put(&multi, chunk).expect("write must not fail");
         }
 
         // Flush: bump the generation as the engine does before a
@@ -724,7 +1192,7 @@ mod tests {
         ctl.flush();
         for _ in 0..2 {
             let chunk: Arc<[f32]> = Arc::from(vec![2.0f32; 64].as_slice());
-            multi.write(chunk).expect("write must not fail");
+            put(&multi, chunk).expect("write must not fail");
         }
 
         // Let the worker run: everything queued is now either stale (must be
@@ -769,7 +1237,7 @@ mod tests {
         // until the primary channel disconnects.
         let mut saw_err = false;
         for _ in 0..depth_iters() {
-            if multi.write(Arc::clone(&chunk)).is_err() {
+            if put(&multi, Arc::clone(&chunk)).is_err() {
                 saw_err = true;
                 break;
             }
@@ -845,7 +1313,7 @@ mod tests {
         let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
         // One chunk in the stuck worker's hands plus two queued fills it up.
         for _ in 0..3 {
-            multi.write(Arc::clone(&chunk)).unwrap();
+            put(&multi, Arc::clone(&chunk)).unwrap();
         }
         let flusher = {
             let ctl = Arc::clone(&ctl);
@@ -855,9 +1323,7 @@ mod tests {
             })
         };
         let started = std::time::Instant::now();
-        multi
-            .write(Arc::clone(&chunk))
-            .expect("a flush must release a blocked write");
+        put(&multi, Arc::clone(&chunk)).expect("a flush must release a blocked write");
         assert!(started.elapsed() < Duration::from_secs(2));
         flusher.join().unwrap();
 
@@ -887,7 +1353,7 @@ mod tests {
         .expect("spawn failed");
         let chunk: Arc<[f32]> = Arc::from(vec![0.0f32; 64].as_slice());
         for _ in 0..3 {
-            multi.write(Arc::clone(&chunk)).unwrap();
+            put(&multi, Arc::clone(&chunk)).unwrap();
         }
         multi.stop(); // drains the queue before the worker exits
         assert_eq!(ctl.played_frames(), 96);

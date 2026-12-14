@@ -259,6 +259,8 @@ pub fn build_container_tracks(
                 replay_gain_album_peak: container.replay_gain_album_peak,
                 added_at: container.added_at,
                 last_modified: container.last_modified,
+                // An unknown end is stored as `end == start`: the player plays
+                // such a range to EOF and `Range:` prints `start-` (open-ended).
                 range: Some((start, end.unwrap_or(start))),
                 tags,
             }

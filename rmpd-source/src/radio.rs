@@ -19,8 +19,8 @@
 //! `api_url` pins one. Every station is a live stream ([`MusicSource::is_live`]).
 
 use crate::common::{
-    dir_segments, enc, http_client, known_ext, leaf_id, make_song, normalize_base_url, send_bytes,
-    setting_list, urlenc,
+    MAX_IMAGE, dir_segments, enc, fetch_public, http_client, is_http_url, known_ext, leaf_id,
+    make_song, normalize_base_url, require_http_url, send_bytes, setting_list, urlenc,
 };
 use async_trait::async_trait;
 use rmpd_core::config::SourceConfig;
@@ -470,13 +470,16 @@ impl MusicSource for RadioSource {
             .api_get(&format!("/json/url/{}", urlenc(song_id)))
             .await
             && let Some(url) = parse_click_url(&body)
+            && is_http_url(url.trim())
         {
-            return Ok(url);
+            return Ok(url.trim().to_owned());
         }
-        self.station_by_uuid(song_id)
+        let url = self
+            .station_by_uuid(song_id)
             .await?
             .and_then(|s| s.stream_url().map(str::to_owned))
-            .ok_or_else(|| SourceError::NotFound(format!("radio station: {song_id}")))
+            .ok_or_else(|| SourceError::NotFound(format!("radio station: {song_id}")))?;
+        require_http_url(url)
     }
 
     /// Station favicon, when it has one.
@@ -488,11 +491,12 @@ impl MusicSource for RadioSource {
             .favicon
             .as_deref()
             .map(str::trim)
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .filter(|u| is_http_url(u))
         else {
             return Ok(None);
         };
-        match send_bytes(self.http.get(icon)).await {
+        // Favicons are crowd-sourced: never fetch private targets.
+        match fetch_public(icon, MAX_IMAGE, Duration::from_secs(20), None).await {
             Ok(b) if !b.is_empty() => Ok(Some(b)),
             _ => Ok(None),
         }

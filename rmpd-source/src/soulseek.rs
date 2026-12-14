@@ -47,6 +47,8 @@ const DEFAULT_SEARCH_SECS: u32 = 6;
 const SEARCH_RESPONSES: u32 = 60;
 /// How long a peer's listing is reused by the browses that follow.
 const LISTING_TTL: Duration = Duration::from_secs(300);
+/// Most peers whose share listing is cached at once.
+const LISTING_CACHE_MAX: usize = 32;
 
 /// A Soulseek source.
 pub struct SoulseekSource {
@@ -230,12 +232,19 @@ fn children(
 }
 
 impl SoulseekSource {
+    /// A peer's share listing, from the cache or a fresh browse.
+    ///
+    /// The cache lock is never held across the (slow) peer browse, so other
+    /// users' listings stay reachable meanwhile. Expired entries are dropped
+    /// on insert and the cache is capped at [`LISTING_CACHE_MAX`] users.
     async fn listing(&self, user: &str) -> SourceResult<Arc<SharedListing>> {
-        let mut cache = self.listings.lock().await;
-        if let Some((at, listing)) = cache.get(user)
-            && at.elapsed() < LISTING_TTL
         {
-            return Ok(Arc::clone(listing));
+            let cache = self.listings.lock().await;
+            if let Some((at, listing)) = cache.get(user)
+                && at.elapsed() < LISTING_TTL
+            {
+                return Ok(Arc::clone(listing));
+            }
         }
         let listing = Arc::new(
             self.client
@@ -243,9 +252,31 @@ impl SoulseekSource {
                 .await
                 .map_err(|e| map_error(&e, "browse"))?,
         );
-        cache.insert(user.to_owned(), (Instant::now(), Arc::clone(&listing)));
+        let mut cache = self.listings.lock().await;
+        insert_listing(&mut cache, user, Arc::clone(&listing));
         Ok(listing)
     }
+}
+
+/// Insert into the listing cache, evicting expired entries and, past
+/// [`LISTING_CACHE_MAX`], the oldest ones.
+fn insert_listing(
+    cache: &mut HashMap<String, (Instant, Arc<SharedListing>)>,
+    user: &str,
+    listing: Arc<SharedListing>,
+) {
+    cache.retain(|_, (at, _)| at.elapsed() < LISTING_TTL);
+    while cache.len() >= LISTING_CACHE_MAX {
+        let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+    cache.insert(user.to_owned(), (Instant::now(), listing));
 }
 
 #[async_trait]
@@ -395,6 +426,21 @@ mod tests {
             ],
             locked_files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn listing_cache_is_bounded_and_evicts_expired() {
+        let mut cache = HashMap::new();
+        let stale = Instant::now()
+            .checked_sub(LISTING_TTL + Duration::from_secs(1))
+            .expect("monotonic clock far enough from its origin");
+        cache.insert("old".to_owned(), (stale, Arc::new(listing())));
+        for i in 0..(LISTING_CACHE_MAX * 2) {
+            insert_listing(&mut cache, &format!("u{i}"), Arc::new(listing()));
+        }
+        assert!(!cache.contains_key("old"));
+        assert_eq!(cache.len(), LISTING_CACHE_MAX);
+        assert!(cache.contains_key(&format!("u{}", LISTING_CACHE_MAX * 2 - 1)));
     }
 
     fn dirs_and_songs(entries: &[SourceEntry]) -> (Vec<&str>, Vec<&str>) {

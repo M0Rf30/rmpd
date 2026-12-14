@@ -15,7 +15,9 @@
 //! ```
 //!
 //! - `name` (required): the MPD wire name of the command.
-//! - `permission` (optional, default `0`): the required permission bitmask (`u8`).
+//! - `permission` (required): the required permission bitmask (`u8`); write
+//!   `permission = 0` explicitly for commands anyone may run, so a forgotten
+//!   attribute can never silently open a command to everyone.
 //! - `args` (optional): `"MIN..MAX"` argument-count bounds fed into the generated
 //!   `command_arity()` lookup (`MAX == -1` means unlimited). Commands with no
 //!   `args` on any of their variants are omitted from the table (looked up as
@@ -29,7 +31,8 @@ use syn::{Data, DeriveInput, Fields, Lit, parse_macro_input};
 
 /// Derive `command_name(&self) -> &'static str`,
 /// `command_required_permission(&self) -> u8`, and a free
-/// `command_arity(name: &str) -> Option<(i32, i32)>` from `#[command(...)]`
+/// `command_arity(name: &str) -> Option<(i32, i32)>` and
+/// `command_permission(name: &str) -> Option<u8>` from `#[command(...)]`
 /// attributes.
 #[proc_macro_derive(CommandMetadata, attributes(command))]
 pub fn derive_command_metadata(input: TokenStream) -> TokenStream {
@@ -53,12 +56,13 @@ pub fn derive_command_metadata(input: TokenStream) -> TokenStream {
 
     let mut arity_map: HashMap<String, (i32, i32)> = HashMap::new();
     let mut arity_order: Vec<String> = Vec::new();
+    let mut perm_by_name: HashMap<String, u8> = HashMap::new();
 
     for variant in variants {
         let ident = &variant.ident;
 
         let mut cmd_name: Option<String> = None;
-        let mut cmd_perm: u8 = 0;
+        let mut cmd_perm: Option<u8> = None;
         let mut cmd_args: Option<(i32, i32)> = None;
         for attr in &variant.attrs {
             if !attr.path().is_ident("command") {
@@ -78,7 +82,7 @@ pub fn derive_command_metadata(input: TokenStream) -> TokenStream {
                     let value = meta.value()?;
                     let lit: Lit = value.parse()?;
                     if let Lit::Int(i) = lit {
-                        cmd_perm = i.base10_parse()?;
+                        cmd_perm = Some(i.base10_parse()?);
                     } else {
                         return Err(meta.error("expected integer literal for `permission`"));
                     }
@@ -125,6 +129,19 @@ pub fn derive_command_metadata(input: TokenStream) -> TokenStream {
             }
         };
 
+        let Some(cmd_perm) = cmd_perm else {
+            return syn::Error::new_spanned(
+                variant,
+                format!(
+                    "variant `{}` is missing `permission = N` in its `#[command(...)]` attribute \
+                     (use `permission = 0` for commands that need none)",
+                    ident
+                ),
+            )
+            .to_compile_error()
+            .into();
+        };
+
         let pattern = match &variant.fields {
             Fields::Unit => quote! { Self::#ident },
             Fields::Named(_) => quote! { Self::#ident { .. } },
@@ -150,6 +167,7 @@ pub fn derive_command_metadata(input: TokenStream) -> TokenStream {
                 Some(_) => {}
                 None => {
                     arity_map.insert(cmd_name.clone(), arity);
+                    perm_by_name.insert(cmd_name.clone(), cmd_perm);
                     arity_order.push(cmd_name.clone());
                 }
             }
@@ -159,6 +177,11 @@ pub fn derive_command_metadata(input: TokenStream) -> TokenStream {
     let arity_arms = arity_order.iter().map(|n| {
         let (min, max) = arity_map[n];
         quote! { #n => Some((#min, #max)), }
+    });
+
+    let perm_by_name_arms = arity_order.iter().map(|n| {
+        let perm = perm_by_name[n];
+        quote! { #n => Some(#perm), }
     });
 
     let expanded = quote! {
@@ -184,6 +207,17 @@ pub fn derive_command_metadata(input: TokenStream) -> TokenStream {
         fn command_arity(name: &str) -> Option<(i32, i32)> {
             match name {
                 #(#arity_arms)*
+                _ => None,
+            }
+        }
+
+        /// Required permission bitmask by wire name, for the same commands
+        /// as `command_arity` (those with an `args` attribute). Lets a
+        /// caller enforce permissions before the arguments are parsed, as
+        /// MPD does.
+        fn command_permission(name: &str) -> Option<u8> {
+            match name {
+                #(#perm_by_name_arms)*
                 _ => None,
             }
         }

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-/// Search operation tests validating FTS (Full-Text Search) functionality
+/// Search operation tests validating the `search any` substring filter
 ///
-/// These tests validate that rmpd's FTS5-based search produces
+/// These tests validate that rmpd's tag search produces
 /// expected results for various query patterns.
 use crate::common::rmpd_harness::RmpdTestHarness;
 use crate::fixtures::{AudioFormat, FixtureGenerator, TestMetadata};
@@ -107,14 +107,14 @@ fn test_partial_word_search() {
     let song = harness.extract_metadata(path.to_str().unwrap()).unwrap();
     harness.add_song(&song).unwrap();
 
-    // Prefix matching works in FTS5
-    let results = harness.search("Super*").unwrap();
+    // Substring matching finds a partial word
+    let results = harness.search("Super").unwrap();
     assert!(
         !results.is_empty(),
         "Should find songs starting with 'Super'"
     );
 
-    let results = harness.search("Stev*").unwrap();
+    let results = harness.search("Stev").unwrap();
     assert!(
         !results.is_empty(),
         "Should find songs with artist starting with 'Stev'"

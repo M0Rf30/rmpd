@@ -16,23 +16,46 @@ use tracing::{debug, error, info, warn};
 
 use crate::database::Database;
 use crate::metadata::MetadataExtractor;
+use crate::scanner::Visibility;
 
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(300);
 const EVENT_CHANNEL_SIZE: usize = 1024;
 
-pub struct FilesystemWatcher {
-    music_dir: PathBuf,
-    db: Arc<Mutex<Database>>,
-    event_bus: EventBus,
-    debouncer: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
-    /// Maximum directory depth watched below `music_dir`. `None` (the
-    /// default) is unlimited. Matches mpd.conf's `auto_update_depth`
+/// How watched changes are filtered and indexed; the same knobs the full
+/// scan takes, so a watched change never indexes what a scan would skip.
+#[derive(Debug, Clone, Copy)]
+struct WatchPolicy {
+    /// Maximum directory depth handled below the music directory. `None`
+    /// (the default) is unlimited. Matches mpd.conf's `auto_update_depth`
     /// (mpd `src/db/update/InotifyUpdate.cxx`).
     max_depth: Option<u32>,
     /// Mirrors `[playlist].embedded_cue_as_directory` (default `true`): when
     /// `false`, a watched FLAC create/modify never creates embedded-cue
     /// virtual track rows (and clears any that already exist for it).
     embedded_cue_as_directory: bool,
+    /// Follow symlinks that resolve inside / outside the music directory
+    /// (`follow_inside_symlinks` / `follow_outside_symlinks`, default `true`).
+    follow_inside_symlinks: bool,
+    follow_outside_symlinks: bool,
+}
+
+impl Default for WatchPolicy {
+    fn default() -> Self {
+        Self {
+            max_depth: None,
+            embedded_cue_as_directory: true,
+            follow_inside_symlinks: true,
+            follow_outside_symlinks: true,
+        }
+    }
+}
+
+pub struct FilesystemWatcher {
+    music_dir: PathBuf,
+    db: Arc<Mutex<Database>>,
+    event_bus: EventBus,
+    debouncer: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
+    policy: WatchPolicy,
 }
 
 impl fmt::Debug for FilesystemWatcher {
@@ -52,21 +75,28 @@ impl FilesystemWatcher {
             db,
             event_bus,
             debouncer: None,
-            max_depth: None,
-            embedded_cue_as_directory: true,
+            policy: WatchPolicy::default(),
         })
     }
 
     /// Mirrors `[playlist].embedded_cue_as_directory` (default `true`).
     pub fn set_embedded_cue_as_directory(&mut self, enabled: bool) {
-        self.embedded_cue_as_directory = enabled;
+        self.policy.embedded_cue_as_directory = enabled;
+    }
+
+    /// Mirrors the `follow_inside_symlinks` / `follow_outside_symlinks`
+    /// settings the scanner uses (both default `true`): watched changes under
+    /// a symlink the policy refuses are ignored, as a full scan would.
+    pub fn set_symlink_policy(&mut self, follow_inside: bool, follow_outside: bool) {
+        self.policy.follow_inside_symlinks = follow_inside;
+        self.policy.follow_outside_symlinks = follow_outside;
     }
 
     /// Bounds event processing to `depth` directory levels below the music
     /// directory (`None` = unlimited, the default). Matches mpd.conf's
     /// `auto_update_depth`.
     pub fn set_max_depth(&mut self, depth: Option<u32>) {
-        self.max_depth = depth;
+        self.policy.max_depth = depth;
     }
 
     /// Start watching the music directory
@@ -77,8 +107,7 @@ impl FilesystemWatcher {
         let db = Arc::clone(&self.db);
         let event_bus = self.event_bus.clone();
         let music_dir = self.music_dir.clone();
-        let embedded_cue_as_directory = self.embedded_cue_as_directory;
-        let max_depth = self.max_depth;
+        let policy = self.policy;
 
         // Create debouncer
         let debouncer = new_debouncer(
@@ -113,15 +142,8 @@ impl FilesystemWatcher {
                 match result {
                     Ok(events) => {
                         for event in events {
-                            if let Err(e) = handle_fs_event(
-                                &event,
-                                &music_dir,
-                                &db,
-                                &event_bus,
-                                max_depth,
-                                embedded_cue_as_directory,
-                            )
-                            .await
+                            if let Err(e) =
+                                handle_fs_event(&event, &music_dir, &db, &event_bus, &policy).await
                             {
                                 error!("failed to handle filesystem event: {}", e);
                             }
@@ -174,34 +196,28 @@ fn exceeds_max_depth(music_dir: &Path, path: &Path, max_depth: Option<u32>) -> b
     depth > max_depth
 }
 
-/// Whether `path`, somewhere under `music_dir`, is excluded by a
-/// `.mpdignore` file along its ancestor chain — the same parent-inherited
-/// semantics `Scanner::collect_audio_files` applies during a full scan (mpd
-/// `src/db/update/ExcludeList.cxx`), so a watched change under an ignored
-/// path never resurrects it between scans.
-fn is_path_mpdignore_excluded(music_dir: &Path, path: &Path) -> bool {
+/// Whether a change at `path` may touch the database: every component below
+/// `music_dir` is visible to the scanner (not hidden, not matched by an own or
+/// inherited `.mpdignore`, not a symlink the policy refuses; see
+/// [`Visibility`]), so a watched change under a skipped path never resurrects
+/// it between scans. `music_dir` itself and paths outside it are left to the
+/// callers' own checks.
+fn is_path_visible(music_dir: &Path, path: &Path, policy: &WatchPolicy) -> bool {
     let Ok(rel) = path.strip_prefix(music_dir) else {
+        return true;
+    };
+    if rel.as_os_str().is_empty() {
+        return true;
+    }
+    let Some(rel) = rel.to_str() else {
         return false;
     };
-
-    let mut dir = music_dir.to_path_buf();
-    let mut patterns = crate::scanner::load_mpdignore(&dir);
-    let components: Vec<_> = rel.components().collect();
-
-    for (i, component) in components.iter().enumerate() {
-        let name = component.as_os_str().to_string_lossy();
-        if crate::scanner::is_mpdignore_excluded(&patterns, &name) {
-            return true;
-        }
-        if i + 1 < components.len() {
-            // Not the leaf yet: `component` is a directory we're about to
-            // descend into, so pick up its own `.mpdignore` for the next level.
-            dir.push(component.as_os_str());
-            patterns.extend(crate::scanner::load_mpdignore(&dir));
-        }
-    }
-
-    false
+    Visibility::new(
+        music_dir,
+        policy.follow_inside_symlinks,
+        policy.follow_outside_symlinks,
+    )
+    .entry_visible(rel)
 }
 
 async fn handle_fs_event(
@@ -209,17 +225,12 @@ async fn handle_fs_event(
     music_dir: &Path,
     db: &Arc<Mutex<Database>>,
     event_bus: &EventBus,
-    max_depth: Option<u32>,
-    embedded_cue_as_directory: bool,
+    policy: &WatchPolicy,
 ) -> Result<()> {
-    // Filter out non-audio files and hidden files
+    let embedded_cue_as_directory = policy.embedded_cue_as_directory;
+    // Hidden names and ignored paths are rejected up front by
+    // `is_path_visible`, so this only classifies by extension.
     let is_audio_file = |path: &Path| -> bool {
-        if let Some(name) = path.file_name()
-            && name.to_string_lossy().starts_with('.')
-        {
-            return false; // Skip hidden files
-        }
-
         path.extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(crate::metadata::MetadataExtractor::is_supported_extension)
@@ -228,8 +239,8 @@ async fn handle_fs_event(
     match event.kind {
         EventKind::Create(_) | EventKind::Modify(_) => {
             for path in &event.paths {
-                if exceeds_max_depth(music_dir, path, max_depth)
-                    || is_path_mpdignore_excluded(music_dir, path)
+                if exceeds_max_depth(music_dir, path, policy.max_depth)
+                    || !is_path_visible(music_dir, path, policy)
                 {
                     continue;
                 }
@@ -242,14 +253,7 @@ async fn handle_fs_event(
                         event.kind,
                         EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
                     ) {
-                        rescan_appeared_directory(
-                            path,
-                            music_dir,
-                            db,
-                            event_bus,
-                            embedded_cue_as_directory,
-                        )
-                        .await?;
+                        rescan_appeared_directory(path, music_dir, db, event_bus, policy).await?;
                     }
                     continue;
                 }
@@ -359,8 +363,8 @@ async fn handle_fs_event(
         }
         EventKind::Remove(_) => {
             for path in &event.paths {
-                if exceeds_max_depth(music_dir, path, max_depth)
-                    || is_path_mpdignore_excluded(music_dir, path)
+                if exceeds_max_depth(music_dir, path, policy.max_depth)
+                    || !is_path_visible(music_dir, path, policy)
                 {
                     continue;
                 }
@@ -452,7 +456,7 @@ async fn prune_if_vanished_directory(
     }
 
     debug!("directory vanished, pruning rows under: {}", rel_str);
-    remove_rows_under(db, event_bus, &rel_str).await
+    remove_rows_under(db, event_bus, music_dir, &rel_str).await
 }
 
 /// If `path` is an existing directory strictly below `music_dir` (and not
@@ -464,17 +468,14 @@ async fn rescan_appeared_directory(
     music_dir: &Path,
     db: &Arc<Mutex<Database>>,
     event_bus: &EventBus,
-    embedded_cue_as_directory: bool,
+    policy: &WatchPolicy,
 ) -> Result<()> {
     let Ok(rel) = path.strip_prefix(music_dir) else {
         return Ok(());
     };
-    if rel.as_os_str().is_empty()
-        || rel
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-        || !path.is_dir()
-    {
+    // Visibility (hidden, ignored, symlink policy) is checked by the caller
+    // and again by `scan_subtree`.
+    if rel.as_os_str().is_empty() || !path.is_dir() {
         return Ok(());
     }
 
@@ -483,13 +484,18 @@ async fn rescan_appeared_directory(
     let scan_bus = event_bus.clone();
     let music_dir = music_dir.to_path_buf();
     let path = path.to_path_buf();
+    let policy = *policy;
     let parent_rel = rel
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let deleted = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
         let scanner = crate::scanner::Scanner::new(scan_bus, true)
-            .with_embedded_cue_as_directory(embedded_cue_as_directory);
+            .with_symlink_policy(
+                policy.follow_inside_symlinks,
+                policy.follow_outside_symlinks,
+            )
+            .with_embedded_cue_as_directory(policy.embedded_cue_as_directory);
         let db_guard = db_for_task.blocking_lock();
         scanner.scan_subtree(&db_guard, &music_dir, &path)?;
         prune_vanished_sibling_dirs(&db_guard, &music_dir, &parent_rel)
@@ -562,13 +568,21 @@ fn prune_vanished_sibling_dirs(
 async fn remove_rows_under(
     db: &Arc<Mutex<Database>>,
     event_bus: &EventBus,
+    music_dir: &Path,
     rel: &str,
 ) -> Result<()> {
     let db_for_task = Arc::clone(db);
     let rel_for_db = rel.to_string();
+    let music_dir = music_dir.to_path_buf();
     let deleted = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
         let db_guard = db_for_task.blocking_lock();
-        let paths = db_guard.list_local_song_paths_under(&rel_for_db)?;
+        // Only rows whose file is really gone: a sibling that merely shares a
+        // name prefix, or one recreated meanwhile, must keep its row.
+        let paths: Vec<String> = db_guard
+            .list_local_song_paths_under(&rel_for_db)?
+            .into_iter()
+            .filter(|path| !music_dir.join(path).exists())
+            .collect();
         db_guard.delete_songs_by_paths(&paths)
     })
     .await
@@ -628,7 +642,7 @@ mod tests {
         // The file was never created on disk: the path no longer exists.
         let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
             .add_path(music_dir.join("song.flac"));
-        handle_fs_event(&event, &music_dir, &db, &event_bus, None, true)
+        handle_fs_event(&event, &music_dir, &db, &event_bus, &WatchPolicy::default())
             .await
             .expect("handle the synthetic event");
 
@@ -667,7 +681,7 @@ mod tests {
 
         let event = Event::new(EventKind::Create(notify::event::CreateKind::Folder))
             .add_path(music_dir.join("new"));
-        handle_fs_event(&event, &music_dir, &db, &event_bus, None, true)
+        handle_fs_event(&event, &music_dir, &db, &event_bus, &WatchPolicy::default())
             .await
             .expect("handle the synthetic event");
 
@@ -723,7 +737,7 @@ mod tests {
 
         // `dir` was never created on disk: the directory no longer exists.
         let event = Event::new(kind).add_path(music_dir.join("dir"));
-        handle_fs_event(&event, &music_dir, &db, &event_bus, None, true)
+        handle_fs_event(&event, &music_dir, &db, &event_bus, &WatchPolicy::default())
             .await
             .expect("handle the synthetic event");
 
@@ -809,7 +823,7 @@ mod tests {
         std::fs::remove_dir(&music_dir).expect("remove music dir to simulate vanish");
         let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
             .add_path(music_dir.clone());
-        handle_fs_event(&event, &music_dir, &db, &event_bus, None, true)
+        handle_fs_event(&event, &music_dir, &db, &event_bus, &WatchPolicy::default())
             .await
             .expect("handle the synthetic event");
 
@@ -825,5 +839,131 @@ mod tests {
             rx.try_recv().is_err(),
             "no SongDeleted should be emitted when refusing to prune the whole library"
         );
+    }
+
+    fn db_with_music() -> (tempfile::TempDir, std::path::PathBuf, Arc<Mutex<Database>>) {
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let music_dir = temp_dir.path().join("music");
+        std::fs::create_dir(&music_dir).expect("create music dir");
+        let database = Database::open(temp_dir.path().join("test.db").to_str().unwrap())
+            .expect("open database");
+        (temp_dir, music_dir, Arc::new(Mutex::new(database)))
+    }
+
+    fn fixture_flac() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/samples/basic.flac")
+    }
+
+    async fn created(music_dir: &Path, rel: &str, policy: &WatchPolicy, db: &Arc<Mutex<Database>>) {
+        let event = Event::new(EventKind::Create(notify::event::CreateKind::File))
+            .add_path(music_dir.join(rel));
+        handle_fs_event(&event, music_dir, db, &EventBus::new(), policy)
+            .await
+            .expect("handle the synthetic event");
+    }
+
+    /// A file below a hidden directory is hidden, whatever its own name.
+    #[tokio::test]
+    async fn file_below_a_hidden_directory_is_not_indexed() {
+        let (_t, music_dir, db) = db_with_music();
+        std::fs::create_dir(music_dir.join(".hid")).unwrap();
+        std::fs::copy(fixture_flac(), music_dir.join(".hid/a.flac")).unwrap();
+        std::fs::copy(fixture_flac(), music_dir.join("b.flac")).unwrap();
+
+        created(&music_dir, ".hid/a.flac", &WatchPolicy::default(), &db).await;
+        created(&music_dir, "b.flac", &WatchPolicy::default(), &db).await;
+
+        let db = db.lock().await;
+        assert!(db.get_song_by_path(".hid/a.flac").unwrap().is_none());
+        assert!(db.get_song_by_path("b.flac").unwrap().is_some());
+    }
+
+    /// The scanner's symlink policy applies to watched changes too.
+    #[tokio::test]
+    async fn symlink_policy_applies_to_watched_files() {
+        let (_t, music_dir, db) = db_with_music();
+        std::fs::create_dir(music_dir.join("real")).unwrap();
+        std::fs::copy(fixture_flac(), music_dir.join("real/x.flac")).unwrap();
+        std::os::unix::fs::symlink(music_dir.join("real"), music_dir.join("link")).unwrap();
+
+        let refuse = WatchPolicy {
+            follow_inside_symlinks: false,
+            ..WatchPolicy::default()
+        };
+        created(&music_dir, "link/x.flac", &refuse, &db).await;
+        assert!(
+            db.lock()
+                .await
+                .get_song_by_path("link/x.flac")
+                .unwrap()
+                .is_none()
+        );
+
+        created(&music_dir, "link/x.flac", &WatchPolicy::default(), &db).await;
+        assert!(
+            db.lock()
+                .await
+                .get_song_by_path("link/x.flac")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A vanished `rock` directory must not take the `Rock` rows with it
+    /// (case-exact prefix), and only rows whose file is gone are deleted.
+    #[tokio::test]
+    async fn vanished_directory_prunes_only_its_own_case_exact_rows() {
+        let (_t, music_dir, db) = db_with_music();
+        std::fs::create_dir(music_dir.join("Rock")).unwrap();
+        std::fs::copy(fixture_flac(), music_dir.join("Rock/a.flac")).unwrap();
+        {
+            let db = db.lock().await;
+            db.add_song(&local_song("Rock/a.flac")).unwrap();
+            db.add_song(&local_song("rock/b.flac")).unwrap();
+        }
+        let event =
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(music_dir.join("rock"));
+        handle_fs_event(
+            &event,
+            &music_dir,
+            &db,
+            &EventBus::new(),
+            &WatchPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+        let db = db.lock().await;
+        assert!(db.get_song_by_path("rock/b.flac").unwrap().is_none());
+        assert!(db.get_song_by_path("Rock/a.flac").unwrap().is_some());
+    }
+
+    /// Removing an embedded-cue container FLAC leaves no virtual directory row.
+    #[tokio::test]
+    async fn removed_container_drops_its_virtual_directory_row() {
+        let (_t, music_dir, db) = db_with_music();
+        {
+            let db = db.lock().await;
+            db.add_song(&local_song("x.flac")).unwrap();
+            let mut track = local_song("x.flac/track0001");
+            track.range = Some((0.0, 1.0));
+            db.sync_container_tracks("x.flac", &[track]).unwrap();
+        }
+        let event =
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(music_dir.join("x.flac"));
+        handle_fs_event(
+            &event,
+            &music_dir,
+            &db,
+            &EventBus::new(),
+            &WatchPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+        let db = db.lock().await;
+        assert!(db.get_song_by_path("x.flac/track0001").unwrap().is_none());
+        assert!(db.get_directory_mtime("x.flac").unwrap().is_none());
     }
 }

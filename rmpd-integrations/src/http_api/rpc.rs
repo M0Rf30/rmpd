@@ -18,6 +18,8 @@ use std::time::Duration;
 pub const PARSE_ERROR: i64 = -32700;
 /// The JSON sent is not a valid request object.
 pub const INVALID_REQUEST: i64 = -32600;
+/// Most calls accepted in one batch request.
+pub const MAX_BATCH: usize = 50;
 /// The method does not exist.
 pub const METHOD_NOT_FOUND: i64 = -32601;
 /// Invalid method parameters.
@@ -599,6 +601,15 @@ pub async fn handle_body(player: &dyn PlayerHandle, body: &str) -> Option<String
                     .to_string(),
                 );
             }
+            if items.len() > MAX_BATCH {
+                return Some(
+                    failure(
+                        &Value::Null,
+                        &RpcError::new(INVALID_REQUEST, "Invalid Request: batch too large"),
+                    )
+                    .to_string(),
+                );
+            }
             let mut replies = Vec::new();
             for item in &items {
                 if let Some(reply) = handle_one(player, item).await {
@@ -624,6 +635,30 @@ mod tests {
     async fn call(player: &MockPlayer, request: Value) -> Value {
         let reply = handle_body(player, &request.to_string()).await.unwrap();
         serde_json::from_str(&reply).unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_batch_is_rejected_without_running_it() {
+        let player = MockPlayer::with_queue();
+        let one = req("core.mixer.get_volume", Value::Null);
+        let ok: Vec<Value> = (0..MAX_BATCH).map(|_| one.clone()).collect();
+        let reply = handle_body(&player, &Value::Array(ok).to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            MAX_BATCH
+        );
+        let too_many: Vec<Value> = (0..=MAX_BATCH).map(|_| one.clone()).collect();
+        let reply = handle_body(&player, &Value::Array(too_many).to_string())
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(v["error"]["code"], INVALID_REQUEST);
     }
 
     fn req(method: &str, params: Value) -> Value {

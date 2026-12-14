@@ -51,3 +51,15 @@ async fn test_getfingerprint_response_format() {
         assert!(response.contains("chromaprint: "));
     }
 }
+
+#[tokio::test]
+async fn test_getfingerprint_absolute_path_is_not_an_existence_oracle() {
+    let state = AppState::with_paths("/tmp/db".to_string(), "/tmp".to_string());
+
+    // An existing and a missing absolute path must be indistinguishable.
+    let existing = fingerprint::handle_getfingerprint_command(&state, "/etc/passwd").await;
+    let missing = fingerprint::handle_getfingerprint_command(&state, "/etc/no-such-file-xyz").await;
+    assert!(existing.contains("File not found"), "got: {existing}");
+    assert!(!existing.contains("outside"), "got: {existing}");
+    assert!(missing.contains("File not found"), "got: {missing}");
+}

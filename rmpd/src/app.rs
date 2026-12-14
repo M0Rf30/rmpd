@@ -22,8 +22,9 @@ pub struct Launch {
     /// instead of binding `bind_address` and `network.unix_socket` — like MPD,
     /// which skips its own listeners whenever activation fds exist.
     pub activated: Option<Activated>,
-    /// TCP listener bound before `--daemonize` forked, so a busy port is
-    /// reported to the launcher. Used in place of binding `bind_address`.
+    /// TCP listener bound before any startup side effect (and before
+    /// `--daemonize` forks), so a busy port fails the launch up front. Used in
+    /// place of binding `bind_address`.
     pub tcp: Option<std::net::TcpListener>,
     /// The log file in use, re-opened on `SIGHUP` (logrotate).
     pub log: Option<ReopenableFile>,
@@ -380,6 +381,7 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
         &config.network,
         &config.integration,
     ));
+    warn_unprotected_http_api(&config.network, &integration_cfgs);
     let mut integration_handles = rmpd_integrations::spawn_integrations(
         &integration_cfgs,
         &state.event_bus,
@@ -411,6 +413,10 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
                 &db_path,
                 &music_dir,
                 config.database.auto_update_depth,
+                (
+                    config.general.follow_inside_symlinks,
+                    config.general.follow_outside_symlinks,
+                ),
             )
             .await
             {
@@ -618,6 +624,38 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
     Ok(())
 }
 
+/// Names of enabled `http` integrations that have no `token`, when the MPD
+/// protocol is password-protected. The HTTP API drives the same commands
+/// without the MPD password, so such a setup is protected only on one door.
+fn unprotected_http_apis(
+    network: &rmpd_core::config::NetworkConfig,
+    integrations: &[rmpd_core::config::IntegrationConfig],
+) -> Vec<String> {
+    let mpd_protected =
+        network.password.as_deref().is_some_and(|p| !p.is_empty()) || !network.passwords.is_empty();
+    if !mpd_protected {
+        return Vec::new();
+    }
+    integrations
+        .iter()
+        .filter(|c| c.enabled && c.integration_type == "http" && c.setting_str("token").is_none())
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+fn warn_unprotected_http_api(
+    network: &rmpd_core::config::NetworkConfig,
+    integrations: &[rmpd_core::config::IntegrationConfig],
+) {
+    for name in unprotected_http_apis(network, integrations) {
+        warn!(
+            %name,
+            "an MPD password is set but the http integration has no `token`: \
+             the HTTP API accepts every command without authentication"
+        );
+    }
+}
+
 /// Whether the device rmpd was playing through has disappeared from the device
 /// list, returning its name. A move between two listed devices (speakers and
 /// headphones) is not a loss.
@@ -642,6 +680,7 @@ async fn start_filesystem_watch(
     db_path: &str,
     music_dir: &str,
     auto_update_depth: Option<u32>,
+    (follow_inside, follow_outside): (bool, bool),
 ) -> Result<rmpd_library::FilesystemWatcher> {
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -654,6 +693,7 @@ async fn start_filesystem_watch(
     )?;
     watcher.set_max_depth(auto_update_depth);
     watcher.set_embedded_cue_as_directory(state.embedded_cue_as_directory);
+    watcher.set_symlink_policy(follow_inside, follow_outside);
     watcher.start().await?;
     info!("filesystem watcher started for {}", music_dir);
     Ok(watcher)
@@ -777,8 +817,9 @@ async fn restore_state(
     // `replay_gain_mode` leaves the current volume / configured mode alone.
     {
         let mut status = state.status.write().await;
+        // A hand-edited state file may hold > 100; `status.volume` is a percentage.
         if let Some(volume) = saved_state.volume {
-            status.volume = volume;
+            status.volume = volume.min(100);
         }
         status.random = saved_state.random;
         status.repeat = saved_state.repeat;
@@ -806,7 +847,7 @@ async fn restore_state(
         // Software mixers take the persisted volume (hardware mixers keep the
         // level the device already has, like MPD).
         if let Some(volume) = saved_state.volume {
-            engine.restore_volume(volume);
+            engine.restore_volume(volume.min(100));
         }
     }
 
@@ -1082,6 +1123,27 @@ mod tests {
         );
     }
 
+    /// A hand-edited `sw_volume` above 100 must not put the status over 100.
+    #[tokio::test]
+    async fn restore_clamps_out_of_range_volume() {
+        let dir = temp_dir("restore-vol");
+        let state = AppState::new();
+        let saved = SavedState {
+            volume: Some(250),
+            ..SavedState::default()
+        };
+        restore_state(
+            &state,
+            saved,
+            dir.join("db.sqlite").to_str().unwrap(),
+            "/nonexistent",
+            false,
+        )
+        .await;
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(state.status.read().await.volume, 100);
+    }
+
     /// A saved `state: pause` with a `time:` must survive a failing seek (an
     /// unseekable source such as a radio stream, or a song that cannot be
     /// decoded): the restore carries on instead of bailing out before the
@@ -1156,5 +1218,26 @@ mod device_loss_tests {
     fn nothing_is_reported_without_a_previous_device() {
         let listed = names(&["Speakers"]);
         assert_eq!(lost_device(None, Some("Speakers"), &listed), None);
+    }
+
+    #[test]
+    fn http_api_without_token_is_flagged_only_when_mpd_has_a_password() {
+        let http = |name: &str, token: Option<&str>| {
+            let mut settings = toml::Table::new();
+            if let Some(t) = token {
+                settings.insert("token".into(), toml::Value::String(t.into()));
+            }
+            rmpd_core::config::IntegrationConfig {
+                name: name.into(),
+                integration_type: "http".into(),
+                enabled: true,
+                settings,
+            }
+        };
+        let cfgs = vec![http("open", None), http("guarded", Some("s3cret"))];
+        let mut network = rmpd_core::config::NetworkConfig::default();
+        assert!(unprotected_http_apis(&network, &cfgs).is_empty());
+        network.password = Some("pw".into());
+        assert_eq!(unprotected_http_apis(&network, &cfgs), vec!["open"]);
     }
 }

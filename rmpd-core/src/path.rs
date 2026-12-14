@@ -132,6 +132,33 @@ pub fn is_uri(s: &str) -> bool {
     }
 }
 
+/// Strip secrets from a `scheme://` URI for logging: the `user:password@`
+/// userinfo and everything from the first `?` (query string) on. Input that
+/// is not a URI, or has nothing to redact, is returned unchanged (borrowed).
+#[must_use]
+pub fn redact_uri(uri: &str) -> std::borrow::Cow<'_, str> {
+    if !is_uri(uri) {
+        return std::borrow::Cow::Borrowed(uri);
+    }
+    // is_uri guarantees "://" is present.
+    let auth_start = uri.find("://").map_or(0, |i| i + 3);
+    let end = uri.find('?').unwrap_or(uri.len());
+    let body = &uri[..end];
+    let authority_end = body[auth_start..]
+        .find('/')
+        .map_or(body.len(), |i| auth_start + i);
+    let userinfo_end = body[auth_start..authority_end]
+        .rfind('@')
+        .map(|i| auth_start + i + 1);
+    if userinfo_end.is_none() && end == uri.len() {
+        return std::borrow::Cow::Borrowed(uri);
+    }
+    let mut out = String::with_capacity(body.len());
+    out.push_str(&body[..auth_start]);
+    out.push_str(&body[userinfo_end.unwrap_or(auth_start)..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Mirrors MPD's `uri_safe_local()`: a non-empty `/`-separated path with no
 /// `.` or `..` segments (used to validate client-supplied relative paths
 /// before joining them onto the music directory, e.g. the legacy `base`
@@ -186,6 +213,31 @@ pub fn compare_db_path(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_uri_strips_userinfo_and_query() {
+        assert_eq!(
+            redact_uri("http://user:pw@host:8000/s.mp3?token=abc"),
+            "http://host:8000/s.mp3"
+        );
+        assert_eq!(redact_uri("smb://user:pw@host/share"), "smb://host/share");
+        assert_eq!(redact_uri("https://host/x?k=a@b"), "https://host/x");
+        // '@' in the path is not userinfo.
+        assert_eq!(redact_uri("http://host/a@b"), "http://host/a@b");
+        // A '@' in the query only must not eat the host.
+        assert_eq!(redact_uri("http://host?u=a@b"), "http://host");
+    }
+
+    #[test]
+    fn redact_uri_leaves_other_input_borrowed() {
+        for s in ["http://host/stream", "dir/song@x.flac", "/abs/p?q", ""] {
+            assert!(
+                matches!(redact_uri(s), std::borrow::Cow::Borrowed(_)),
+                "{s}"
+            );
+            assert_eq!(redact_uri(s), s);
+        }
+    }
 
     #[test]
     fn is_uri_detects_schemes() {

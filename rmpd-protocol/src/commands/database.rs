@@ -144,7 +144,11 @@ use super::utils::{
 /// `uri_safe_local`), then canonicalizing and bounds-checking the result
 /// like `getfingerprint`'s resolver does. If the resolved path does not
 /// exist yet, the lexical (non-canonicalized) join is returned so callers
-/// can still produce a "no such file" error instead of "malformed".
+/// can still produce a "no such file" error instead of "malformed" — but
+/// only when its deepest existing ancestor canonicalizes inside the music
+/// directory. A missing leaf under a symlinked directory that points
+/// outside (`link/nonexistent.mp3`) fails closed, so callers never go on to
+/// read siblings (e.g. `cover.*`) from outside the music tree.
 pub(crate) fn resolve_safe_music_path(
     music_dir: &str,
     uri: &str,
@@ -152,19 +156,31 @@ pub(crate) fn resolve_safe_music_path(
     if !rmpd_core::path::uri_safe_local(uri) {
         return Err(());
     }
+    let music_dir_canonical = std::path::PathBuf::from(music_dir)
+        .canonicalize()
+        .map_err(|_| ())?;
     let path = std::path::PathBuf::from(music_dir).join(uri);
     match path.canonicalize() {
         Ok(canonical) => {
-            let music_dir_canonical = std::path::PathBuf::from(music_dir)
-                .canonicalize()
-                .map_err(|_| ())?;
             if canonical.starts_with(&music_dir_canonical) {
                 Ok(canonical)
             } else {
                 Err(())
             }
         }
-        Err(_) => Ok(path),
+        Err(_) => {
+            // `ancestors()` yields `path` itself first, which just failed.
+            let existing = path
+                .ancestors()
+                .skip(1)
+                .find_map(|a| a.canonicalize().ok())
+                .ok_or(())?;
+            if existing.starts_with(&music_dir_canonical) {
+                Ok(path)
+            } else {
+                Err(())
+            }
+        }
     }
 }
 
@@ -359,6 +375,34 @@ pub async fn handle_list_command(
             group_lowers.push(gl);
         }
 
+        // Unfiltered, ungrouped `list TAG` (by far the most common form:
+        // `list artist`, `list album`) is a `SELECT DISTINCT` over the tag
+        // table; it must not materialize every song with all of its tags.
+        if filters.is_empty() && group_lowers.is_empty() {
+            let values = match db.list_tag_values(&tag_lower) {
+                Ok(v) => v,
+                Err(e) => {
+                    return ResponseBuilder::error(
+                        ACK_ERROR_SYS,
+                        0,
+                        "list",
+                        &format!("query error: {e}"),
+                    );
+                }
+            };
+            let name = rmpd_core::song::canonical_tag_name(&tag_lower);
+            let (start, end) = window.unwrap_or((0, u32::MAX));
+            let mut resp = ResponseBuilder::new();
+            for value in values
+                .iter()
+                .skip(start as usize)
+                .take(end.saturating_sub(start) as usize)
+            {
+                resp.field(name, value);
+            }
+            return resp.ok();
+        }
+
         let songs = match query_songs(&db) {
             Ok(s) => s,
             Err(e) => return e,
@@ -438,6 +482,32 @@ async fn handle_count_core(
         }
         // Note: an empty string value is valid (e.g. `count title ""` finds
         // songs with a blank title).
+
+        // `count group TAG` with no filter: aggregate in SQL instead of
+        // loading every song.
+        if filters.is_empty()
+            && let Some(group_tag) = group_lower.as_deref()
+        {
+            let rows = match db.count_by_tag(group_tag) {
+                Ok(r) => r,
+                Err(e) => {
+                    return ResponseBuilder::error(
+                        ACK_ERROR_SYS,
+                        0,
+                        cmd,
+                        &format!("query error: {e}"),
+                    );
+                }
+            };
+            let tag_key = rmpd_core::song::canonical_tag_name(group_tag);
+            let mut resp = ResponseBuilder::new();
+            for (value, count, playtime) in &rows {
+                resp.field(tag_key, value);
+                resp.field("songs", count);
+                resp.field("playtime", playtime.floor() as u64);
+            }
+            return resp.ok();
+        }
 
         let songs = if filters.is_empty() {
             match db.get_all_songs() {
@@ -862,8 +932,14 @@ pub async fn handle_albumart_command(
         (local_cache_key(&music_dir, &absolute, uri), absolute)
     });
 
+    let music_dir_for_cover = music_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        rmpd_library::find_external_cover(&dir, offset, binary_limit)
+        rmpd_library::find_external_cover(
+            std::path::Path::new(&music_dir_for_cover),
+            &dir,
+            offset,
+            binary_limit,
+        )
     })
     .await
     {
@@ -1482,13 +1558,27 @@ pub async fn handle_listfiles_command(state: &AppState, uri: Option<&str>) -> St
             return ResponseBuilder::error(ACK_ERROR_ARG, 0, "listfiles", "Malformed URI");
         }
 
+        let path_owned = path.to_string();
         let full_path = if path.is_empty() {
             std::path::PathBuf::from(music_dir)
         } else {
-            std::path::PathBuf::from(music_dir).join(path)
+            // Canonicalize and bounds-check: a symlinked directory pointing
+            // outside the music directory must not be listed. A rejected
+            // path gets the error a missing one would, so the response does
+            // not reveal what lies outside.
+            match resolve_safe_music_path(music_dir, path) {
+                Ok(p) => p,
+                Err(()) => {
+                    return ResponseBuilder::error(
+                        ACK_ERROR_SYS,
+                        0,
+                        "listfiles",
+                        &format!("Failed to open {path}: No such file or directory"),
+                    );
+                }
+            }
         };
 
-        let path_owned = path.to_string();
         let fs_result = tokio::task::spawn_blocking(move || {
             match std::fs::read_dir(&full_path) {
                 Ok(entries) => {
@@ -1543,10 +1633,12 @@ pub async fn handle_listfiles_command(state: &AppState, uri: Option<&str>) -> St
                             52, // ACK_ERROR_SYS
                             0,
                             "listfiles",
-                            // Strip the " (os error N)" suffix from Rust's error message
+                            // Strip the " (os error N)" suffix from Rust's error message.
+                            // Report the client's relative path, never the
+                            // absolute music directory.
                             &format!(
                                 "Failed to open {}: {}",
-                                full_path.display(),
+                                path_owned,
                                 e.to_string().split(" (os error ").next().unwrap_or(""),
                             ),
                         ))
@@ -1700,5 +1792,91 @@ pub async fn handle_readcomments_command(state: &AppState, uri: &str) -> String 
         Ok(Ok(s)) => s,
         Ok(Err(s)) => s,
         Err(_) => internal_error("readcomments"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// `(music, outside)` temp dirs; `music/link -> outside`.
+    fn music_with_escaping_link() -> (tempfile::TempDir, tempfile::TempDir) {
+        let music = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("cover.jpg"), b"secret").unwrap();
+        std::fs::write(outside.path().join("real.mp3"), b"x").unwrap();
+        symlink(outside.path(), music.path().join("link")).unwrap();
+        (music, outside)
+    }
+
+    #[test]
+    fn missing_leaf_under_an_escaping_symlink_fails_closed() {
+        let (music, _outside) = music_with_escaping_link();
+        let dir = music.path().to_str().unwrap();
+        // An existing file behind the link was already rejected...
+        assert!(resolve_safe_music_path(dir, "link/real.mp3").is_err());
+        // ...and so must a missing one (it used to return the lexical join).
+        assert!(resolve_safe_music_path(dir, "link/nonexistent.mp3").is_err());
+        assert!(resolve_safe_music_path(dir, "link/deeper/nonexistent.mp3").is_err());
+    }
+
+    #[test]
+    fn missing_leaf_inside_the_music_dir_is_still_resolved() {
+        let music = tempfile::tempdir().unwrap();
+        std::fs::create_dir(music.path().join("album")).unwrap();
+        let dir = music.path().to_str().unwrap();
+        let resolved = resolve_safe_music_path(dir, "album/missing.mp3").unwrap();
+        assert!(resolved.ends_with("album/missing.mp3"));
+        let resolved = resolve_safe_music_path(dir, "nodir/missing.mp3").unwrap();
+        assert!(resolved.ends_with("nodir/missing.mp3"));
+    }
+
+    #[tokio::test]
+    async fn albumart_never_serves_a_cover_from_outside_the_music_dir() {
+        let (music, outside) = music_with_escaping_link();
+        // A cover.png symlink inside the tree pointing at an outside file.
+        std::fs::create_dir(music.path().join("album")).unwrap();
+        symlink(
+            outside.path().join("real.mp3"),
+            music.path().join("album/cover.png"),
+        )
+        .unwrap();
+        let state = AppState::with_paths(
+            "/tmp/unused.db".to_string(),
+            music.path().to_str().unwrap().to_string(),
+        );
+
+        for uri in ["link/nonexistent.mp3", "album/song.mp3"] {
+            let resp = handle_albumart_command(&state, uri, 0, 8192).await;
+            let Response::Text(text) = resp else {
+                panic!("{uri}: a cover outside the music dir was served");
+            };
+            assert!(text.starts_with("ACK"), "{uri}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn listfiles_does_not_follow_an_escaping_symlink_or_leak_the_music_dir() {
+        let (music, _outside) = music_with_escaping_link();
+        let state = AppState::with_paths(
+            "/tmp/unused.db".to_string(),
+            music.path().to_str().unwrap().to_string(),
+        );
+
+        let resp = handle_listfiles_command(&state, Some("link")).await;
+        assert!(
+            resp.starts_with("ACK [52@0] {listfiles} Failed to open link:"),
+            "{resp}"
+        );
+        assert!(!resp.contains("real.mp3"), "{resp}");
+
+        // A genuinely missing directory reports the relative path only.
+        let resp = handle_listfiles_command(&state, Some("nosuch")).await;
+        assert!(
+            resp.starts_with("ACK [52@0] {listfiles} Failed to open nosuch:"),
+            "{resp}"
+        );
+        assert!(!resp.contains(music.path().to_str().unwrap()), "{resp}");
     }
 }

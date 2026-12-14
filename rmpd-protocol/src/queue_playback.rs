@@ -15,27 +15,47 @@ use tracing::{debug, error, info, warn};
 /// Next queue position to play once the song at `current_pos` is done, or
 /// `None` when playback must stop (end of the queue).
 ///
-/// Mirrors MPD's `Queue::GetNextOrder` (`src/queue/Queue.cxx`) — notably its
-/// consume rule: with `repeat` **and** `consume`, the queue only wraps to the
-/// first song when the finished song is not itself the first one, because
-/// consume is about to remove it; wrapping onto a song that is being consumed
-/// would replay (and then delete) the very song that just finished.
+/// Mirrors MPD's `Queue::GetNextOrder` (`src/queue/Queue.cxx`):
 ///
-/// In random mode a song is picked (weighted by priority) among all the
-/// others; `repeat` allows replaying the only remaining song, again unless
-/// `consume` is removing it.
+/// - `single` (on or oneshot) **and** `repeat`, without `consume`, replays the
+///   same song;
+/// - notably its consume rule: with `repeat` **and** `consume`, the queue only
+///   wraps to the first song when the finished song is not itself the first
+///   one, because consume is about to remove it; wrapping onto a song that is
+///   being consumed would replay (and then delete) the very song that just
+///   finished.
+///
+/// In random mode, MPD walks a shuffled order once. Here that is the set of
+/// songs not yet played in the current round (`Queue::mark_played`): one is
+/// picked (weighted by priority) among them; when the round is over playback
+/// ends, or — with `repeat` — a new round starts with any other song (the
+/// only song of the queue again unless `consume` is removing it).
+///
+/// `single` is "single != off": whether the song border pauses is the
+/// caller's business (`advance`).
 pub(crate) fn next_position(
     queue: &Queue,
     current_pos: u32,
     repeat: bool,
     random: bool,
     consume: bool,
+    single: bool,
 ) -> Option<u32> {
     let queue_len = queue.len() as u32;
+    if single && repeat && !consume {
+        return (current_pos < queue_len).then_some(current_pos);
+    }
     if random {
+        if let Some(pos) = queue.weighted_unplayed_random_pos(Some(current_pos)) {
+            return Some(pos);
+        }
+        // Round over.
+        if !repeat {
+            return None;
+        }
         match queue.weighted_random_pos(Some(current_pos)) {
             Some(pos) => Some(pos),
-            None if repeat && !consume && queue_len > 0 => queue.weighted_random_pos(None),
+            None if !consume && queue_len > 0 => queue.weighted_random_pos(None),
             None => None,
         }
     } else {
@@ -48,6 +68,28 @@ pub(crate) fn next_position(
             None
         }
     }
+}
+
+/// The queue item an in-thread advance started: the item last fed to the
+/// engine (`fed`) when it still holds the engine's song (`engine_path`),
+/// otherwise the queue item holding that song, preferring the first one
+/// after `current` (the song that just ended).
+fn engine_started_item<'a>(
+    queue: &'a Queue,
+    fed: Option<u32>,
+    current: QueuePosition,
+    engine_path: &camino::Utf8Path,
+) -> Option<&'a rmpd_core::queue::QueueItem> {
+    let is_engine_song = |item: &rmpd_core::queue::QueueItem| item.song.path == engine_path;
+    fed.and_then(|id| queue.get_by_id(id))
+        .filter(|item| is_engine_song(item))
+        .or_else(|| {
+            queue
+                .items()
+                .iter()
+                .filter(|item| is_engine_song(item))
+                .min_by_key(|item| (item.position <= current.position, item.position))
+        })
 }
 
 /// Apply MPD's consume mode to the song that just finished (`playlist::PlayNext`
@@ -175,6 +217,11 @@ impl QueuePlaybackManager {
         let mut event_rx = state.event_bus.subscribe();
 
         let task = tokio::spawn(async move {
+            // The queue item last handed to the engine as gapless look-ahead
+            // (what an `AdvancedToNext` starts), and the `random` setting the
+            // played-songs round was last synchronised with.
+            let mut fed: Option<u32> = None;
+            let mut round_random = state.status.read().await.random;
             loop {
                 match event_rx.recv().await {
                     Ok(Event::SongFinished) => {
@@ -250,17 +297,30 @@ impl QueuePlaybackManager {
                     }
                     Ok(Event::AdvancedToNext) => {
                         info!("engine advanced to next song in-thread (gapless/crossfade)");
-                        if let Err(e) = Self::handle_advanced(&state).await {
+                        if let Err(e) = Self::handle_advanced(&state, fed).await {
                             error!("error handling in-thread advance: {}", e);
                         }
-                        Self::feed_next_song(&state).await;
+                        // The engine consumed its look-ahead: feed afresh.
+                        fed = Self::feed_next_song(&state, None).await;
                     }
                     Ok(Event::SongChanged(_)) => {
                         // A new song invalidates any prior stream title.
                         *state.stream_title.write().await = None;
                         // (Re)feed look-ahead whenever the current song changes — covers
                         // manual play/playid, resume, and the SongFinished fallback.
-                        Self::feed_next_song(&state).await;
+                        fed = Self::feed_next_song(&state, None).await;
+                    }
+                    Ok(Event::QueueChanged) => {
+                        // The upcoming song may have been deleted, moved or
+                        // replaced: the engine would still play what it was
+                        // fed.
+                        fed = Self::feed_next_song(&state, fed).await;
+                    }
+                    Ok(Event::QueueOptionsChanged) => {
+                        // `random`, `repeat`, `single` and `consume` all decide
+                        // what follows the current song.
+                        Self::sync_random_round(&state, &mut round_random).await;
+                        fed = Self::feed_next_song(&state, fed).await;
                     }
                     Ok(_) => {} // Ignore other events
                     Err(e) => {
@@ -352,6 +412,7 @@ impl QueuePlaybackManager {
             return Ok(());
         };
 
+        let single_on = single != rmpd_core::state::SingleMode::Off;
         let next = {
             let queue = state.queue.read().await;
             next_position(
@@ -360,6 +421,7 @@ impl QueuePlaybackManager {
                 repeat,
                 random,
                 consume != ConsumeMode::Off,
+                single_on,
             )
         };
 
@@ -386,6 +448,35 @@ impl QueuePlaybackManager {
             stop_playback_guarded(state, true, expected).await?;
             return Ok(());
         };
+
+        // MPD "border pause" (`single` without `repeat`): the song that
+        // follows is not played. MPD pauses on it at the border; here the
+        // player stops with `current` moved onto it, so a following `play`
+        // starts it — without ever opening it.
+        if single_on && !repeat {
+            if !stop_playback_guarded(state, false, expected).await? {
+                return Ok(());
+            }
+            {
+                let mut status = state.status.write().await;
+                status.current_song = Some(QueuePosition {
+                    position: next_pos,
+                    id: item_id,
+                });
+                if single == rmpd_core::state::SingleMode::Oneshot {
+                    status.single = rmpd_core::state::SingleMode::Off;
+                }
+            }
+            if single == rmpd_core::state::SingleMode::Oneshot {
+                state.event_bus.emit(Event::QueueOptionsChanged);
+            }
+            if random {
+                state.queue.write().await.mark_played(item_id);
+            }
+            consume_finished(state, current).await;
+            sync_current_with_queue(state).await;
+            return Ok(());
+        }
 
         let playback_song = match prepare_song_for_playback(
             &song,
@@ -444,17 +535,14 @@ impl QueuePlaybackManager {
                     });
                 }
 
+                if random {
+                    state.queue.write().await.mark_played(item_id);
+                }
+
                 // Handle consume mode (remove the finished song). Done after
                 // the new song is current: the removal re-anchors positions
                 // by id.
                 consume_finished(state, current).await;
-
-                // Handle single mode
-                let should_stop_after = single == rmpd_core::state::SingleMode::On;
-                if single == rmpd_core::state::SingleMode::Oneshot {
-                    // Single oneshot: play one more song then stop
-                    state.status.write().await.single = rmpd_core::state::SingleMode::Off;
-                }
 
                 // Refresh nextsong/nextsongid for the new current song (when
                 // consume did not already do it through the queue version bump).
@@ -464,10 +552,6 @@ impl QueuePlaybackManager {
                     .event_bus
                     .emit(Event::PlayerStateChanged(PlayerState::Play));
                 state.event_bus.emit(Event::SongChanged(Some(song)));
-
-                if should_stop_after {
-                    stop_playback(state, false).await?;
-                }
             }
             Err(e) => {
                 error!("failed to play next song: {}", e);
@@ -502,14 +586,20 @@ impl QueuePlaybackManager {
         }
     }
 
-    /// Feed the engine the upcoming song for gapless/crossfade look-ahead.
-    pub async fn feed_next_song(state: &AppState) {
+    /// Feed the engine the upcoming song for gapless/crossfade look-ahead, and
+    /// return the queue item id that was fed (`None` when look-ahead is off).
+    ///
+    /// `already_fed` is the item the engine was last given: when it is still
+    /// the right one the song is not resolved again (that can be a network
+    /// round trip). Pass `None` whenever the engine may have consumed its
+    /// look-ahead (a song started).
+    async fn feed_next_song(state: &AppState, already_fed: Option<u32>) -> Option<u32> {
         // A stopped player keeps its current song, but has nothing to look
         // ahead from.
         if PlayerState::from_atomic(state.atomic_state.load(Ordering::Acquire)) == PlayerState::Stop
         {
             state.engine.read().await.set_next_song(None);
-            return;
+            return None;
         }
         let (current_pos, repeat, random, single, consume) = {
             let status = state.status.read().await;
@@ -524,76 +614,117 @@ impl QueuePlaybackManager {
                 None => {
                     drop(status);
                     state.engine.read().await.set_next_song(None);
-                    return;
+                    return None;
                 }
             }
         };
-        let next_ps = {
+        let target = {
             let queue = state.queue.read().await;
-            match Self::lookahead_next_pos(
+            Self::lookahead_next_pos(
                 current_pos,
                 queue.len() as u32,
                 repeat,
                 random,
                 single,
                 consume,
-            ) {
-                // Range-restricted songs (CUE virtual tracks / rangeid) are not
-                // eligible for the in-thread gapless/crossfade look-ahead, which
-                // doesn't seek/limit. They fall back to the SongFinished path,
-                // where play() honors the range.
-                Some(np) => match queue.get(np).filter(|item| item.range.is_none()) {
-                    Some(item) => {
-                        match prepare_song_for_playback(
-                            &(*item.song).clone(),
-                            state.music_dir.as_deref(),
-                            item.range,
-                            &state.sources,
-                        )
-                        .await
-                        {
-                            Ok(ps) => Some(ps),
-                            Err(e) => {
-                                tracing::warn!("failed to resolve look-ahead song: {}", e);
-                                None
-                            }
-                        }
-                    }
-                    None => None,
-                },
-                None => None,
-            }
+            )
+            // Range-restricted songs (CUE virtual tracks / rangeid) are not
+            // eligible for the in-thread gapless/crossfade look-ahead, which
+            // doesn't seek/limit. They fall back to the SongFinished path,
+            // where play() honors the range.
+            .and_then(|np| queue.get(np))
+            .filter(|item| item.range.is_none())
+            .map(|item| (item.id, (*item.song).clone()))
         };
-        state.engine.read().await.set_next_song(next_ps);
+        let Some((item_id, song)) = target else {
+            state.engine.read().await.set_next_song(None);
+            return None;
+        };
+        if already_fed == Some(item_id) {
+            return already_fed;
+        }
+        match prepare_song_for_playback(&song, state.music_dir.as_deref(), None, &state.sources)
+            .await
+        {
+            Ok(ps) => {
+                state.engine.read().await.set_next_song(Some(ps));
+                Some(item_id)
+            }
+            Err(e) => {
+                tracing::warn!("failed to resolve look-ahead song: {}", e);
+                state.engine.read().await.set_next_song(None);
+                None
+            }
+        }
+    }
+
+    /// Re-sync the random round with the `random` option after it changed:
+    /// switching it on starts a fresh round in which the song being played
+    /// already counts as played (MPD puts it first in the new shuffled
+    /// order); switching it off forgets the round.
+    async fn sync_random_round(state: &AppState, round_random: &mut bool) {
+        let (random, current) = {
+            let status = state.status.read().await;
+            (status.random, status.current_song)
+        };
+        if random == *round_random {
+            return;
+        }
+        *round_random = random;
+        let playing = PlayerState::from_atomic(state.atomic_state.load(Ordering::Acquire))
+            != PlayerState::Stop;
+        let mut queue = state.queue.write().await;
+        queue.clear_played();
+        if random
+            && playing
+            && let Some(current) = current
+        {
+            queue.mark_played(current.id);
+        }
     }
 
     /// Handle in-thread advance event — the engine already started the next song
     /// gaplessly/via crossfade; we only update bookkeeping (no engine.play call).
-    async fn handle_advanced(state: &AppState) -> rmpd_core::error::Result<()> {
-        let (current, repeat, random, single, consume) = {
+    ///
+    /// The song that started is whatever the engine was last fed (`fed`, the
+    /// queue item id), cross-checked against the engine's own current song:
+    /// the engine took it before any later queue/option edit could change
+    /// what a recomputation would answer. Should the two disagree (the feed
+    /// was replaced just after the engine took the old one) the queue item
+    /// holding the engine's song is used instead.
+    async fn handle_advanced(state: &AppState, fed: Option<u32>) -> rmpd_core::error::Result<()> {
+        // A stale event: the player was stopped between the engine's advance
+        // and now. Nothing is playing, so there is nothing to record.
+        if PlayerState::from_atomic(state.atomic_state.load(Ordering::Acquire)) == PlayerState::Stop
+        {
+            debug!("ignoring advance event: player already stopped");
+            return Ok(());
+        }
+        let Some(engine_song) = state.engine.read().await.get_current_song().await else {
+            return Ok(());
+        };
+        let (current, single, random) = {
             let s = state.status.read().await;
             match s.current_song {
-                Some(p) => (p, s.repeat, s.random, s.single, s.consume),
+                Some(p) => (p, s.single, s.random),
                 None => return Ok(()),
             }
         };
-        let next_pos = match Self::lookahead_next_pos(
-            current.position,
-            state.queue.read().await.len() as u32,
-            repeat,
-            random,
-            single,
-            consume != ConsumeMode::Off,
-        ) {
-            Some(np) => np,
-            None => return Ok(()), // shouldn't happen — engine only advances when we fed
-        };
-        let (song, item_id) = {
+        let started = {
             let q = state.queue.read().await;
-            match q.get(next_pos) {
-                Some(i) => ((*i.song).clone(), i.id),
-                None => return Ok(()),
-            }
+            engine_started_item(&q, fed, current, &engine_song.path)
+                .map(|item| (item.position, item.id, (*item.song).clone()))
+        };
+        let Some((next_pos, item_id, song)) = started else {
+            // The engine plays something that is no longer queued (deleted
+            // right after it took its look-ahead). Leave no current song, so
+            // that when it ends playback stops instead of following a wrong
+            // position.
+            warn!("engine advanced to a song that is not in the queue");
+            let mut status = state.status.write().await;
+            status.current_song = None;
+            status.next_song = None;
+            return Ok(());
         };
         {
             let mut status = state.status.write().await;
@@ -609,6 +740,9 @@ impl QueuePlaybackManager {
             if single.is_oneshot() {
                 status.single = rmpd_core::state::SingleMode::Off;
             }
+        }
+        if random {
+            state.queue.write().await.mark_played(item_id);
         }
         // Consume the finished song (re-anchors the new current song's
         // position and next song through the queue version bump).
@@ -660,38 +794,44 @@ mod tests {
     #[test]
     fn next_position_sequential_advances_and_stops_at_the_end() {
         let queue = queue_of(3);
-        assert_eq!(next_position(&queue, 0, false, false, false), Some(1));
-        assert_eq!(next_position(&queue, 1, false, false, false), Some(2));
-        assert_eq!(next_position(&queue, 2, false, false, false), None);
+        assert_eq!(
+            next_position(&queue, 0, false, false, false, false),
+            Some(1)
+        );
+        assert_eq!(
+            next_position(&queue, 1, false, false, false, false),
+            Some(2)
+        );
+        assert_eq!(next_position(&queue, 2, false, false, false, false), None);
     }
 
     #[test]
     fn next_position_repeat_wraps_to_the_first_song() {
         let queue = queue_of(3);
-        assert_eq!(next_position(&queue, 2, true, false, false), Some(0));
+        assert_eq!(next_position(&queue, 2, true, false, false, false), Some(0));
         // A single-song queue repeats itself when nothing is consumed…
         let one = queue_of(1);
-        assert_eq!(next_position(&one, 0, true, false, false), Some(0));
+        assert_eq!(next_position(&one, 0, true, false, false, false), Some(0));
     }
 
     #[test]
     fn next_position_repeat_with_consume_does_not_wrap_onto_the_consumed_song() {
         // GetNextOrder: `repeat && (_order > 0 || consume == OFF)`.
         let queue = queue_of(3);
-        assert_eq!(next_position(&queue, 2, true, false, true), Some(0));
+        assert_eq!(next_position(&queue, 2, true, false, true, false), Some(0));
         // …but with consume the lone song is being removed: end of queue.
         let one = queue_of(1);
-        assert_eq!(next_position(&one, 0, true, false, true), None);
+        assert_eq!(next_position(&one, 0, true, false, true, false), None);
         // The wrap rule only concerns the song at order 0.
         let two = queue_of(2);
-        assert_eq!(next_position(&two, 0, true, false, true), Some(1));
+        assert_eq!(next_position(&two, 0, true, false, true, false), Some(1));
     }
 
     #[test]
     fn next_position_random_never_picks_the_finished_song_when_others_exist() {
         let queue = queue_of(4);
         for _ in 0..50 {
-            let pos = next_position(&queue, 2, true, true, true).expect("a song");
+            let pos = next_position(&queue, 2, true, true, true, false).expect("a song");
             assert_ne!(pos, 2);
         }
     }
@@ -699,10 +839,10 @@ mod tests {
     #[test]
     fn next_position_random_last_song_follows_repeat_and_consume() {
         let one = queue_of(1);
-        assert_eq!(next_position(&one, 0, true, true, false), Some(0));
-        assert_eq!(next_position(&one, 0, false, true, false), None);
+        assert_eq!(next_position(&one, 0, true, true, false, false), Some(0));
+        assert_eq!(next_position(&one, 0, false, true, false, false), None);
         // random+repeat+consume: the only song left is consumed, not replayed.
-        assert_eq!(next_position(&one, 0, true, true, true), None);
+        assert_eq!(next_position(&one, 0, true, true, true, false), None);
     }
 
     #[test]
@@ -773,6 +913,210 @@ mod tests {
         let status = state.status.read().await;
         assert!(status.current_song.is_none());
         assert!(status.next_song.is_none());
+    }
+
+    // ── single / random (GetNextOrder) ──────────────────────────────────────
+
+    #[test]
+    fn next_position_single_with_repeat_replays_the_song_unless_consuming() {
+        let queue = queue_of(3);
+        assert_eq!(next_position(&queue, 1, true, false, false, true), Some(1));
+        // Consume removes the song, so it moves on (GetNextOrder's
+        // `consume == OFF` condition).
+        assert_eq!(next_position(&queue, 1, true, false, true, true), Some(2));
+        // Without repeat, single does not change the order.
+        assert_eq!(next_position(&queue, 1, false, false, false, true), Some(2));
+    }
+
+    #[test]
+    fn next_position_random_without_repeat_plays_each_song_once() {
+        let mut queue = queue_of(4);
+        let mut current = 1;
+        queue.mark_played(queue.get(current).unwrap().id);
+        let mut seen = vec![current];
+        while let Some(next) = next_position(&queue, current, false, true, false, false) {
+            assert!(!seen.contains(&next), "{next} played twice: {seen:?}");
+            queue.mark_played(queue.get(next).unwrap().id);
+            seen.push(next);
+            current = next;
+        }
+        assert_eq!(seen.len(), 4, "every song played, then the queue ends");
+    }
+
+    #[test]
+    fn next_position_random_with_repeat_starts_a_new_round() {
+        let mut queue = queue_of(3);
+        for pos in 0..3 {
+            queue.mark_played(queue.get(pos).unwrap().id);
+        }
+        for _ in 0..20 {
+            let next = next_position(&queue, 2, true, true, false, false).expect("new round");
+            assert_ne!(next, 2);
+        }
+    }
+
+    #[test]
+    fn engine_started_item_follows_what_was_fed_not_a_recomputation() {
+        let queue = queue_of(4);
+        let current = QueuePosition { position: 0, id: 1 };
+        // The engine was fed id 3 (position 2) and started it.
+        let path = queue.get(2).unwrap().song.path.clone();
+        let started = engine_started_item(&queue, Some(3), current, &path).unwrap();
+        assert_eq!((started.position, started.id), (2, 3));
+
+        // The feed record is stale (the engine's song is a different item):
+        // fall back to the item holding the engine's song.
+        let path = queue.get(3).unwrap().song.path.clone();
+        let started = engine_started_item(&queue, Some(3), current, &path).unwrap();
+        assert_eq!(started.id, 4);
+
+        // Gone from the queue.
+        assert!(engine_started_item(&queue, Some(3), current, "gone.mp3".into()).is_none());
+    }
+
+    async fn playing_state(n: u32, current_pos: u32) -> AppState {
+        let state = state_with_queue(n);
+        state.status.write().await.current_song = Some(QueuePosition {
+            position: current_pos,
+            id: current_pos + 1,
+        });
+        state
+            .atomic_state
+            .store(PlayerState::Play as u8, Ordering::Release);
+        state.status.write().await.state = PlayerState::Play;
+        state
+    }
+
+    #[tokio::test]
+    async fn song_finishing_in_single_mode_stops_on_the_following_song_without_playing_it() {
+        let state = playing_state(3, 0).await;
+        state.status.write().await.single = SingleMode::On;
+
+        QueuePlaybackManager::handle_song_finished(&state)
+            .await
+            .unwrap();
+
+        let status = state.status.read().await;
+        assert_eq!(status.state, PlayerState::Stop);
+        assert_eq!(status.current_song.map(|c| c.id), Some(2));
+        assert_eq!(status.single, SingleMode::On);
+    }
+
+    #[tokio::test]
+    async fn single_oneshot_switches_off_at_the_song_border() {
+        let state = playing_state(3, 0).await;
+        state.status.write().await.single = SingleMode::Oneshot;
+
+        QueuePlaybackManager::handle_song_finished(&state)
+            .await
+            .unwrap();
+
+        let status = state.status.read().await;
+        assert_eq!(status.single, SingleMode::Off);
+        assert_eq!(status.state, PlayerState::Stop);
+    }
+
+    #[tokio::test]
+    async fn song_finishing_in_single_repeat_mode_replays_it() {
+        let state = playing_state(3, 1).await;
+        {
+            let mut status = state.status.write().await;
+            status.single = SingleMode::On;
+            status.repeat = true;
+        }
+
+        QueuePlaybackManager::handle_song_finished(&state)
+            .await
+            .unwrap();
+
+        let status = state.status.read().await;
+        assert_eq!(
+            status.current_song.map(|c| (c.position, c.id)),
+            Some((1, 2))
+        );
+        assert_eq!(status.state, PlayerState::Play);
+        assert_eq!(state.queue.read().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn random_without_repeat_ends_after_every_song_played_once() {
+        let state = playing_state(4, 2).await;
+        {
+            state.status.write().await.random = true;
+            state.queue.write().await.mark_played(3);
+        }
+        let mut played = vec![3];
+        for _ in 0..3 {
+            QueuePlaybackManager::handle_song_finished(&state)
+                .await
+                .unwrap();
+            let id = state
+                .status
+                .read()
+                .await
+                .current_song
+                .expect("still songs to play")
+                .id;
+            assert!(!played.contains(&id), "song {id} replayed: {played:?}");
+            played.push(id);
+        }
+        QueuePlaybackManager::handle_song_finished(&state)
+            .await
+            .unwrap();
+        let status = state.status.read().await;
+        assert_eq!(status.state, PlayerState::Stop, "round over");
+        assert!(status.current_song.is_none());
+    }
+
+    // ── look-ahead feed ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn lookahead_follows_queue_edits_and_option_changes() {
+        let state = playing_state(4, 0).await;
+        assert_eq!(
+            QueuePlaybackManager::feed_next_song(&state, None).await,
+            Some(2)
+        );
+
+        // The upcoming song is deleted: the feed must move on to what
+        // follows, even though `fed` still names the deleted one.
+        state.queue.write().await.delete_id(2);
+        sync_current_with_queue(&state).await;
+        assert_eq!(
+            QueuePlaybackManager::feed_next_song(&state, Some(2)).await,
+            Some(3)
+        );
+        // Unchanged: reuses the fed song.
+        assert_eq!(
+            QueuePlaybackManager::feed_next_song(&state, Some(3)).await,
+            Some(3)
+        );
+
+        // `single` turned on: nothing may be pre-fed any more.
+        state.status.write().await.single = SingleMode::On;
+        assert_eq!(
+            QueuePlaybackManager::feed_next_song(&state, Some(3)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn random_round_follows_the_random_option() {
+        let state = playing_state(3, 1).await;
+        let mut round_random = false;
+
+        state.status.write().await.random = true;
+        QueuePlaybackManager::sync_random_round(&state, &mut round_random).await;
+        assert!(round_random);
+        assert!(
+            state.queue.read().await.is_played(2),
+            "current counts as played"
+        );
+        assert!(!state.queue.read().await.is_played(1));
+
+        state.status.write().await.random = false;
+        QueuePlaybackManager::sync_random_round(&state, &mut round_random).await;
+        assert!(!state.queue.read().await.is_played(2));
     }
 
     // ── consume ─────────────────────────────────────────────────────────────

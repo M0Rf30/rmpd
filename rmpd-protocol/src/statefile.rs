@@ -124,7 +124,14 @@ impl StateFile {
 
         // Output device states (only disabled ones; enabled is the default)
         for name in disabled_outputs {
-            content.push_str(&format!("audio_device_state:0:{name}\n"));
+            if needs_encoding(name) {
+                content.push_str(&format!(
+                    "{AUDIO_DEVICE_ENCODED_KEY}:0:{}\n",
+                    encode_field(name)
+                ));
+            } else {
+                content.push_str(&format!("audio_device_state:0:{name}\n"));
+            }
         }
 
         // Last stored playlist loaded via `load` (MPD: PlaylistState.cxx,
@@ -137,7 +144,15 @@ impl StateFile {
         // Playlist
         content.push_str("playlist_begin\n");
         for item in queue.items() {
-            content.push_str(&format!("{}:{}\n", item.position, item.song.path));
+            if needs_encoding(item.song.path.as_str()) {
+                content.push_str(&format!(
+                    "{}{ENCODED_ITEM_SEP}{}\n",
+                    item.position,
+                    encode_field(item.song.path.as_str())
+                ));
+            } else {
+                content.push_str(&format!("{}:{}\n", item.position, item.song.path));
+            }
             // MPD's per-song state lines (queue_save.cxx / SongSave.cxx).
             if item.priority != 0 {
                 content.push_str(&format!("{PRIO_LABEL}{}\n", item.priority));
@@ -259,6 +274,20 @@ impl StateFile {
                     }
                     continue;
                 }
+                // Encoded item: "position~escaped-path" (see `encode_field`).
+                if let Some((pos, enc)) = line.split_once(ENCODED_ITEM_SEP)
+                    && !pos.is_empty()
+                    && pos.bytes().all(|b| b.is_ascii_digit())
+                {
+                    match decode_field(enc) {
+                        Some(path) => {
+                            playlist_items.push(path);
+                            playlist_meta.push(SavedItemMeta::default());
+                        }
+                        None => warn!("ignoring undecodable playlist line in state file"),
+                    }
+                    continue;
+                }
                 // Parse playlist item: "position:path"
                 if let Some((_pos_str, path)) = line.split_once(':') {
                     playlist_items.push(path.to_string());
@@ -292,10 +321,16 @@ impl StateFile {
                             });
                         }
                         "time" => {
-                            state.elapsed_seconds = value.parse().ok().or_else(|| {
-                                warn!("invalid time value in state file: {value:?}");
-                                None
-                            });
+                            // Reject NaN/inf/negative: they are not a valid
+                            // elapsed time to seek to.
+                            state.elapsed_seconds = value
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|t| t.is_finite() && *t >= 0.0)
+                                .or_else(|| {
+                                    warn!("invalid time value in state file: {value:?}");
+                                    None
+                                });
                         }
                         "random" => {
                             state.random = value == "1";
@@ -350,6 +385,14 @@ impl StateFile {
                             }
                             // malformed or state "1" (enabled) → skip
                         }
+                        AUDIO_DEVICE_ENCODED_KEY => {
+                            if let Some((state_str, enc)) = value.split_once(':')
+                                && state_str == "0"
+                                && let Some(name) = decode_field(enc)
+                            {
+                                state.disabled_outputs.push(name);
+                            }
+                        }
                         "history" => {
                             if let Some(entry) = rmpd_core::history::HistoryEntry::from_line(value)
                             {
@@ -369,6 +412,55 @@ impl StateFile {
         info!("state loaded from {}", self.path);
         Ok(Some(state))
     }
+}
+
+/// Separator between position and percent-encoded path in an encoded
+/// playlist line (`3~a%0Ab`), as opposed to the plain `3:path` form.
+const ENCODED_ITEM_SEP: char = '~';
+/// Key for a disabled-output line whose name needed encoding.
+const AUDIO_DEVICE_ENCODED_KEY: &str = "audio_device_state_enc";
+
+/// Whether `s` can't survive the line-oriented, whitespace-trimming file
+/// format verbatim: a line break would inject extra state lines, and edge
+/// whitespace is stripped on load.
+fn needs_encoding(s: &str) -> bool {
+    s.contains(['\n', '\r']) || s.trim() != s
+}
+
+/// Percent-encode `%`, whitespace and control characters (UTF-8 bytes of
+/// each), leaving everything else verbatim.
+fn encode_field(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '%' || c.is_whitespace() || c.is_control() {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                let _ = write!(out, "%{b:02X}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Inverse of [`encode_field`]; `None` for a malformed escape.
+fn decode_field(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// `Prio: N` line following a playlist entry (MPD's `PRIO_LABEL`).
@@ -1137,5 +1229,66 @@ mod history_tests {
             .unwrap();
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].uri, "ok.mp3");
+    }
+
+    fn stopped_status() -> PlayerStatus {
+        PlayerStatus::default()
+    }
+
+    /// A path with a line break must neither inject state lines nor be lost;
+    /// edge whitespace must survive the trimming `load`.
+    #[tokio::test]
+    async fn awkward_paths_and_output_names_round_trip() {
+        let temp_dir = TempDir::new().unwrap();
+        let state_path = temp_dir.path().join("state").to_str().unwrap().to_string();
+        let statefile = StateFile::new(state_path);
+
+        let evil = "x\nplaylist_end\nsw_volume: 0\nrepeat: 1";
+        let paths = [
+            "plain/a.mp3",
+            evil,
+            " leading.mp3",
+            "trailing.mp3 ",
+            "cr\rlf\r\n.mp3",
+            "100%25 sure.mp3",
+            "colon:in:name.mp3",
+        ];
+        let mut queue = Queue::new();
+        for (i, p) in paths.iter().enumerate() {
+            queue.add(rmpd_core::test_utils::make_test_song(p, i as u32));
+        }
+        let outputs = vec!["Out\nsw_volume: 5".to_string(), " padded ".to_string()];
+        statefile
+            .save(&stopped_status(), &queue, &outputs)
+            .await
+            .unwrap();
+
+        let loaded = statefile.load().unwrap().unwrap();
+        assert_eq!(loaded.playlist_paths, paths);
+        assert_eq!(loaded.playlist_meta.len(), paths.len());
+        assert_eq!(
+            loaded.volume,
+            Some(stopped_status().volume),
+            "no injected sw_volume line"
+        );
+        assert!(!loaded.repeat, "no injected repeat line");
+        assert_eq!(loaded.disabled_outputs, outputs);
+    }
+
+    #[test]
+    fn non_finite_or_negative_elapsed_time_is_ignored() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("state");
+        let statefile = StateFile::new(path.to_str().unwrap().to_string());
+        for bad in ["NaN", "inf", "-3"] {
+            std::fs::write(&path, format!("time: {bad}\n")).unwrap();
+            let loaded = statefile.load().unwrap().unwrap();
+            assert_eq!(loaded.elapsed_seconds, None, "{bad}");
+        }
+        std::fs::write(&path, "time: 12.5\n").unwrap();
+        assert_eq!(
+            statefile.load().unwrap().unwrap().elapsed_seconds,
+            Some(12.5)
+        );
     }
 }

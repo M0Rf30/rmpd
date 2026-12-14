@@ -20,7 +20,9 @@ async fn reconcile_active_output(state: &AppState) {
             .collect()
     };
     if enabled.is_empty() {
-        let _ = state.engine.write().await.stop().await;
+        // Through `stop_playback` so `status.state` and idle clients follow
+        // the engine; a bare `engine.stop()` leaves status at "play".
+        let _ = crate::queue_playback::stop_playback(state, false).await;
     } else {
         state.engine.write().await.set_outputs(enabled);
     }

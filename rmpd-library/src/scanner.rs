@@ -5,9 +5,11 @@ use camino::Utf8PathBuf;
 use rayon::prelude::*;
 use rmpd_core::error::{Result, RmpdError};
 use rmpd_core::event::{Event, EventBus};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use crate::database::Database;
@@ -19,7 +21,8 @@ use rmpd_core::time::system_time_to_unix_secs;
 struct FileInfo {
     absolute_path: Utf8PathBuf,
     relative_path: Utf8PathBuf,
-    existing_song: Option<rmpd_core::song::Song>,
+    /// A row for this path already exists (the file changed, not new).
+    is_update: bool,
     file_size: u64,
 }
 
@@ -159,6 +162,79 @@ pub(crate) fn follow_symlink(
     }
 }
 
+/// The scanner's visibility rules for a database-relative path, applied to
+/// rows that already exist (pruning) and to paths named by a client or the
+/// watcher: every component must be non-hidden, not matched by a `.mpdignore`
+/// in effect at its parent (own and inherited), and not a symlink the
+/// inside/outside policy refuses — the same rules `collect_audio_files` uses
+/// to decide what to walk. Per-directory results are cached, so checking many
+/// paths reads each directory's `.mpdignore` once.
+pub(crate) struct Visibility<'a> {
+    music_dir: &'a Path,
+    follow_inside: bool,
+    follow_outside: bool,
+    /// Directory (relative path, `""` is the root) -> patterns in effect for
+    /// its children; `None` when the directory itself is not visible.
+    dirs: HashMap<String, Option<Arc<Vec<IgnorePattern>>>>,
+}
+
+impl<'a> Visibility<'a> {
+    pub(crate) fn new(music_dir: &'a Path, follow_inside: bool, follow_outside: bool) -> Self {
+        Self {
+            music_dir,
+            follow_inside,
+            follow_outside,
+            dirs: HashMap::new(),
+        }
+    }
+
+    fn symlink_refused(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            && !follow_symlink(
+                Some(self.music_dir),
+                path,
+                self.follow_inside,
+                self.follow_outside,
+            )
+    }
+
+    fn name_visible(patterns: &[IgnorePattern], name: &str) -> bool {
+        !name.starts_with('.') && !is_mpdignore_excluded(patterns, name)
+    }
+
+    fn dir_patterns(&mut self, rel: &str) -> Option<Arc<Vec<IgnorePattern>>> {
+        if let Some(cached) = self.dirs.get(rel) {
+            return cached.clone();
+        }
+        let resolved = if rel.is_empty() {
+            Some(Arc::new(load_mpdignore(self.music_dir)))
+        } else {
+            let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+            self.dir_patterns(parent).and_then(|inherited| {
+                let abs = self.music_dir.join(rel);
+                if !Self::name_visible(&inherited, name) || self.symlink_refused(&abs) {
+                    return None;
+                }
+                let mut patterns = (*inherited).clone();
+                patterns.extend(load_mpdignore(&abs));
+                Some(Arc::new(patterns))
+            })
+        };
+        self.dirs.insert(rel.to_owned(), resolved.clone());
+        resolved
+    }
+
+    /// Whether the entry at database-relative path `rel` passes the walk's
+    /// visibility rules. Says nothing about whether it exists or what it is.
+    pub(crate) fn entry_visible(&mut self, rel: &str) -> bool {
+        let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let Some(patterns) = self.dir_patterns(parent) else {
+            return false;
+        };
+        Self::name_visible(&patterns, name) && !self.symlink_refused(&self.music_dir.join(rel))
+    }
+}
+
 impl Scanner {
     /// `follow_symlinks` sets both the inside- and outside-`music_directory`
     /// policies to the same value. Use `with_symlink_policy` to set them
@@ -236,13 +312,20 @@ impl Scanner {
     pub fn scan_directory(&self, db: &Database, root_path: &Path) -> Result<ScanStats> {
         info!("starting music library scan: {}", root_path.display());
         self.event_bus.emit(Event::DatabaseUpdateStarted);
+        // Clients idling on `update` wait for the matching Finished event, so
+        // it is emitted on every exit, errors included.
+        let result = self.scan_directory_inner(db, root_path);
+        self.event_bus.emit(Event::DatabaseUpdateFinished);
+        result
+    }
 
+    fn scan_directory_inner(&self, db: &Database, root_path: &Path) -> Result<ScanStats> {
         let mut stats = ScanStats::default();
 
         // Build a scanner variant that knows the music directory so that make_relative_path
         // can strip the root prefix from absolute paths during the scan. If `self` already
         // has one configured (a scan of one of its own subtrees), keep it — `root_path` is
-        // then a subtree root, not the library root, and prune_missing/file_is_present need
+        // then a subtree root, not the library root, and prune_missing needs
         // the real root to resolve database-relative paths back to disk.
         let utf8_root = Utf8PathBuf::try_from(root_path.to_path_buf())
             .map_err(|_| RmpdError::Library("Music directory path is not valid UTF-8".into()))?;
@@ -256,14 +339,13 @@ impl Scanner {
 
         let prefix = scanner_with_dir.make_relative_path(&utf8_root)?;
         scanner_with_dir.prune_missing(db, prefix.as_str(), &mut stats);
+        scanner_with_dir.prune_embedded_cue_tracks(db, prefix.as_str(), &mut stats);
         scanner_with_dir.prune_empty_directories(db, &mut stats);
 
         info!(
             "scan complete: {} files scanned, {} added, {} updated, {} removed, {} errors",
             stats.scanned, stats.added, stats.updated, stats.removed, stats.errors
         );
-
-        self.event_bus.emit(Event::DatabaseUpdateFinished);
 
         Ok(stats)
     }
@@ -272,9 +354,11 @@ impl Scanner {
     ///
     /// Only rows at or under `subtree` are added, refreshed or pruned; the rest of the
     /// library is untouched. `subtree` must be `music_dir` itself or a path beneath it
-    /// (absolute, e.g. `music_dir.join(uri)`). A `subtree` that no longer exists is
-    /// not an error: its stale rows (and emptied directory rows) are pruned, which is
-    /// what a deleted or renamed directory needs. Emits the same
+    /// (absolute, e.g. `music_dir.join(uri)`). A `subtree` that no longer exists, or that
+    /// the full walk would not visit (hidden, matched by an ancestor's `.mpdignore`, or a
+    /// symlink the policy refuses), is not scanned: its stale rows (and emptied directory
+    /// rows) are pruned, which is what a deleted, renamed or newly ignored directory needs.
+    /// Directories below it inherit every ancestor's `.mpdignore`. Emits the same
     /// `DatabaseUpdateStarted`/`DatabaseUpdateFinished` events as `scan_directory`.
     pub fn scan_subtree(
         &self,
@@ -292,16 +376,24 @@ impl Scanner {
         }
         let scanner = self.with_music_dir(utf8_music_dir);
 
-        if subtree.exists() {
+        let utf8_subtree = Utf8PathBuf::try_from(subtree.to_path_buf())
+            .map_err(|_| RmpdError::Library("Path is not valid UTF-8".into()))?;
+        let prefix = scanner.make_relative_path(&utf8_subtree)?;
+        let visible = prefix.as_str().is_empty()
+            || Visibility::new(
+                music_dir,
+                scanner.follow_inside_symlinks,
+                scanner.follow_outside_symlinks,
+            )
+            .entry_visible(prefix.as_str());
+
+        if visible && subtree.exists() {
             return scanner.scan_directory(db, subtree);
         }
 
-        // Vanished subtree: nothing to read, only stale rows to drop.
-        let utf8_subtree = Utf8PathBuf::try_from(subtree.to_path_buf())
-            .map_err(|_| RmpdError::Library("Path is not valid UTF-8".into()))?;
+        // Vanished or invisible subtree: nothing to read, only stale rows to drop.
         self.event_bus.emit(Event::DatabaseUpdateStarted);
         let mut stats = ScanStats::default();
-        let prefix = scanner.make_relative_path(&utf8_subtree)?;
         scanner.prune_missing(db, prefix.as_str(), &mut stats);
         scanner.prune_empty_directories(db, &mut stats);
         self.event_bus.emit(Event::DatabaseUpdateFinished);
@@ -315,11 +407,11 @@ impl Scanner {
     /// scanner's `music_directory` and the scan root — so a scan rooted at a subdirectory only
     /// ever considers rows under that subdirectory, never every row outside it.
     /// `Database::list_local_song_paths_under` is already scoped to `source IS NULL`, so remote
-    /// catalog rows from `add_source_song` are never candidates. A row is missing when
-    /// `music_directory.join(path)` does not resolve to an existing regular file; a symlink
-    /// counts as present only when the scanner follows symlinks, mirroring the walk in
-    /// `collect_audio_files` (a row for a symlinked file is pruned by a scan configured not to
-    /// follow them, as MPD does). Vanished rows are all deleted in a single transaction.
+    /// catalog rows from `add_source_song` are never candidates. A row is stale when
+    /// `music_directory.join(path)` does not resolve to an existing regular file, or when the
+    /// walk would no longer visit it (see [`Visibility`]): a hidden name or ancestor, a match in
+    /// an own or inherited `.mpdignore`, or a symlink the policy refuses (as MPD does). Stale
+    /// rows are all deleted in a single transaction.
     fn prune_missing(&self, db: &Database, prefix: &str, stats: &mut ScanStats) {
         let music_dir = self
             .music_directory
@@ -335,9 +427,12 @@ impl Scanner {
             }
         };
 
+        let mut visibility = self.visibility(music_dir);
         let missing: Vec<String> = paths
             .into_iter()
-            .filter(|path| !self.file_is_present(music_dir.join(path).as_std_path()))
+            .filter(|path| {
+                !(visibility.entry_visible(path) && music_dir.join(path).as_std_path().is_file())
+            })
             .collect();
 
         if missing.is_empty() {
@@ -372,6 +467,7 @@ impl Scanner {
             .as_ref()
             .expect("prune_empty_directories is only called on a scanner with music_directory set");
 
+        let mut visibility = self.visibility(music_dir);
         loop {
             let candidates = match db.list_empty_directory_paths() {
                 Ok(paths) => paths,
@@ -384,7 +480,7 @@ impl Scanner {
 
             let mut pruned = 0u32;
             for path in candidates {
-                if self.dir_is_present(music_dir.join(&path).as_std_path()) {
+                if visibility.entry_visible(&path) && music_dir.join(&path).as_std_path().is_dir() {
                     continue;
                 }
 
@@ -420,26 +516,34 @@ impl Scanner {
         )
     }
 
-    /// Whether `path` is excluded because it's a symlink the effective
-    /// policy doesn't follow, mirroring the entry-skip in
-    /// `collect_audio_files`.
-    fn is_symlink_excluded(&self, path: &Path) -> bool {
-        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-            && !self.should_follow_symlink(path)
+    fn visibility<'a>(&self, music_dir: &'a Utf8PathBuf) -> Visibility<'a> {
+        Visibility::new(
+            music_dir.as_std_path(),
+            self.follow_inside_symlinks,
+            self.follow_outside_symlinks,
+        )
     }
 
-    /// Whether `path` is a regular file the scan would have visited: a
-    /// symlink only counts when the effective policy follows it, like
-    /// `collect_audio_files`.
-    fn file_is_present(&self, path: &Path) -> bool {
-        !self.is_symlink_excluded(path) && path.is_file()
-    }
-
-    /// Whether `path` is a directory the scan would have visited: a
-    /// symlink only counts when the effective policy follows it, like
-    /// `collect_audio_files`.
-    fn dir_is_present(&self, path: &Path) -> bool {
-        !self.is_symlink_excluded(path) && path.is_dir()
+    /// With `embedded_cue_as_directory` off, delete the embedded-cue virtual
+    /// tracks a scan under `prefix` left in place (unchanged FLACs are skipped
+    /// by `collect_file`, so their old rows would otherwise survive).
+    fn prune_embedded_cue_tracks(&self, db: &Database, prefix: &str, stats: &mut ScanStats) {
+        if self.embedded_cue_as_directory {
+            return;
+        }
+        match db.delete_local_range_tracks_under(prefix) {
+            Ok(deleted) => {
+                stats.removed += deleted.len() as u32;
+                for path in deleted {
+                    debug!("pruned embedded-cue track: {}", path);
+                    self.event_bus.emit(Event::SongDeleted { path });
+                }
+            }
+            Err(e) => {
+                warn!("failed to prune embedded-cue tracks: {}", e);
+                stats.errors += 1;
+            }
+        }
     }
 
     /// Convert absolute path to relative path (relative to music_directory)
@@ -464,11 +568,15 @@ impl Scanner {
         // evicting remote catalog rows inserted by `Database::add_source_song`.
 
         // Step 1: Collect all audio files and their metadata (sequential directory walk).
-        // `visited_dirs` tracks (dev, ino) pairs already recursed into, shared across the
-        // whole tree walk, so a symlink cycle (or any other filesystem loop) can't cause
-        // unbounded recursion regardless of the symlink-follow policy.
+        // `visited_dirs` holds the (dev, ino) of every directory on the current ancestor
+        // chain (like MPD's `CheckParentLoop`), so a symlink cycle can't cause unbounded
+        // recursion regardless of the symlink-follow policy, while a directory reachable
+        // by two different paths is still scanned under each.
         let mut files_to_process = Vec::new();
-        let mut visited_dirs = std::collections::HashSet::new();
+        // A subtree scan starts below the library root: seed the chain and the
+        // `.mpdignore` patterns with the ancestors between the two, so the subtree
+        // is walked exactly as a full scan would walk it.
+        let (inherited_patterns, mut visited_dirs) = self.ancestor_state(path);
         // Seed with the root itself so a symlink cycle that loops back to the
         // scan root (rather than to some deeper ancestor) is also detected.
         if let Ok(root_meta) = fs::metadata(path) {
@@ -484,7 +592,7 @@ impl Scanner {
                 &mut files_to_process,
                 stats,
                 &mut visited_dirs,
-                &[],
+                &inherited_patterns,
             )?,
         }
 
@@ -548,7 +656,7 @@ impl Scanner {
 
         // Step 3: Batch insert into database (sequential, single connection).
         // Each `add_song` is itself several statements (upsert, tag delete, N tag
-        // inserts, FTS delete+insert); autocommitting per-file makes a full-library
+        // inserts); autocommitting per-file makes a full-library
         // scan fsync thousands of times. Batch commits in chunks so one transaction
         // never holds an unbounded number of statements open.
         const TRANSACTION_BATCH_SIZE: usize = 500;
@@ -582,7 +690,7 @@ impl Scanner {
                                     );
                                     errors += 1;
                                 }
-                                let is_update = extracted_meta.file_info.existing_song.is_some();
+                                let is_update = extracted_meta.file_info.is_update;
                                 if is_update {
                                     debug!("updated: {}", song.path);
                                     updated += 1;
@@ -609,6 +717,36 @@ impl Scanner {
         Ok(())
     }
 
+    /// The `.mpdignore` patterns of, and the `(dev, ino)` of, every directory from
+    /// `music_directory` down to (excluding) `path`: what a walk that reached `path`
+    /// from the library root would have accumulated. Empty when `path` is the root.
+    fn ancestor_state(&self, path: &Path) -> (Vec<IgnorePattern>, HashSet<(u64, u64)>) {
+        let mut patterns = Vec::new();
+        let mut chain = HashSet::new();
+        let Some(root) = self.music_directory.as_ref().map(|d| d.as_std_path()) else {
+            return (patterns, chain);
+        };
+        let Ok(rel) = path.strip_prefix(root) else {
+            return (patterns, chain);
+        };
+        if rel.as_os_str().is_empty() {
+            return (patterns, chain);
+        }
+        let mut dir = root.to_path_buf();
+        let mut dirs = vec![dir.clone()];
+        for component in rel.parent().into_iter().flat_map(|p| p.components()) {
+            dir.push(component);
+            dirs.push(dir.clone());
+        }
+        for dir in dirs {
+            patterns.extend(load_mpdignore(&dir));
+            if let Ok(meta) = fs::metadata(&dir) {
+                chain.insert((meta.dev(), meta.ino()));
+            }
+        }
+        (patterns, chain)
+    }
+
     /// Collect all audio files from the directory tree (sequential walk)
     fn collect_audio_files(
         &self,
@@ -616,7 +754,7 @@ impl Scanner {
         path: &Path,
         files: &mut Vec<FileInfo>,
         stats: &mut ScanStats,
-        visited_dirs: &mut std::collections::HashSet<(u64, u64)>,
+        visited_dirs: &mut HashSet<(u64, u64)>,
         inherited_patterns: &[IgnorePattern],
     ) -> Result<()> {
         let entries = fs::read_dir(path)
@@ -694,10 +832,9 @@ impl Scanner {
             };
 
             if metadata.is_dir() {
-                // Cycle guard: skip directories we've already recursed into (identified by
-                // (dev, ino)). This catches symlink cycles (an ancestor pointing at itself
-                // or a descendant) as well as any other hard/soft-link loop, regardless of
-                // whether a symlink is followed.
+                // Cycle guard: skip a directory that is already on the ancestor chain
+                // (identified by (dev, ino)). This catches symlink cycles (a link to an
+                // ancestor) without hiding a directory that is merely reachable twice.
                 let dir_key = (metadata.dev(), metadata.ino());
                 if !visited_dirs.insert(dir_key) {
                     warn!(
@@ -729,6 +866,7 @@ impl Scanner {
                     warn!("failed to scan directory {:?}: {}", entry_path, e);
                     stats.errors += 1;
                 }
+                visited_dirs.remove(&dir_key);
             } else if metadata.is_file() {
                 self.collect_file(db, &entry_path, &metadata, files, stats);
             }
@@ -782,8 +920,8 @@ impl Scanner {
             }
         };
 
-        // Check if file already exists in database (using relative path)
-        let existing_song = match db.get_song_by_path(relative_path.as_str()) {
+        // One cached query for the stored mtime and size (using the relative path).
+        let stamp = match db.get_song_change_stamp(relative_path.as_str()) {
             Ok(s) => s,
             Err(e) => {
                 warn!("database error checking {}: {}", relative_path, e);
@@ -803,26 +941,18 @@ impl Scanner {
         // mtime with a changed size (e.g. `cp -p`, a backup restore, some taggers
         // that preserve mtime) still counts as modified — mtime alone would miss it.
         if !self.force_rescan
-            && let Some(existing) = &existing_song
-            && existing.last_modified >= mtime
+            && let Some((last_modified, stored_size)) = stamp
+            && last_modified >= mtime
+            && !stored_size.is_some_and(|s| s != file_size)
         {
-            let size_changed = match db.get_song_size_by_path(relative_path.as_str()) {
-                Ok(stored_size) => stored_size.is_some_and(|s| s != file_size),
-                Err(e) => {
-                    warn!("database error checking size for {}: {}", relative_path, e);
-                    false
-                }
-            };
-            if !size_changed {
-                return;
-            }
+            return;
         }
 
         // Add to files to process
         files.push(FileInfo {
             absolute_path: utf8_path,
             relative_path,
-            existing_song,
+            is_update: stamp.is_some(),
             file_size,
         });
     }
@@ -979,5 +1109,218 @@ mod tests {
 
         assert!(scanner.should_follow_symlink(&inside_link));
         assert!(!scanner.should_follow_symlink(&outside_link));
+    }
+    fn open_db(temp_dir: &TempDir) -> Database {
+        Database::open(temp_dir.path().join("test.db").to_str().unwrap()).expect("open database")
+    }
+
+    fn music_tree(temp_dir: &TempDir) -> std::path::PathBuf {
+        let music_dir = temp_dir.path().join("music");
+        std::fs::create_dir(&music_dir).expect("create music dir");
+        music_dir
+    }
+
+    /// Rows must follow the walk's visibility rules, not just file existence:
+    /// a `.mpdignore` added later (for a file, or for a whole directory) makes
+    /// the rows stale on the next scan.
+    #[test]
+    fn rescan_prunes_rows_that_became_ignored() {
+        let temp_dir = TempDir::new().unwrap();
+        let music_dir = music_tree(&temp_dir);
+        let database = open_db(&temp_dir);
+        for rel in ["a.flac", "b.flac", "sub/c.flac"] {
+            let path = music_dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(fixture_flac(), path).unwrap();
+        }
+        let scanner = Scanner::new(EventBus::new(), false);
+        assert_eq!(
+            scanner.scan_directory(&database, &music_dir).unwrap().added,
+            3
+        );
+
+        // Both still exist on disk: only visibility makes their rows stale.
+        std::fs::write(music_dir.join(".mpdignore"), "b.flac\nsub\n").unwrap();
+        let stats = scanner.scan_directory(&database, &music_dir).unwrap();
+
+        assert_eq!(stats.removed, 2);
+        assert!(database.get_song_by_path("a.flac").unwrap().is_some());
+        assert!(database.get_song_by_path("b.flac").unwrap().is_none());
+        assert!(database.get_song_by_path("sub/c.flac").unwrap().is_none());
+        assert!(
+            !database
+                .list_empty_directory_paths()
+                .unwrap()
+                .contains(&"sub".to_string()),
+            "the emptied directory row is pruned too"
+        );
+    }
+
+    /// Turning symlink following off must drop the rows reached through a link.
+    #[test]
+    fn rescan_prunes_rows_behind_a_symlink_the_policy_now_refuses() {
+        let temp_dir = TempDir::new().unwrap();
+        let music_dir = music_tree(&temp_dir);
+        let database = open_db(&temp_dir);
+        std::fs::create_dir(music_dir.join("real")).unwrap();
+        std::fs::copy(fixture_flac(), music_dir.join("real/x.flac")).unwrap();
+        std::os::unix::fs::symlink(music_dir.join("real"), music_dir.join("link")).unwrap();
+
+        Scanner::new(EventBus::new(), true)
+            .scan_directory(&database, &music_dir)
+            .unwrap();
+        assert!(database.get_song_by_path("link/x.flac").unwrap().is_some());
+
+        Scanner::new(EventBus::new(), false)
+            .with_symlink_policy(false, false)
+            .scan_directory(&database, &music_dir)
+            .unwrap();
+        assert!(database.get_song_by_path("link/x.flac").unwrap().is_none());
+        assert!(database.get_song_by_path("real/x.flac").unwrap().is_some());
+    }
+
+    /// `update sub` must apply the library root's `.mpdignore` to `sub` exactly
+    /// like a full scan, and must not index a hidden or ignored target at all.
+    #[test]
+    fn subtree_scan_inherits_ancestor_mpdignore_and_rejects_hidden_targets() {
+        let temp_dir = TempDir::new().unwrap();
+        let music_dir = music_tree(&temp_dir);
+        let database = open_db(&temp_dir);
+        std::fs::write(music_dir.join(".mpdignore"), "ignored.flac\nskipdir\n").unwrap();
+        for rel in [
+            "sub/ignored.flac",
+            "sub/kept.flac",
+            "skipdir/a.flac",
+            ".hidden/b.flac",
+        ] {
+            let path = music_dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(fixture_flac(), path).unwrap();
+        }
+        let scanner = Scanner::new(EventBus::new(), false);
+
+        scanner
+            .scan_subtree(&database, &music_dir, &music_dir.join("sub"))
+            .unwrap();
+        assert!(
+            database
+                .get_song_by_path("sub/kept.flac")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            database
+                .get_song_by_path("sub/ignored.flac")
+                .unwrap()
+                .is_none()
+        );
+
+        for target in ["skipdir", ".hidden"] {
+            let stats = scanner
+                .scan_subtree(&database, &music_dir, &music_dir.join(target))
+                .unwrap();
+            assert_eq!(stats.added, 0, "{target} must not be indexed");
+        }
+        assert!(
+            database
+                .get_song_by_path("skipdir/a.flac")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            database
+                .get_song_by_path(".hidden/b.flac")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The loop guard covers the ancestor chain only: a directory reachable
+    /// through two paths is indexed under both, a link back to an ancestor is
+    /// still not entered.
+    #[test]
+    fn symlink_guard_allows_second_path_but_stops_loops() {
+        let temp_dir = TempDir::new().unwrap();
+        let music_dir = music_tree(&temp_dir);
+        let database = open_db(&temp_dir);
+        std::fs::create_dir(music_dir.join("a")).unwrap();
+        std::fs::copy(fixture_flac(), music_dir.join("a/x.flac")).unwrap();
+        std::os::unix::fs::symlink(music_dir.join("a"), music_dir.join("b")).unwrap();
+        std::os::unix::fs::symlink(&music_dir, music_dir.join("a/loop")).unwrap();
+
+        let stats = Scanner::new(EventBus::new(), true)
+            .scan_directory(&database, &music_dir)
+            .unwrap();
+
+        assert!(database.get_song_by_path("a/x.flac").unwrap().is_some());
+        assert!(database.get_song_by_path("b/x.flac").unwrap().is_some());
+        assert_eq!(stats.added, 2);
+    }
+
+    /// `update` waits for `DatabaseUpdateFinished`; a failing scan must emit it.
+    #[test]
+    fn failed_scan_still_emits_update_finished() {
+        let temp_dir = TempDir::new().unwrap();
+        let database = open_db(&temp_dir);
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+
+        let result = Scanner::new(bus, false)
+            .scan_directory(&database, &temp_dir.path().join("does-not-exist"));
+
+        assert!(result.is_err());
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            seen.push(event);
+        }
+        assert!(matches!(seen.first(), Some(Event::DatabaseUpdateStarted)));
+        assert!(matches!(seen.last(), Some(Event::DatabaseUpdateFinished)));
+    }
+
+    /// With `embedded_cue_as_directory` off, a scan removes virtual tracks left
+    /// by an earlier scan even though the FLAC itself is unchanged.
+    #[test]
+    fn disabling_embedded_cue_removes_existing_virtual_tracks() {
+        let temp_dir = TempDir::new().unwrap();
+        let music_dir = music_tree(&temp_dir);
+        let database = open_db(&temp_dir);
+        std::fs::copy(fixture_flac(), music_dir.join("album.flac")).unwrap();
+        Scanner::new(EventBus::new(), false)
+            .scan_directory(&database, &music_dir)
+            .unwrap();
+        let container = database.get_song_by_path("album.flac").unwrap().unwrap();
+        let mut track = container.clone();
+        track.id = 0;
+        track.path = "album.flac/track0001".into();
+        track.range = Some((0.0, 1.0));
+        database
+            .sync_container_tracks("album.flac", &[track])
+            .unwrap();
+        assert!(
+            database
+                .get_song_by_path("album.flac/track0001")
+                .unwrap()
+                .is_some()
+        );
+
+        Scanner::new(EventBus::new(), false)
+            .with_embedded_cue_as_directory(false)
+            .scan_directory(&database, &music_dir)
+            .unwrap();
+
+        assert!(
+            database
+                .get_song_by_path("album.flac/track0001")
+                .unwrap()
+                .is_none()
+        );
+        assert!(database.get_song_by_path("album.flac").unwrap().is_some());
+        assert!(
+            !database
+                .list_empty_directory_paths()
+                .unwrap()
+                .contains(&"album.flac".to_string()),
+            "the container's virtual directory row is gone"
+        );
     }
 }

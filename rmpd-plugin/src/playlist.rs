@@ -179,8 +179,11 @@ impl PlaylistParser for PlsParser {
         for line in content.lines() {
             let trimmed = line.trim();
             if let Some((key, value)) = trimmed.split_once('=')
-                && key.trim().len() >= 4
-                && key.trim()[..4].eq_ignore_ascii_case("file")
+                && key
+                    .trim()
+                    .as_bytes()
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file"))
             {
                 out.push(PlaylistEntry::bare(strip_file_uri_prefix(value.trim())));
             }
@@ -382,6 +385,17 @@ mod tests {
         );
         let uris: Vec<_> = e.iter().map(|x| x.uri.as_str()).collect();
         assert_eq!(uris, ["/music/a.mp3", "http://h/s"]);
+    }
+
+    #[test]
+    fn pls_non_ascii_key_does_not_panic() {
+        // Byte 4 of each key falls inside a multibyte character.
+        let e = PlsParser.parse(
+            "",
+            "ab\u{20ac}=x\n\u{65e5}\u{672c}=y\nfil\u{e9}1=z\nFile1=http://h/s\n",
+        );
+        let uris: Vec<_> = e.iter().map(|x| x.uri.as_str()).collect();
+        assert_eq!(uris, ["http://h/s"]);
     }
 
     #[test]

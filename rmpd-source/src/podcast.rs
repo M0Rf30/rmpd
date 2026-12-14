@@ -18,8 +18,8 @@
 //! Feed URLs (which may embed private tokens) are never logged.
 
 use crate::common::{
-    dir_segments, enc, http_client, known_ext, leaf_id, make_song, mime_to_ext, send_bytes,
-    setting_list,
+    MAX_IMAGE, dir_segments, enc, fetch_public, http_client, is_http_url, known_ext, leaf_id,
+    make_song, mime_to_ext, require_http_url, send_bytes, setting_list,
 };
 use async_trait::async_trait;
 use rmpd_core::config::SourceConfig;
@@ -177,6 +177,10 @@ fn parse_rfc2822(s: &str) -> Option<i64> {
     let mut year: i64 = it.next()?.parse().ok()?;
     if year < 100 {
         year += if year < 50 { 2000 } else { 1900 };
+    }
+    // Bound the year so the day/second arithmetic below cannot overflow.
+    if !(1900..=9999).contains(&year) {
+        return None;
     }
     let mut tp = it.next()?.split(':');
     let h: i64 = tp.next()?.parse().ok()?;
@@ -355,10 +359,6 @@ fn extract_opml_urls(xml: &str) -> Vec<String> {
         pos = end;
     }
     out
-}
-
-fn is_http_url(s: &str) -> bool {
-    s.starts_with("http://") || s.starts_with("https://")
 }
 
 /// `feeds` entry that names an OPML document rather than a feed.
@@ -670,7 +670,7 @@ impl MusicSource for PodcastSource {
 
     /// The episode's enclosure URL.
     async fn resolve_stream_uri(&self, song_id: &str) -> SourceResult<String> {
-        Ok(self.find_episode(song_id).await?.1.url)
+        require_http_url(self.find_episode(song_id).await?.1.url)
     }
 
     /// Episode image, else the podcast's (`itunes:image`).
@@ -681,7 +681,23 @@ impl MusicSource for PodcastSource {
         let Some(url) = ep.image.or(feed.image.clone()).filter(|u| is_http_url(u)) else {
             return Ok(None);
         };
-        match send_bytes(self.http.get(url.as_str())).await {
+        // The image URL comes from the feed: refuse private targets unless it
+        // is on the host the operator configured for the feed itself.
+        let feed_host = self
+            .feed_urls()
+            .await
+            .iter()
+            .find(|u| feed_id(u) == ep.id[..16])
+            .and_then(|u| reqwest::Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(str::to_owned));
+        match fetch_public(
+            &url,
+            MAX_IMAGE,
+            Duration::from_secs(30),
+            feed_host.as_deref(),
+        )
+        .await
+        {
             Ok(b) if !b.is_empty() => Ok(Some(b)),
             _ => Ok(None),
         }
@@ -818,6 +834,62 @@ mod tests {
                 .path
                 .as_str()
                 .starts_with("pods/x%2Fy/")
+        );
+    }
+
+    #[test]
+    fn rfc2822_rejects_out_of_range_years() {
+        assert_eq!(
+            parse_rfc2822("Mon, 01 Jan 9999999999999999 00:00:00 GMT"),
+            None
+        );
+        assert_eq!(parse_rfc2822("Mon, 01 Jan 10000 00:00:00 GMT"), None);
+        assert!(parse_rfc2822("Mon, 01 Jan 9999 00:00:00 GMT").is_some());
+    }
+
+    /// An enclosure that is not an http(s) URL (a local path, another input
+    /// scheme) must never reach the player as a stream URI.
+    #[tokio::test]
+    async fn non_http_enclosure_is_not_resolved() {
+        use std::io::{Read, Write};
+        let rss = r#"<rss version="2.0"><channel><title>T</title><link>l</link><description>d</description>
+<item><title>Local</title><guid>g1</guid><enclosure url="/home/user/private/x.flac" length="1" type="audio/flac"/></item>
+<item><title>Web</title><guid>g2</guid><enclosure url="https://cdn.example/x.mp3" length="1" type="audio/mpeg"/></item>
+</channel></rss>"#;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/feed.xml",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf);
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rss}",
+                    rss.len()
+                );
+            }
+        });
+        let feed = parse_feed(&url, rss.as_bytes()).unwrap();
+        let id_of = |title: &str| {
+            feed.episodes
+                .iter()
+                .find(|e| e.title == title)
+                .map(|e| e.id.clone())
+                .unwrap()
+        };
+        let src = podcast_source_factory(&cfg(vec![("feeds", toml::Value::String(url))]))
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            src.resolve_stream_uri(&id_of("Local")).await,
+            Err(SourceError::Protocol(_))
+        ));
+        assert_eq!(
+            src.resolve_stream_uri(&id_of("Web")).await.unwrap(),
+            "https://cdn.example/x.mp3"
         );
     }
 

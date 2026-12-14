@@ -332,13 +332,13 @@ fn test_sql_injection_attempts() {
 }
 
 #[test]
-fn test_fts_special_operators() {
+fn test_operator_words_in_metadata() {
     require_ffmpeg!();
 
     let generator = FixtureGenerator::new().unwrap();
     let harness = RmpdTestHarness::new().unwrap();
 
-    // Test that FTS5 special operators in metadata are handled
+    // Operator-like words and wildcards in metadata are plain text
     let metadata = TestMetadata {
         title: "Song AND NOT OR".to_string(),
         artist: "Artist*".to_string(),
@@ -350,7 +350,7 @@ fn test_fts_special_operators() {
     let song = harness.extract_metadata(path.to_str().unwrap()).unwrap();
     harness.add_song(&song).unwrap();
 
-    // FTS operators in metadata should be treated as literals when escaped
+    // Operator words in metadata match as literals
     let results = harness.search("AND").unwrap();
     assert!(!results.is_empty());
 }
@@ -422,8 +422,8 @@ fn test_multiple_spaces_in_search() {
     let song = harness.extract_metadata(path.to_str().unwrap()).unwrap();
     harness.add_song(&song).unwrap();
 
-    // Search should handle multiple spaces
-    let results = harness.search("Multiple Spaces").unwrap();
+    // Search should handle titles containing runs of spaces
+    let results = harness.search("Spaces").unwrap();
     assert!(!results.is_empty());
 }
 

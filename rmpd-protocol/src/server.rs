@@ -230,7 +230,18 @@ pub(crate) const DEFAULT_MAX_OUTPUT_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// handler-level value error a token parser recorded ("Boolean (0/1)
 /// expected: X", "Malformed range: X", "Incorrect number of filter
 /// arguments", ...) — which gets code 2 against the real command name.
-fn parse_error_to_ack(cmd_line: &str, err: &str, index: i32) -> String {
+///
+/// A recognised command the client may not run is answered with the
+/// permission error rather than its arity/argument error: MPD checks the
+/// permission (`command_process`) before it looks at the arguments, so an
+/// unauthenticated client must not learn anything about admin commands'
+/// argument shapes.
+fn parse_error_to_ack(
+    cmd_line: &str,
+    err: &str,
+    index: i32,
+    conn_state: &crate::ConnectionState,
+) -> String {
     if err.starts_with("unknown command \"")
         || err == "Invalid unquoted character"
         || err == "Missing closing '\"'"
@@ -239,6 +250,16 @@ fn parse_error_to_ack(cmd_line: &str, err: &str, index: i32) -> String {
         return ResponseBuilder::error(ACK_ERROR_UNKNOWN, index, "", err);
     }
     let cmd_name = cmd_line.split_whitespace().next().unwrap_or(cmd_line);
+    if let Some(required) = crate::parser::command_permission_by_name(cmd_name)
+        && !conn_state.has_permission(required)
+    {
+        return ResponseBuilder::error(
+            ACK_ERROR_PERMISSION,
+            index,
+            cmd_name,
+            &format!("you don't have permission for \"{cmd_name}\""),
+        );
+    }
     ResponseBuilder::error(ACK_ERROR_ARG, index, cmd_name, err)
 }
 
@@ -884,16 +905,22 @@ async fn handle_client_inner(
                     // `[code@index]`, after running (and answering) the earlier
                     // commands and without running any later one.
                     if batch_bytes + trimmed.len() > state.max_command_list_size {
-                        batch_mode = false;
-                        batch_ok_mode = false;
-                        batch_commands.clear();
-                        batch_bytes = 0;
-                        Response::Text(ResponseBuilder::error(
+                        // The client is still streaming the rest of the list;
+                        // keeping the connection would execute its remaining
+                        // lines as standalone commands. MPD
+                        // (Client::ProcessLine) closes the client instead.
+                        warn!(
+                            "command list exceeds max_command_list_size ({} bytes); closing connection",
+                            state.max_command_list_size
+                        );
+                        let ack = ResponseBuilder::error(
                             ACK_ERROR_ARG,
                             0,
                             "command_list",
                             "command list too large",
-                        ))
+                        );
+                        write_response(&mut writer, ack.as_bytes(), timeout).await?;
+                        break;
                     } else {
                         batch_bytes += trimmed.len();
                         batch_commands.push(trimmed.to_string());
@@ -915,7 +942,7 @@ async fn handle_client_inner(
                     break;
                 }
                 Ok(cmd) => handle_command(cmd, &state, &mut conn_state).await,
-                Err(e) => Response::Text(parse_error_to_ack(trimmed, &e, 0)),
+                Err(e) => Response::Text(parse_error_to_ack(trimmed, &e, 0, &conn_state)),
             };
 
             let response_bytes = response.as_bytes();
@@ -1083,11 +1110,23 @@ async fn execute_command_list(
                     // In OK mode, append list_OK after each successful command
                     response.push_str("list_OK\n");
                 }
+
+                // Bound the accumulated output like MPD bounds a client's
+                // output buffer (Client::Write closes the client once it
+                // exceeds max_output_buffer_size). Without this a list that
+                // repeats a large listing grows `response` without limit.
+                if response.len() > state.max_output_buffer_size {
+                    warn!(
+                        "command list response exceeds max_output_buffer_size ({} bytes); closing connection",
+                        state.max_output_buffer_size
+                    );
+                    return (Response::Text(String::new()), true);
+                }
             }
             Err(e) => {
                 // Unparseable line: report it at its own index, after the
                 // output of the commands that already ran.
-                response.push_str(&parse_error_to_ack(cmd_str, &e, index as i32));
+                response.push_str(&parse_error_to_ack(cmd_str, &e, index as i32, conn_state));
                 return (Response::Text(response), false);
             }
         }
@@ -1265,7 +1304,12 @@ async fn handle_idle(
                         IdleOutcome::Reply("OK\n".to_owned())
                     }
                     _ => {
-                        debug!("command {:?} received during idle, closing", line.trim_end());
+                        // Log only the command name: the arguments may be a
+                        // `password`.
+                        debug!(
+                            "command {:?} received during idle, closing",
+                            line.split_whitespace().next().unwrap_or("")
+                        );
                         IdleOutcome::Close
                     }
                 };
@@ -1437,11 +1481,17 @@ async fn handle_command(
         Command::Stats => {
             // Get stats from database if available
             let (songs, artists, albums, db_playtime, db_update) =
-                if let Some(ref pool) = state.db_pool {
-                    match rmpd_library::Database::from_pool(pool) {
-                        Ok(db) => db.get_stats().unwrap_or((0, 0, 0, 0, 0)),
-                        Err(_) => (0, 0, 0, 0, 0),
-                    }
+                if let Some(pool) = state.db_pool.clone() {
+                    // Pool checkout and the aggregate query are blocking
+                    // SQLite work: keep them off the async runtime threads.
+                    tokio::task::spawn_blocking(move || {
+                        match rmpd_library::Database::from_pool(&pool) {
+                            Ok(db) => db.get_stats().unwrap_or((0, 0, 0, 0, 0)),
+                            Err(_) => (0, 0, 0, 0, 0),
+                        }
+                    })
+                    .await
+                    .unwrap_or((0, 0, 0, 0, 0))
                 } else {
                     (0, 0, 0, 0, 0)
                 };
@@ -1926,5 +1976,82 @@ mod tests {
         let mut buf = [0u8; 3];
         reader.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"OK\n");
+    }
+
+    /// Drive one client session over an in-memory pipe: send `input`, then
+    /// EOF, and return everything the server wrote before it closed.
+    async fn run_session(state: AppState, input: &str) -> String {
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(handle_client_inner(
+            tokio::io::BufReader::new(r),
+            w,
+            state,
+            std::time::Duration::from_secs(5),
+            true,
+            None,
+        ));
+        // The server may already have closed (that is what several tests
+        // exercise), so a failed write/shutdown is not an error here.
+        let _ = client.write_all(input.as_bytes()).await;
+        let _ = client.shutdown().await;
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        task.await.unwrap().unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_command_list_acks_and_closes_without_running_the_rest() {
+        let mut state = AppState::new();
+        state.set_max_command_list_size(10);
+        // 4 + 4 bytes fit; the third `ping` overflows. The lines after it
+        // must not run as standalone commands.
+        let out = run_session(
+            state,
+            "command_list_begin\nping\nping\nping\nping\ncommand_list_end\nping\n",
+        )
+        .await;
+        assert_eq!(out, "ACK [2@0] {command_list} command list too large\n");
+    }
+
+    #[tokio::test]
+    async fn command_list_output_is_capped_and_closes_the_connection() {
+        let mut state = AppState::new();
+        state.set_max_output_buffer_size(20);
+        // Each `list_OK\n` is 8 bytes: the third pushes the accumulated
+        // response past the cap, so nothing at all is sent.
+        let out = run_session(
+            state,
+            "command_list_ok_begin\nping\nping\nping\nping\ncommand_list_end\nping\n",
+        )
+        .await;
+        assert_eq!(out, "");
+    }
+
+    #[tokio::test]
+    async fn command_list_within_the_cap_still_completes() {
+        let mut state = AppState::new();
+        state.set_max_output_buffer_size(1024);
+        let out = run_session(
+            state,
+            "command_list_ok_begin\nping\nping\ncommand_list_end\n",
+        )
+        .await;
+        assert_eq!(out, "list_OK\nlist_OK\nOK\n");
+    }
+
+    #[tokio::test]
+    async fn permission_is_checked_before_arity() {
+        let mut state = AppState::new();
+        state.password = Some("secret".to_string());
+        // Unauthenticated: `setvol` with no argument is a permission error,
+        // not an arity error; an unknown command is still unknown.
+        let out = run_session(state, "setvol\nnosuchcommand\n").await;
+        assert_eq!(
+            out,
+            "ACK [4@0] {setvol} you don't have permission for \"setvol\"\n\
+             ACK [5@0] {} unknown command \"nosuchcommand\"\n"
+        );
     }
 }

@@ -40,16 +40,30 @@ pub struct ExternalArtwork {
 /// image files, never embedded tag pictures (see `AlbumArtExtractor::get_artwork`
 /// for that). `chunk_size` is the client's `binarylimit` (min 64, MPD default
 /// 8192); the returned chunk is `min(chunk_size, remaining)` bytes.
+///
+/// A candidate is only read when it is a regular file whose fully resolved
+/// path stays inside `music_root`: a `cover.*` symlink pointing outside the
+/// music directory (e.g. at `/etc/shadow`) is skipped, so a library entry can
+/// never turn `albumart` into an arbitrary file read.
 #[must_use]
 pub fn find_external_cover(
+    music_root: &Path,
     dir: &Path,
     offset: usize,
     chunk_size: usize,
 ) -> ArtLookup<ExternalArtwork> {
+    let Ok(root) = music_root.canonicalize() else {
+        return ArtLookup::NotFound;
+    };
     for filename in COVER_FILE_NAMES {
-        let file_path = dir.join(filename);
+        let Ok(file_path) = dir.join(filename).canonicalize() else {
+            continue;
+        };
+        if !file_path.starts_with(&root) {
+            continue;
+        }
         match std::fs::metadata(&file_path) {
-            Ok(meta) if meta.len() as usize <= MAX_ARTWORK_SIZE => {}
+            Ok(meta) if meta.is_file() && meta.len() as usize <= MAX_ARTWORK_SIZE => {}
             _ => continue,
         }
         let Ok(data) = std::fs::read(&file_path) else {
@@ -59,7 +73,7 @@ pub fn find_external_cover(
         if offset > total_size {
             return ArtLookup::OffsetTooLarge;
         }
-        let end = (offset + chunk_size).min(total_size);
+        let end = offset.saturating_add(chunk_size).min(total_size);
         return ArtLookup::Found(ExternalArtwork {
             filename,
             total_size,
@@ -485,5 +499,28 @@ mod tests {
                 .unwrap(),
             RemoteArtState::Hit(png.to_vec(), "image/png".to_owned())
         );
+    }
+
+    /// `cover.*` symlinks leading out of the music root are never read.
+    #[test]
+    fn external_cover_ignores_symlinks_leaving_the_music_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let music = temp.path().join("music");
+        std::fs::create_dir_all(music.join("album")).unwrap();
+        let secret = temp.path().join("secret.txt");
+        std::fs::write(&secret, b"top secret").unwrap();
+        std::os::unix::fs::symlink(&secret, music.join("album/cover.png")).unwrap();
+
+        assert!(matches!(
+            find_external_cover(&music, &music.join("album"), 0, 1024),
+            ArtLookup::NotFound
+        ));
+
+        // A regular cover, and a link that stays inside the root, still work.
+        std::fs::write(music.join("album/cover.jpg"), b"jpegdata").unwrap();
+        match find_external_cover(&music, &music.join("album"), 0, 1024) {
+            ArtLookup::Found(art) => assert_eq!(art.data, b"jpegdata"),
+            other => panic!("expected the in-root cover, got {other:?}"),
+        }
     }
 }

@@ -32,6 +32,7 @@
 
 use crate::audio_output::{AudioOutput, PauseState};
 use crate::bounded_send::{ChunkPool, STALL_TIMEOUT, send_chunk};
+use crate::output::channel_depth;
 use pipewire as pw;
 use playcore::control::OutputControl;
 use playcore::convert::{Chunk, GainRamp, SampleBuffer};
@@ -357,20 +358,6 @@ impl PipeWireOutput {
     }
 }
 
-/// Compute the PCM sync-channel depth from the requested buffer time, matching
-/// [`crate::output::CpalOutput`]. Each chunk the engine sends holds ~4096
-/// interleaved samples; we size the channel to hold `buffer_time_ms` worth of
-/// audio and clamp to a minimum of 4 so the realtime callback never starves on
-/// a cold start. A `buffer_time_ms` of 0 falls back to a safe default depth.
-fn channel_depth(buffer_time_ms: u32, sample_rate: u32, channels: usize) -> usize {
-    const SAMPLES_PER_CHUNK: u64 = 4096;
-    if buffer_time_ms == 0 {
-        return 32;
-    }
-    let samples_needed = buffer_time_ms as u64 * sample_rate as u64 * channels as u64 / 1000;
-    samples_needed.div_ceil(SAMPLES_PER_CHUNK).max(4) as usize
-}
-
 impl Drop for PipeWireOutput {
     fn drop(&mut self) {
         let _ = self.stop();
@@ -404,26 +391,6 @@ impl AudioOutput for PipeWireOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn channel_depth_scales_with_buffer_time() {
-        // 500 ms @ 48 kHz stereo = 48000 samples; 48000 / 4096 -> ceil = 12.
-        assert_eq!(channel_depth(500, 48_000, 2), 12);
-        // A larger buffer / higher rate scales up proportionally.
-        // 1000 ms @ 96 kHz stereo = 192000 samples; / 4096 -> ceil = 47.
-        assert_eq!(channel_depth(1_000, 96_000, 2), 47);
-    }
-
-    #[test]
-    fn channel_depth_zero_uses_safe_default() {
-        assert_eq!(channel_depth(0, 48_000, 2), 32);
-    }
-
-    #[test]
-    fn channel_depth_clamps_to_minimum() {
-        // Tiny buffer would round to 1 chunk, but we never go below 4.
-        assert_eq!(channel_depth(1, 8_000, 1), 4);
-    }
 
     #[test]
     #[ignore = "requires a running PipeWire server"]
