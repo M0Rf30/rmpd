@@ -246,7 +246,7 @@ pub fn raw_to_percent(raw: i64, min: i64, max: i64) -> u8 {
 /// The bottom of a `range_db` volume range below `max_db`, stopping at
 /// `min_db`. All values are in hundredths of a dB.
 pub fn db_floor(min_db: i64, max_db: i64, range_db: i64) -> i64 {
-    (max_db - range_db).max(min_db)
+    max_db.saturating_sub(range_db).max(min_db)
 }
 
 /// Map a percentage (0..=100) evenly in dB onto `floor_db..=top_db`, rounding
@@ -293,22 +293,30 @@ pub fn params_for_output(
 }
 
 /// Parse `mixer_range_db` (a TOML integer, float or string) into hundredths
-/// of a dB.
+/// of a dB. An empty string is unset.
 fn parse_range_db(value: Option<&toml::Value>) -> Result<Option<i64>, MixerError> {
     let Some(value) = value else {
         return Ok(None);
     };
-    let invalid = || MixerError::InvalidRange(value.to_string());
+    let text = match value {
+        toml::Value::String(s) => s.trim().to_owned(),
+        other => other.to_string(),
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || MixerError::InvalidRange(text.clone());
     let db = match value {
         toml::Value::Integer(i) => *i as f64,
         toml::Value::Float(f) => *f,
-        toml::Value::String(s) => s.trim().parse::<f64>().map_err(|_| invalid())?,
+        toml::Value::String(_) => text.parse::<f64>().map_err(|_| invalid())?,
         _ => return Err(invalid()),
     };
-    if !db.is_finite() || db <= 0.0 {
+    let hundredths = (db * 100.0).round();
+    if !hundredths.is_finite() || hundredths < 1.0 {
         return Err(invalid());
     }
-    Ok(Some((db * 100.0).round() as i64))
+    Ok(Some(hundredths as i64))
 }
 
 /// Build the mixer of one output (selection + factory).
@@ -500,25 +508,45 @@ mod alsa_backend {
         backend(format!("dB conversion failed: {e}"))
     }
 
+    fn no_db_range(selem: &Selem<'_>) -> MixerError {
+        let name = selem.get_id().get_name().unwrap_or("?").to_owned();
+        backend(format!(
+            "control `{name}` reports no dB range (needed by mixer_range_db)"
+        ))
+    }
+
     /// The dB volume range of `selem`: `(floor, top)` in hundredths of a dB.
     /// The floor stops at the lowest step that does not mute.
-    fn db_scale(selem: &Selem<'_>, range_db: i64, raw_min: i64) -> Result<(i64, i64), MixerError> {
+    fn db_scale(
+        selem: &Selem<'_>,
+        range_db: i64,
+        (raw_min, raw_max): (i64, i64),
+    ) -> Result<(i64, i64), MixerError> {
         let (MilliBel(min_db), MilliBel(max_db)) = selem.get_playback_db_range();
         if max_db <= min_db {
-            let name = selem.get_id().get_name().unwrap_or("?").to_owned();
-            return Err(backend(format!("control `{name}` reports no dB range")));
+            return Err(no_db_range(selem));
         }
-        let lowest = if min_db <= DB_GAIN_MUTE {
-            selem.ask_playback_vol_db(raw_min + 1).map_err(db_error)?.0
-        } else {
-            min_db
-        };
+        let mut lowest = min_db;
+        if min_db <= DB_GAIN_MUTE {
+            lowest = DB_GAIN_MUTE;
+            for raw in raw_min + 1..=raw_max {
+                lowest = selem.ask_playback_vol_db(raw).map_err(db_error)?.0;
+                if lowest > DB_GAIN_MUTE {
+                    break;
+                }
+            }
+            if lowest <= DB_GAIN_MUTE {
+                return Err(no_db_range(selem));
+            }
+        }
         Ok((db_floor(lowest, max_db, range_db), max_db))
     }
 
     /// The step whose dB is nearest to `target_db`.
     fn nearest_step(selem: &Selem<'_>, target_db: i64) -> Result<i64, MixerError> {
         let target = MilliBel(target_db);
+        // `Round::Floor` rounds down or to the nearest step, depending on the
+        // alsa-lib release; comparing both candidates in dB picks the nearest.
         let below = selem
             .ask_playback_db_vol(target, Round::Floor)
             .map_err(db_error)?;
@@ -613,7 +641,7 @@ mod alsa_backend {
             let applied = self.with_selem(|selem| {
                 let (min, max) = selem.get_playback_volume_range();
                 let scale = match self.range_db {
-                    Some(range) => Some(db_scale(selem, range, min)?),
+                    Some(range) => Some(db_scale(selem, range, (min, max))?),
                     None => None,
                 };
                 let raw = match scale {
@@ -646,7 +674,9 @@ mod alsa_backend {
                     .or_else(|_| selem.get_playback_volume(SelemChannelId::FrontRight))
                     .map_err(|e| backend(format!("get volume failed: {e}")))?;
                 match self.range_db {
-                    Some(range) => step_percent(selem, raw, min, db_scale(selem, range, min)?),
+                    Some(range) => {
+                        step_percent(selem, raw, min, db_scale(selem, range, (min, max))?)
+                    }
                     None => Ok(raw_to_percent(raw, min, max)),
                 }
             })?;
@@ -822,6 +852,11 @@ mod tests {
     }
 
     #[test]
+    fn db_floor_saturates_on_huge_ranges() {
+        assert_eq!(db_floor(-10350, -600, i64::MAX), -10350);
+    }
+
+    #[test]
     fn percent_to_db_maps_ends_and_middle() {
         assert_eq!(percent_to_db(100, -6400, 0), 0);
         assert_eq!(percent_to_db(50, -6400, 0), -3200);
@@ -930,6 +965,7 @@ mod tests {
             toml::Value::Integer(-3),
             toml::Value::String("abc".into()),
             toml::Value::String("inf".into()),
+            toml::Value::Float(0.001),
         ] {
             assert!(
                 matches!(
@@ -939,6 +975,22 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn mixer_range_db_error_shows_the_bare_value() {
+        let sw = Arc::new(AtomicU8::new(100));
+        assert_eq!(
+            params_for_output(&with_range(toml::Value::String("abc".into())), &sw).unwrap_err(),
+            MixerError::InvalidRange("abc".into())
+        );
+    }
+
+    #[test]
+    fn mixer_range_db_treats_an_empty_string_as_unset() {
+        let sw = Arc::new(AtomicU8::new(100));
+        let cfg = with_range(toml::Value::String("  ".into()));
+        assert_eq!(params_for_output(&cfg, &sw).unwrap().range_db, None);
     }
 
     #[test]

@@ -298,7 +298,9 @@ enabled = true
 # mixer_control = "PCM"          # default: tries "PCM", then "Master"
 # mixer_index = 0                # default 0
 # mixer_range_db = 64            # default unset: linear over the control's steps;
-#                                # set: volume covers the top 64 dB evenly in dB
+#                                # set: volume covers the top 64 dB evenly in dB;
+#                                # the control must report dB values, and
+#                                # volume 0 sets its lowest step
 #
 # # Network/file outputs with pluggable encoders. `encoder` is one of
 # # "wav" (default), "pcm", "flac" (pure Rust) or "opus" (pure Rust Ogg Opus,
