@@ -297,6 +297,8 @@ enabled = true
 # mixer_device = "hw:1"          # default: card of `device`, else "default"
 # mixer_control = "PCM"          # default: tries "PCM", then "Master"
 # mixer_index = 0                # default 0
+# mixer_range_db = 64            # default unset: linear over the control's steps;
+#                                # set: volume covers the top 64 dB evenly in dB
 #
 # # Network/file outputs with pluggable encoders. `encoder` is one of
 # # "wav" (default), "pcm", "flac" (pure Rust) or "opus" (pure Rust Ogg Opus,
