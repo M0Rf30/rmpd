@@ -1583,6 +1583,8 @@ impl Database {
             .optional()?)
     }
 
+    /// Caches the picture of the song at `path`. Stores nothing when there is
+    /// no such song.
     pub fn store_artwork(
         &self,
         path: &str,
@@ -1593,7 +1595,8 @@ impl Database {
     ) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO artwork (song_path, picture_type, mime_type, data, size, hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE EXISTS (SELECT 1 FROM songs WHERE path = ?1)",
             params![path, picture_type, mime_type, data, data.len() as i64, hash],
         )?;
         Ok(())
@@ -2319,6 +2322,14 @@ mod tests {
             .expect("store");
         db.add_song_with_size(&s, Some(11)).expect("re-add size");
         assert!(!db.has_artwork("a.flac", "front").expect("has"));
+    }
+
+    #[test]
+    fn store_artwork_without_a_song_row_stores_nothing() {
+        let (_dir, db) = open_temp();
+        db.store_artwork("missing.flac", "front", "image/png", b"PNG", "hash")
+            .expect("store");
+        assert!(!db.has_artwork("missing.flac", "front").expect("has"));
     }
 
     #[test]
