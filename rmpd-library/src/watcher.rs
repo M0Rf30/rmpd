@@ -917,6 +917,11 @@ mod tests {
         let (_t, music_dir, db) = db_with_music();
         std::fs::create_dir(music_dir.join("Rock")).unwrap();
         std::fs::copy(fixture_flac(), music_dir.join("Rock/a.flac")).unwrap();
+        if music_dir.join("rock").exists() {
+            // Case-insensitive filesystem (default APFS): `rock` and `Rock`
+            // are the same directory, so it cannot have vanished.
+            return;
+        }
         {
             let db = db.lock().await;
             db.add_song(&local_song("Rock/a.flac")).unwrap();
