@@ -7,6 +7,7 @@
 //! (`rmpd-core` + `async-trait` only). Concrete backends live in `rmpd-source`.
 
 use async_trait::async_trait;
+use rmpd_core::filter::FilterExpression;
 use rmpd_core::song::Song;
 use std::fmt;
 
@@ -73,6 +74,10 @@ pub enum SourceEntry {
     Dir(String),
 }
 
+/// The tags of one [`MusicSource::tag_entries`] entry, as `(tag, value)`
+/// pairs with lower-case tag names, like [`Song::tags`].
+pub type TagEntry = Vec<(String, String)>;
+
 // ─── MusicSource trait ───────────────────────────────────────────────────────
 
 /// Object-safe, `Send + Sync` trait that every music-source backend implements.
@@ -131,6 +136,23 @@ pub trait MusicSource: Send + Sync {
     /// Songs of the server-side playlist `name`. Default: `NotFound`.
     async fn playlist_items(&self, name: &str) -> SourceResult<Vec<Song>> {
         Err(SourceError::NotFound(format!("playlist: {name}")))
+    }
+
+    /// Songs matching `filter`, for MPD's filtered library queries (`find`,
+    /// `search`, `list` with a filter, `count`, `findadd`, ...) on an
+    /// [`SyncPolicy::OnDemand`] source. The caller applies `filter` to the
+    /// result again, so returning more songs than match is fine. Each song
+    /// carries its mount-style `path`. Default: none.
+    async fn find_songs(&self, _filter: &FilterExpression) -> SourceResult<Vec<Song>> {
+        Ok(Vec::new())
+    }
+
+    /// Entries for MPD's unfiltered `list TAG [group GROUP ...]` on an
+    /// [`SyncPolicy::OnDemand`] source: one per value of `tag`, each carrying
+    /// that value and its values for `groups`. Tag names are lower case, e.g.
+    /// `"album"` with groups `["albumartist", "date"]`. Default: none.
+    async fn tag_entries(&self, _tag: &str, _groups: &[String]) -> SourceResult<Vec<TagEntry>> {
+        Ok(Vec::new())
     }
 
     /// Whether `song_id` is an unbounded live stream (radio, ...): no known

@@ -35,16 +35,24 @@ pub mod subsonic;
 
 // Re-export the SPI types so callers only need to depend on `rmpd-source`.
 pub use registry::{SOURCE_PLUGINS, SourceFactory, SourcePlugin, create_source};
-pub use rmpd_plugin::source::{MusicSource, SourceEntry, SourceError, SourceResult, SyncPolicy};
+pub use rmpd_plugin::source::{
+    MusicSource, SourceEntry, SourceError, SourceResult, SyncPolicy, TagEntry,
+};
 
 use rmpd_core::config::SourceConfig;
+use rmpd_core::filter_match::CompiledFilter;
 use rmpd_core::song::Song;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 use tracing::warn;
 
 /// Upper bound on songs collected by [`SourceRegistry::expand_on_demand`].
 pub const ON_DEMAND_MAX_SONGS: usize = 1000;
 /// Upper bound on directories browsed by [`SourceRegistry::expand_on_demand`].
 pub const ON_DEMAND_MAX_DIRS: usize = 200;
+/// How long a library query waits for one on-demand source.
+pub const ON_DEMAND_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ─── SourceRegistry ──────────────────────────────────────────────────────────
 
@@ -187,6 +195,98 @@ impl SourceRegistry {
             return None;
         }
         Some(expand_dir(source, path).await)
+    }
+
+    /// The songs matching `filter` that the [`SyncPolicy::OnDemand`] sources
+    /// return through [`MusicSource::find_songs`], asked concurrently, in
+    /// source order, each path once. A failing source is logged and skipped.
+    pub async fn find_on_demand(self: &Arc<Self>, filter: &CompiledFilter) -> Vec<Song> {
+        let answers = self
+            .ask_on_demand(|registry, index| {
+                let expr = filter.expression().clone();
+                async move { registry.sources[index].find_songs(&expr).await }
+            })
+            .await;
+        let mut seen = HashSet::new();
+        answers
+            .into_iter()
+            .flatten()
+            .filter(|s| filter.matches(s, 0) && seen.insert(s.path.clone()))
+            .collect()
+    }
+
+    /// The entries every [`SyncPolicy::OnDemand`] source offers for `tag`
+    /// and `groups` through [`MusicSource::tag_entries`], asked concurrently,
+    /// in source order. A failing source is logged and skipped.
+    pub async fn tag_entries_on_demand(
+        self: &Arc<Self>,
+        tag: &str,
+        groups: &[String],
+    ) -> Vec<TagEntry> {
+        let answers = self
+            .ask_on_demand(|registry, index| {
+                let tag = tag.to_owned();
+                let groups = groups.to_vec();
+                async move { registry.sources[index].tag_entries(&tag, &groups).await }
+            })
+            .await;
+        answers.into_iter().flatten().collect()
+    }
+
+    /// Whether any source is [`SyncPolicy::OnDemand`].
+    pub fn has_on_demand(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|s| s.sync_policy() == SyncPolicy::OnDemand)
+    }
+
+    /// The answers of the [`SyncPolicy::OnDemand`] sources to `ask`, which
+    /// gets the registry and a source index. Asked concurrently, returned in
+    /// source order. A source that fails or takes longer than
+    /// [`ON_DEMAND_QUERY_TIMEOUT`] is logged and skipped. Dropping the
+    /// returned future stops the sources' tasks.
+    async fn ask_on_demand<T, Fut>(
+        self: &Arc<Self>,
+        ask: impl Fn(Arc<Self>, usize) -> Fut,
+    ) -> Vec<T>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = SourceResult<T>> + Send + 'static,
+    {
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut indices = HashMap::new();
+        for (index, source) in self.sources.iter().enumerate() {
+            if source.sync_policy() == SyncPolicy::OnDemand {
+                let answer =
+                    tokio::time::timeout(ON_DEMAND_QUERY_TIMEOUT, ask(Arc::clone(self), index));
+                let task = tasks.spawn(async move { (index, answer.await) });
+                indices.insert(task.id(), index);
+            }
+        }
+        let mut answers = Vec::with_capacity(tasks.len());
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((index, Ok(Ok(answer)))) => answers.push((index, answer)),
+                Ok((index, Ok(Err(e)))) => {
+                    let name = self.sources[index].name();
+                    warn!(source = %name, "library query failed, skipping the source: {e}");
+                }
+                Ok((index, Err(_))) => {
+                    let name = self.sources[index].name();
+                    warn!(
+                        source = %name,
+                        "library query took longer than {}s, skipping the source",
+                        ON_DEMAND_QUERY_TIMEOUT.as_secs()
+                    );
+                }
+                Err(e) => {
+                    let name = self.sources[indices[&e.id()]].name();
+                    warn!(source = %name, "library query task failed, skipping the source: {e}");
+                }
+            }
+        }
+        answers.sort_by_key(|(index, _)| *index);
+        answers.into_iter().map(|(_, answer)| answer).collect()
     }
 
     /// Number of live sources.
@@ -337,6 +437,7 @@ mod tests {
     use crate::filesystem::FilesystemSource;
     use async_trait::async_trait;
     use camino::Utf8PathBuf;
+    use rmpd_core::filter::FilterExpression;
     use rmpd_core::song::Song;
 
     /// Mock `MusicSource` for `sync_source` tests: `list_all` returns a fixed
@@ -681,5 +782,162 @@ mod tests {
             reg.expand_on_demand("od/missing").await,
             Some(Err(SourceError::NotFound(_)))
         ));
+    }
+
+    /// How a [`Finder`] answers.
+    enum Answer {
+        Now,
+        After(std::time::Duration),
+        /// Notifies `started`, never answers, and sets `dropped` when dropped.
+        Never {
+            started: Arc<tokio::sync::Notify>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        },
+    }
+
+    /// On-demand source whose `find_songs` answers with `songs`.
+    struct Finder {
+        songs: Vec<Song>,
+        answer: Answer,
+    }
+
+    /// Sets its flag when dropped.
+    struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl MusicSource for Finder {
+        fn scheme(&self) -> &str {
+            "od"
+        }
+        fn name(&self) -> &str {
+            "od"
+        }
+        fn sync_policy(&self) -> SyncPolicy {
+            SyncPolicy::OnDemand
+        }
+        async fn ping(&self) -> SourceResult<()> {
+            Ok(())
+        }
+        async fn browse(&self, _dir: &str) -> SourceResult<Vec<SourceEntry>> {
+            Ok(Vec::new())
+        }
+        async fn list_all(&self) -> SourceResult<Vec<Song>> {
+            Ok(Vec::new())
+        }
+        async fn search(&self, _query: &str) -> SourceResult<Vec<Song>> {
+            Ok(Vec::new())
+        }
+        async fn resolve_stream_uri(&self, _song_id: &str) -> SourceResult<String> {
+            Err(SourceError::NotFound("od".to_owned()))
+        }
+        async fn find_songs(&self, _filter: &FilterExpression) -> SourceResult<Vec<Song>> {
+            match &self.answer {
+                Answer::Now => {}
+                Answer::After(delay) => tokio::time::sleep(*delay).await,
+                Answer::Never { started, dropped } => {
+                    let _guard = SetOnDrop(dropped.clone());
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            }
+            Ok(self.songs.clone())
+        }
+    }
+
+    /// A song at `path` whose artist is `artist`.
+    fn artist_song(path: &str, artist: &str) -> Song {
+        let mut song = make_song(path);
+        song.tags.push(("artist".into(), artist.to_owned()));
+        song
+    }
+
+    #[tokio::test]
+    async fn find_on_demand_keeps_only_matching_songs() {
+        let reg = Arc::new(SourceRegistry {
+            sources: vec![Box::new(Finder {
+                songs: vec![
+                    artist_song("od/hit", "Ada Example"),
+                    artist_song("od/miss", "Someone Else"),
+                ],
+                answer: Answer::Now,
+            })],
+        });
+        let filter = FilterExpression::parse(r#"(artist == "Ada Example")"#, false)
+            .unwrap()
+            .compile()
+            .unwrap();
+        let paths: Vec<String> = reg
+            .find_on_demand(&filter)
+            .await
+            .into_iter()
+            .map(|s| s.path.to_string())
+            .collect();
+        assert_eq!(paths, ["od/hit"]);
+    }
+
+    /// A filter that matches every song with an artist.
+    fn any_artist() -> rmpd_core::filter_match::CompiledFilter {
+        FilterExpression::parse(r#"(artist != "")"#, false)
+            .unwrap()
+            .compile()
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_source_is_skipped_after_ten_seconds() {
+        let reg = Arc::new(SourceRegistry {
+            sources: vec![
+                Box::new(Finder {
+                    songs: vec![artist_song("od/slow", "Ada Example")],
+                    answer: Answer::After(std::time::Duration::from_secs(3600)),
+                }),
+                Box::new(Finder {
+                    songs: vec![artist_song("od/hit", "Ada Example")],
+                    answer: Answer::Now,
+                }),
+            ],
+        });
+        let start = tokio::time::Instant::now();
+        let paths: Vec<String> = reg
+            .find_on_demand(&any_artist())
+            .await
+            .into_iter()
+            .map(|s| s.path.to_string())
+            .collect();
+        assert_eq!(paths, ["od/hit"]);
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn dropped_query_stops_its_source_tasks() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reg = Arc::new(SourceRegistry {
+            sources: vec![Box::new(Finder {
+                songs: Vec::new(),
+                answer: Answer::Never {
+                    started: started.clone(),
+                    dropped: dropped.clone(),
+                },
+            })],
+        });
+        let filter = any_artist();
+        tokio::select! {
+            _ = reg.find_on_demand(&filter) => panic!("the query answered"),
+            () = started.notified() => {}
+        }
+        for _ in 0..10 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

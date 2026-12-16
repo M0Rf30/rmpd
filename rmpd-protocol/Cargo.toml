@@ -40,7 +40,6 @@ winnow.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
 tracing.workspace = true
-regex = "1"
 mdns-sd.workspace = true
 
 # Native macOS Now Playing / remote commands (souvlaki wraps

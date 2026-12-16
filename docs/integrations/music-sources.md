@@ -85,3 +85,24 @@ type = "radio"
 ```
 
 See `rmpd.toml` for every setting.
+
+## Library queries on on-demand sources
+
+On-demand sources are never in the database, so `list`, `find` and `search`
+ask them separately. A source takes part by implementing two default-bodied
+methods of `MusicSource`; none of the bundled sources does yet.
+
+- `tag_entries(tag, groups)` answers an unfiltered `list TAG`, grouped or
+  not. Each entry is one value of the tag, plus that value's group tags, such
+  as an album's `albumartist` and `date`.
+- `find_songs(filter)` answers the filtered queries: `list TAG FILTER`,
+  `find`, `search`, `findadd`, `searchadd`, `searchaddpl`, `count`,
+  `searchcount` and the plugin host's search. rmpd applies the filter to the
+  returned songs again, so a source may return more songs than match.
+
+The database and the sources are queried concurrently. Source results follow
+the database's, then `sort` and `window` apply. A source that fails, or takes
+longer than 10 seconds, is logged and left out; the command still succeeds.
+
+`searchplaylist` and an unfiltered `count group TAG` cover database songs
+only.

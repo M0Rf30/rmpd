@@ -136,7 +136,7 @@ async fn lsinfo_live(state: &AppState, uri: &str) -> String {
 use super::utils::{
     ACK_ERROR_ARG, ACK_ERROR_NO_EXIST, ACK_ERROR_PLAYLIST_MAX, ACK_ERROR_SYS,
     add_songs_at_position, apply_range, filter_parse_ack, format_iso8601_timestamp, internal_error,
-    open_db, parse_filter_args, parse_sort_tag, resolve_add_position, sort_songs,
+    open_db, parse_filter_args, resolve_add_position, sort_songs,
 };
 
 /// Resolve a client-supplied relative URI to a path within `music_dir`,
@@ -192,32 +192,24 @@ async fn handle_find_search_core(
     case_sensitive: bool,
 ) -> String {
     let cmd = if case_sensitive { "find" } else { "search" };
-    let state = state.clone();
-    let filters = filters.to_vec();
-    let sort = sort.map(|s| s.to_string());
+    let expr = match parse_filter_args(filters, !case_sensitive) {
+        Ok(e) => e,
+        Err(e) => return filter_parse_ack(cmd, &e),
+    };
+    let sort = match helpers::parse_sort_arg(sort, cmd) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let mut songs = match helpers::find_songs(state, expr, cmd).await {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     match tokio::task::spawn_blocking(move || {
-        let db = match open_db(&state, cmd) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-
-        let mut songs = match helpers::resolve_filters(&db, &filters, cmd, case_sensitive) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-
-        if let Some(sort_arg) = sort.as_deref() {
-            match parse_sort_tag(sort_arg) {
-                Some((key, descending)) => sort_songs(&mut songs, &key, descending),
-                None => {
-                    return ResponseBuilder::error(ACK_ERROR_ARG, 0, cmd, "Unknown sort tag");
-                }
-            }
+        if let Some((key, descending)) = &sort {
+            sort_songs(&mut songs, key, *descending);
         }
-
-        let filtered = apply_range(&songs, window);
         let mut resp = ResponseBuilder::new();
-        for song in filtered {
+        for song in apply_range(&songs, window) {
             resp.song(song, None, None, None);
         }
         resp.ok()
@@ -299,6 +291,22 @@ fn print_tag_tree(
     }
 }
 
+/// The values of `name` in a source's `list` entry, with MPD's tag fallback
+/// (`albumartist` falls back to `artist`, ...).
+fn entry_values<'a>(entry: &'a rmpd_source::TagEntry, name: &str) -> Vec<&'a str> {
+    rmpd_core::tag::tag_fallback_chain(name)
+        .into_iter()
+        .map(|tag| {
+            entry
+                .iter()
+                .filter(|(key, _)| key == tag)
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        })
+        .find(|values| !values.is_empty())
+        .unwrap_or_default()
+}
+
 pub async fn handle_list_command(
     state: &AppState,
     tag: &str,
@@ -306,49 +314,12 @@ pub async fn handle_list_command(
     groups: &[String],
     window: Option<(u32, u32)>,
 ) -> String {
-    let state = state.clone();
-    let tag = tag.to_string();
-    let filters = filters.to_vec();
-    let groups = groups.to_vec();
-    match tokio::task::spawn_blocking(move || {
-        let db = match open_db(&state, "list") {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-
-        let query_songs = |db: &rmpd_library::Database| {
-            if filters.is_empty() {
-                db.get_all_songs().map_err(|e| {
-                    ResponseBuilder::error(ACK_ERROR_SYS, 0, "list", &format!("query error: {e}"))
-                })
-            } else {
-                // `list`'s filter is always parsed case-sensitively,
-                // regardless of tag/value casing (MPD hardcodes
-                // `fold_case=false` for both call sites in handle_list).
-                let expr =
-                    parse_filter_args(&filters, false).map_err(|e| filter_parse_ack("list", &e))?;
-                db.find_songs_filter(&expr).map_err(|e| {
-                    ResponseBuilder::error(ACK_ERROR_SYS, 0, "list", &format!("query error: {e}"))
-                })
-            }
-        };
-
-        // Deprecated `list file`/`list filename`: lists matching file URIs.
-        // Never grouped/sorted in MPD (handle_list_file has no such concept).
-        if tag.eq_ignore_ascii_case("file") || tag.eq_ignore_ascii_case("filename") {
-            let songs = match query_songs(&db) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            let filtered = apply_range(&songs, window);
-            let mut resp = ResponseBuilder::new();
-            for song in filtered {
-                resp.field("file", &song.path);
-            }
-            return resp.ok();
-        }
-
-        let tag_lower = tag.to_lowercase();
+    // Deprecated `list file`/`list filename`: lists matching file URIs.
+    // Never grouped/sorted in MPD (handle_list_file has no such concept).
+    let is_file = tag.eq_ignore_ascii_case("file") || tag.eq_ignore_ascii_case("filename");
+    let tag_lower = tag.to_lowercase();
+    let mut group_lowers: Vec<String> = Vec::with_capacity(groups.len());
+    if !is_file {
         if rmpd_core::song::canonical_tag_name(&tag_lower) == "Unknown" {
             return ResponseBuilder::error(
                 ACK_ERROR_ARG,
@@ -357,9 +328,7 @@ pub async fn handle_list_command(
                 &format!("Unknown tag type: {tag}"),
             );
         }
-
-        let mut group_lowers: Vec<String> = Vec::with_capacity(groups.len());
-        for g in &groups {
+        for g in groups {
             let gl = g.to_lowercase();
             if rmpd_core::song::canonical_tag_name(&gl) == "Unknown" {
                 return ResponseBuilder::error(
@@ -374,39 +343,110 @@ pub async fn handle_list_command(
             }
             group_lowers.push(gl);
         }
+    }
 
-        // Unfiltered, ungrouped `list TAG` (by far the most common form:
-        // `list artist`, `list album`) is a `SELECT DISTINCT` over the tag
-        // table; it must not materialize every song with all of its tags.
-        if filters.is_empty() && group_lowers.is_empty() {
-            let values = match db.list_tag_values(&tag_lower) {
-                Ok(v) => v,
-                Err(e) => {
-                    return ResponseBuilder::error(
-                        ACK_ERROR_SYS,
-                        0,
-                        "list",
-                        &format!("query error: {e}"),
-                    );
-                }
-            };
+    // `list`'s filter is always parsed case-sensitively, regardless of
+    // tag/value casing (MPD hardcodes `fold_case=false` for both call sites
+    // in handle_list).
+    let expr = if filters.is_empty() {
+        None
+    } else {
+        match parse_filter_args(filters, false) {
+            Ok(e) => Some(e),
+            Err(e) => return filter_parse_ack("list", &e),
+        }
+    };
+
+    // Unfiltered, ungrouped `list TAG` (by far the most common form:
+    // `list artist`, `list album`) is a `SELECT DISTINCT` over the tag
+    // table; it must not materialize every song with all of its tags.
+    if expr.is_none() && !is_file && group_lowers.is_empty() {
+        let db_state = state.clone();
+        let db_tag = tag_lower.clone();
+        let database = tokio::task::spawn_blocking(move || {
+            open_db(&db_state, "list")?
+                .list_tag_values(&db_tag)
+                .map_err(|e| {
+                    ResponseBuilder::error(ACK_ERROR_SYS, 0, "list", &format!("query error: {e}"))
+                })
+        });
+        let entries = state.sources.tag_entries_on_demand(&tag_lower, &[]);
+        let (mut values, entries) = match tokio::join!(database, entries) {
+            (Ok(Ok(values)), entries) => (values, entries),
+            (Ok(Err(e)), _) => return e,
+            (Err(_), _) => return internal_error("list"),
+        };
+        return match tokio::task::spawn_blocking(move || {
+            if !entries.is_empty() {
+                values.extend(
+                    entries
+                        .iter()
+                        .flat_map(|e| entry_values(e, &tag_lower))
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned),
+                );
+                values.sort();
+                values.dedup();
+            }
             let name = rmpd_core::song::canonical_tag_name(&tag_lower);
             let (start, end) = window.unwrap_or((0, u32::MAX));
             let mut resp = ResponseBuilder::new();
             for value in values
-                .iter()
+                .drain(..)
                 .skip(start as usize)
                 .take(end.saturating_sub(start) as usize)
             {
                 resp.field(name, value);
             }
+            resp.ok()
+        })
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => internal_error("list"),
+        };
+    }
+
+    // The songs matching the filter (database and sources), or every
+    // database song plus the sources' `list` entries.
+    let (songs, entries) = match expr {
+        Some(expr) => match helpers::find_songs(state, expr, "list").await {
+            Ok(songs) => (songs, Vec::new()),
+            Err(e) => return e,
+        },
+        None => {
+            let db_state = state.clone();
+            let database = tokio::task::spawn_blocking(move || {
+                open_db(&db_state, "list")?.get_all_songs().map_err(|e| {
+                    ResponseBuilder::error(ACK_ERROR_SYS, 0, "list", &format!("query error: {e}"))
+                })
+            });
+            let entries = async {
+                if is_file {
+                    Vec::new()
+                } else {
+                    state
+                        .sources
+                        .tag_entries_on_demand(&tag_lower, &group_lowers)
+                        .await
+                }
+            };
+            match tokio::join!(database, entries) {
+                (Ok(Ok(songs)), entries) => (songs, entries),
+                (Ok(Err(e)), _) => return e,
+                (Err(_), _) => return internal_error("list"),
+            }
+        }
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        let mut resp = ResponseBuilder::new();
+        if is_file {
+            for song in apply_range(&songs, window) {
+                resp.field("file", &song.path);
+            }
             return resp.ok();
         }
-
-        let songs = match query_songs(&db) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
 
         // tag_types order: groups first, then the requested tag (the
         // requested tag is always the innermost/leaf level).
@@ -421,12 +461,23 @@ pub async fn handle_list_command(
                 .collect();
             tree.insert_path(&value_sets);
         }
+        // An entry without a value for the listed tag lists nothing.
+        for entry in &entries {
+            let mut value_sets: Vec<Vec<&str>> =
+                names.iter().map(|n| entry_values(entry, n)).collect();
+            if let Some(listed) = value_sets.last_mut() {
+                listed.retain(|v| !v.is_empty());
+                if listed.is_empty() {
+                    continue;
+                }
+            }
+            tree.insert_path(&value_sets);
+        }
 
         let display_names: Vec<&str> = names
             .iter()
             .map(|n| rmpd_core::song::canonical_tag_name(n))
             .collect();
-        let mut resp = ResponseBuilder::new();
         print_tag_tree(&mut resp, &display_names, &tree, window);
         resp.ok()
     })
@@ -444,51 +495,48 @@ async fn handle_count_core(
     fold_case: bool,
 ) -> String {
     let cmd = if fold_case { "searchcount" } else { "count" };
-    let state = state.clone();
-    let filters = filters.to_vec();
-    let group = group.map(|s| s.to_string());
-    match tokio::task::spawn_blocking(move || {
-        // MPD validates the group tag before touching the filter/database.
-        let group_lower = match group.as_deref() {
-            Some(g) => {
-                let gl = g.to_lowercase();
-                if rmpd_core::song::canonical_tag_name(&gl) == "Unknown" {
-                    return ResponseBuilder::error(
-                        ACK_ERROR_ARG,
-                        0,
-                        cmd,
-                        &format!("Unknown tag type: {g}"),
-                    );
-                }
-                Some(gl)
+    // MPD validates the group tag before touching the filter/database.
+    let group_lower = match group {
+        Some(g) => {
+            let gl = g.to_lowercase();
+            if rmpd_core::song::canonical_tag_name(&gl) == "Unknown" {
+                return ResponseBuilder::error(
+                    ACK_ERROR_ARG,
+                    0,
+                    cmd,
+                    &format!("Unknown tag type: {g}"),
+                );
             }
-            None => None,
-        };
-
-        let db = match open_db(&state, cmd) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-
-        // Bare "count"/"searchcount" with no filter and no group is an
-        // error; "count group TAG" (empty filter, grouped) counts everything.
-        if filters.is_empty() && group_lower.is_none() {
-            return ResponseBuilder::error(
-                ACK_ERROR_ARG,
-                0,
-                cmd,
-                &format!("too few arguments for \"{cmd}\""),
-            );
+            Some(gl)
         }
-        // Note: an empty string value is valid (e.g. `count title ""` finds
-        // songs with a blank title).
+        None => None,
+    };
 
-        // `count group TAG` with no filter: aggregate in SQL instead of
-        // loading every song.
-        if filters.is_empty()
-            && let Some(group_tag) = group_lower.as_deref()
-        {
-            let rows = match db.count_by_tag(group_tag) {
+    // Bare "count"/"searchcount" with no filter and no group is an
+    // error; "count group TAG" (empty filter, grouped) counts everything.
+    if filters.is_empty() && group_lower.is_none() {
+        return ResponseBuilder::error(
+            ACK_ERROR_ARG,
+            0,
+            cmd,
+            &format!("too few arguments for \"{cmd}\""),
+        );
+    }
+    // Note: an empty string value is valid (e.g. `count title ""` finds
+    // songs with a blank title).
+
+    // `count group TAG` with no filter: aggregate in SQL instead of
+    // loading every song. On-demand sources are not counted.
+    if filters.is_empty()
+        && let Some(group_tag) = group_lower.clone()
+    {
+        let state = state.clone();
+        return match tokio::task::spawn_blocking(move || {
+            let db = match open_db(&state, cmd) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            let rows = match db.count_by_tag(&group_tag) {
                 Ok(r) => r,
                 Err(e) => {
                     return ResponseBuilder::error(
@@ -499,45 +547,31 @@ async fn handle_count_core(
                     );
                 }
             };
-            let tag_key = rmpd_core::song::canonical_tag_name(group_tag);
+            let tag_key = rmpd_core::song::canonical_tag_name(&group_tag);
             let mut resp = ResponseBuilder::new();
             for (value, count, playtime) in &rows {
                 resp.field(tag_key, value);
                 resp.field("songs", count);
                 resp.field("playtime", playtime.floor() as u64);
             }
-            return resp.ok();
-        }
-
-        let songs = if filters.is_empty() {
-            match db.get_all_songs() {
-                Ok(s) => s,
-                Err(e) => {
-                    return ResponseBuilder::error(
-                        ACK_ERROR_SYS,
-                        0,
-                        cmd,
-                        &format!("query error: {e}"),
-                    );
-                }
-            }
-        } else {
-            match parse_filter_args(&filters, fold_case) {
-                Ok(expr) => match db.find_songs_filter(&expr) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return ResponseBuilder::error(
-                            ACK_ERROR_SYS,
-                            0,
-                            cmd,
-                            &format!("query error: {e}"),
-                        );
-                    }
-                },
-                Err(e) => return filter_parse_ack(cmd, &e),
-            }
+            resp.ok()
+        })
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => internal_error(cmd),
         };
+    }
 
+    let expr = match parse_filter_args(filters, fold_case) {
+        Ok(e) => e,
+        Err(e) => return filter_parse_ack(cmd, &e),
+    };
+    let songs = match helpers::find_songs(state, expr, cmd).await {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    match tokio::task::spawn_blocking(move || {
         let mut resp = ResponseBuilder::new();
 
         if let Some(group_tag) = group_lower.as_deref() {
@@ -1478,33 +1512,29 @@ async fn handle_match_add_core(
     } else {
         "searchadd"
     };
-    let state_db = state.clone();
-    let filters = filters.to_vec();
-    let sort = sort.map(|s| s.to_string());
-    let songs = match tokio::task::spawn_blocking(move || {
-        let db = open_db(&state_db, cmd)?;
-        let mut songs = helpers::resolve_filters(&db, &filters, cmd, case_sensitive)?;
-        if let Some(sort_arg) = sort.as_deref() {
-            match parse_sort_tag(sort_arg) {
-                Some((key, descending)) => sort_songs(&mut songs, &key, descending),
-                None => {
-                    return Err(ResponseBuilder::error(
-                        ACK_ERROR_ARG,
-                        0,
-                        cmd,
-                        "Unknown sort tag",
-                    ));
-                }
-            }
-        }
-        Ok(songs)
-    })
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return e,
-        Err(_) => return internal_error(cmd),
+    let expr = match parse_filter_args(filters, !case_sensitive) {
+        Ok(e) => e,
+        Err(e) => return filter_parse_ack(cmd, &e),
     };
+    let sort = match helpers::parse_sort_arg(sort, cmd) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let mut songs = match helpers::find_songs(state, expr, cmd).await {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    if let Some((key, descending)) = sort {
+        songs = match tokio::task::spawn_blocking(move || {
+            sort_songs(&mut songs, &key, descending);
+            songs
+        })
+        .await
+        {
+            Ok(s) => s,
+            Err(_) => return internal_error(cmd),
+        };
+    }
 
     let position = match resolve_add_position(state, position, cmd).await {
         Ok(p) => p,

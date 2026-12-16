@@ -3013,7 +3013,6 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "playcore",
- "regex",
  "rmpd-core",
  "rmpd-library",
  "rmpd-macros",

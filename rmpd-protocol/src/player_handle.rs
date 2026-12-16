@@ -7,7 +7,7 @@
 //! Controls go through the same command handlers MPD clients hit, so
 //! idle events, queue semantics and error handling are identical.
 
-use crate::commands::utils::open_db;
+use crate::commands::utils::{filter_parse_ack, open_db, parse_filter_args};
 use crate::commands::{options, playback, queue};
 use crate::helpers;
 use crate::parser::InsertPosition;
@@ -342,22 +342,18 @@ impl PlayerHandle for ServerPlayerHandle {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Song>, PluginError> {
-        let state = self.state.clone();
-        let filters = vec![("any".to_owned(), query.to_owned())];
-        tokio::task::spawn_blocking(move || -> Result<Vec<Song>, PluginError> {
-            let db =
-                open_db(&state, "search").map_err(|e| PluginError::Runtime(e.trim().to_owned()))?;
-            let mut songs = helpers::resolve_filters(&db, &filters, "search", false)
-                .map_err(|e| PluginError::Runtime(e.trim().to_owned()))?;
-            songs.truncate(MAX_SEARCH_RESULTS);
-            for song in &mut songs {
-                let shown = display_path(song.path.as_str(), state.music_dir.as_deref());
-                song.path = shown.into();
-            }
-            Ok(songs)
-        })
-        .await
-        .map_err(|e| PluginError::Runtime(e.to_string()))?
+        let filters = [("any".to_owned(), query.to_owned())];
+        let expr = parse_filter_args(&filters, true)
+            .map_err(|e| PluginError::Runtime(filter_parse_ack("search", &e).trim().to_owned()))?;
+        let mut songs = helpers::find_songs(&self.state, expr, "search")
+            .await
+            .map_err(|e| PluginError::Runtime(e.trim().to_owned()))?;
+        songs.truncate(MAX_SEARCH_RESULTS);
+        for song in &mut songs {
+            let shown = display_path(song.path.as_str(), self.state.music_dir.as_deref());
+            song.path = shown.into();
+        }
+        Ok(songs)
     }
 
     async fn history(&self) -> Vec<HistoryEntry> {
