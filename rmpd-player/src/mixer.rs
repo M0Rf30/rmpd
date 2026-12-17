@@ -18,7 +18,10 @@
 //!
 //! Additional keys accepted next to `mixer_type` (see [`OUTPUT_MIXER_SETTINGS`]):
 //! `mixer_device` (default `default`, or the card of the output's `hw:` device),
-//! `mixer_control` (default: `PCM`, then `Master`) and `mixer_index` (default 0).
+//! `mixer_control` (default: `PCM`, then `Master`), `mixer_index` (default 0)
+//! and `mixer_range_db` (default unset). Unset, the volume is spread linearly
+//! over the control's steps. Set, volumes 1–100 cover the top `mixer_range_db`
+//! dB of the control evenly in dB, and 0 sets its lowest step.
 //!
 //! The engine owns one [`MixerSet`] built from the enabled outputs. Software
 //! gain is applied per output (see `output_control::OutputGains`): outputs on
@@ -35,8 +38,13 @@ use thiserror::Error;
 use tracing::warn;
 
 /// Setting keys of an `[[output]]` block that select and configure its mixer.
-pub const OUTPUT_MIXER_SETTINGS: &[&str] =
-    &["mixer_type", "mixer_device", "mixer_control", "mixer_index"];
+pub const OUTPUT_MIXER_SETTINGS: &[&str] = &[
+    "mixer_type",
+    "mixer_device",
+    "mixer_control",
+    "mixer_index",
+    "mixer_range_db",
+];
 
 /// Errors raised while selecting, building or driving a mixer.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -47,6 +55,8 @@ pub enum MixerError {
     NoHardwareMixer(String),
     #[error("invalid mixer_index `{0}` (expected a non-negative integer)")]
     InvalidIndex(String),
+    #[error("invalid mixer_range_db `{0}` (expected a positive number of dB)")]
+    InvalidRange(String),
     /// The output has `mixer_type = none`: volume can be neither set nor read.
     #[error("no mixer available")]
     NoMixer,
@@ -84,6 +94,9 @@ pub struct MixerParams {
     pub control: Option<String>,
     /// `mixer_index` (ALSA simple-element index).
     pub index: u32,
+    /// `mixer_range_db` in hundredths of a dB; `None` maps the volume
+    /// linearly over the control's steps.
+    pub range_db: Option<i64>,
     /// The engine's software gain atomic (shared with the `VolumeFilter`).
     pub software_volume: Arc<AtomicU8>,
 }
@@ -111,6 +124,7 @@ fn alsa_factory(p: &MixerParams) -> Result<Box<dyn Mixer>, MixerError> {
         &p.device,
         p.control.as_deref(),
         p.index,
+        p.range_db,
     )?))
 }
 
@@ -129,7 +143,12 @@ pub static MIXER_PLUGINS: &[MixerPlugin] = &[
     #[cfg(all(feature = "alsa-mixer", target_os = "linux"))]
     MixerPlugin {
         name: "alsa",
-        settings: &["mixer_device", "mixer_control", "mixer_index"],
+        settings: &[
+            "mixer_device",
+            "mixer_control",
+            "mixer_index",
+            "mixer_range_db",
+        ],
         factory: alsa_factory,
     },
 ];
@@ -224,6 +243,25 @@ pub fn raw_to_percent(raw: i64, min: i64, max: i64) -> u8 {
     pct.clamp(0, 100) as u8
 }
 
+/// The bottom of a `range_db` volume range below `max_db`, stopping at
+/// `min_db`. All values are in hundredths of a dB.
+pub fn db_floor(min_db: i64, max_db: i64, range_db: i64) -> i64 {
+    max_db.saturating_sub(range_db).max(min_db)
+}
+
+/// Map a percentage (0..=100) evenly in dB onto `floor_db..=top_db`, rounding
+/// to the nearest hundredth of a dB.
+pub fn percent_to_db(percent: u8, floor_db: i64, top_db: i64) -> i64 {
+    percent_to_raw(percent, floor_db, top_db)
+}
+
+/// Map a level in hundredths of a dB back to a percentage of
+/// `floor_db..=top_db`, rounding to the nearest percent. Levels outside the
+/// range are clamped.
+pub fn db_to_percent(db: i64, floor_db: i64, top_db: i64) -> u8 {
+    raw_to_percent(db, floor_db, top_db)
+}
+
 /// Build the mixer parameters for an output from its `mixer_*` settings.
 pub fn params_for_output(
     cfg: &OutputConfig,
@@ -249,8 +287,36 @@ pub fn params_for_output(
         device,
         control: cfg.setting_str("mixer_control"),
         index,
+        range_db: parse_range_db(cfg.settings.get("mixer_range_db"))?,
         software_volume: software_volume.clone(),
     })
+}
+
+/// Parse `mixer_range_db` (a TOML integer, float or string) into hundredths
+/// of a dB. An empty string is unset.
+fn parse_range_db(value: Option<&toml::Value>) -> Result<Option<i64>, MixerError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let text = match value {
+        toml::Value::String(s) => s.trim().to_owned(),
+        other => other.to_string(),
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || MixerError::InvalidRange(text.clone());
+    let db = match value {
+        toml::Value::Integer(i) => *i as f64,
+        toml::Value::Float(f) => *f,
+        toml::Value::String(_) => text.parse::<f64>().map_err(|_| invalid())?,
+        _ => return Err(invalid()),
+    };
+    let hundredths = (db * 100.0).round();
+    if !hundredths.is_finite() || hundredths < 1.0 {
+        return Err(invalid());
+    }
+    Ok(Some(hundredths as i64))
 }
 
 /// Build the mixer of one output (selection + factory).
@@ -417,17 +483,99 @@ impl MixerSet {
 
 #[cfg(all(feature = "alsa-mixer", target_os = "linux"))]
 mod alsa_backend {
-    use super::{MixerError, control_candidates, percent_to_raw, raw_to_percent};
+    use super::{
+        MixerError, control_candidates, db_floor, db_to_percent, percent_to_db, percent_to_raw,
+        raw_to_percent,
+    };
     use crate::filter::Mixer;
-    use alsa::mixer::{Mixer as AlsaHandle, Selem, SelemChannelId, SelemId};
+    use alsa::Round;
+    use alsa::mixer::{MilliBel, Mixer as AlsaHandle, Selem, SelemChannelId, SelemId};
     use parking_lot::Mutex;
     use std::time::{Duration, Instant};
 
     /// How long a read volume is served from memory (status polling).
     const CACHE_TTL: Duration = Duration::from_millis(500);
 
+    /// alsa-lib's `SND_CTL_TLV_DB_GAIN_MUTE`: the dB reported for a step that
+    /// mutes.
+    const DB_GAIN_MUTE: i64 = -9_999_999;
+
     fn backend(msg: impl Into<String>) -> MixerError {
         MixerError::Backend(msg.into())
+    }
+
+    fn db_error(e: alsa::Error) -> MixerError {
+        backend(format!("dB conversion failed: {e}"))
+    }
+
+    fn no_db_range(selem: &Selem<'_>) -> MixerError {
+        let name = selem.get_id().get_name().unwrap_or("?").to_owned();
+        backend(format!(
+            "control `{name}` reports no dB range (needed by mixer_range_db)"
+        ))
+    }
+
+    /// The dB volume range of `selem`: `(floor, top)` in hundredths of a dB.
+    /// The floor stops at the lowest step that does not mute.
+    fn db_scale(
+        selem: &Selem<'_>,
+        range_db: i64,
+        (raw_min, raw_max): (i64, i64),
+    ) -> Result<(i64, i64), MixerError> {
+        let (MilliBel(min_db), MilliBel(max_db)) = selem.get_playback_db_range();
+        if max_db <= min_db {
+            return Err(no_db_range(selem));
+        }
+        let mut lowest = min_db;
+        if min_db <= DB_GAIN_MUTE {
+            lowest = DB_GAIN_MUTE;
+            for raw in raw_min + 1..=raw_max {
+                lowest = selem.ask_playback_vol_db(raw).map_err(db_error)?.0;
+                if lowest > DB_GAIN_MUTE {
+                    break;
+                }
+            }
+            if lowest <= DB_GAIN_MUTE {
+                return Err(no_db_range(selem));
+            }
+        }
+        Ok((db_floor(lowest, max_db, range_db), max_db))
+    }
+
+    /// The step whose dB is nearest to `target_db`.
+    fn nearest_step(selem: &Selem<'_>, target_db: i64) -> Result<i64, MixerError> {
+        let target = MilliBel(target_db);
+        // `Round::Floor` rounds down or to the nearest step, depending on the
+        // alsa-lib release; comparing both candidates in dB picks the nearest.
+        let below = selem
+            .ask_playback_db_vol(target, Round::Floor)
+            .map_err(db_error)?;
+        let above = selem
+            .ask_playback_db_vol(target, Round::Ceil)
+            .map_err(db_error)?;
+        let distance = |raw: i64| -> Result<i64, MixerError> {
+            Ok((selem.ask_playback_vol_db(raw).map_err(db_error)?.0 - target_db).abs())
+        };
+        Ok(if distance(above)? < distance(below)? {
+            above
+        } else {
+            below
+        })
+    }
+
+    /// The volume of step `raw` on the dB scale `(floor, top)`; the lowest
+    /// step reports 0.
+    fn step_percent(
+        selem: &Selem<'_>,
+        raw: i64,
+        raw_min: i64,
+        (floor, top): (i64, i64),
+    ) -> Result<u8, MixerError> {
+        if raw <= raw_min {
+            return Ok(0);
+        }
+        let db = selem.ask_playback_vol_db(raw).map_err(db_error)?.0;
+        Ok(db_to_percent(db, floor, top))
     }
 
     /// ALSA simple-mixer volume (`snd_mixer_selem_*` playback volume).
@@ -438,11 +586,17 @@ mod alsa_backend {
         device: String,
         controls: Vec<String>,
         index: u32,
+        range_db: Option<i64>,
         cache: Mutex<Option<(Instant, u8)>>,
     }
 
     impl AlsaMixer {
-        pub fn new(device: &str, control: Option<&str>, index: u32) -> Result<Self, MixerError> {
+        pub fn new(
+            device: &str,
+            control: Option<&str>,
+            index: u32,
+            range_db: Option<i64>,
+        ) -> Result<Self, MixerError> {
             let controls = control_candidates(control);
             if device.contains('\0') || controls.iter().any(|c| c.contains('\0')) {
                 return Err(backend("device/control name contains a NUL byte"));
@@ -451,6 +605,7 @@ mod alsa_backend {
                 device: device.to_owned(),
                 controls,
                 index,
+                range_db,
                 cache: Mutex::new(None),
             })
         }
@@ -485,11 +640,22 @@ mod alsa_backend {
             let v = v.min(100);
             let applied = self.with_selem(|selem| {
                 let (min, max) = selem.get_playback_volume_range();
-                let raw = percent_to_raw(v, min, max);
+                let scale = match self.range_db {
+                    Some(range) => Some(db_scale(selem, range, (min, max))?),
+                    None => None,
+                };
+                let raw = match scale {
+                    _ if v == 0 => min,
+                    Some((floor, top)) => nearest_step(selem, percent_to_db(v, floor, top))?,
+                    None => percent_to_raw(v, min, max),
+                };
                 selem
                     .set_playback_volume_all(raw)
                     .map_err(|e| backend(format!("set volume failed: {e}")))?;
-                Ok(raw_to_percent(raw, min, max))
+                match scale {
+                    Some(scale) => step_percent(selem, raw, min, scale),
+                    None => Ok(raw_to_percent(raw, min, max)),
+                }
             })?;
             *self.cache.lock() = Some((Instant::now(), applied));
             Ok(())
@@ -507,7 +673,12 @@ mod alsa_backend {
                     .get_playback_volume(SelemChannelId::FrontLeft)
                     .or_else(|_| selem.get_playback_volume(SelemChannelId::FrontRight))
                     .map_err(|e| backend(format!("get volume failed: {e}")))?;
-                Ok(raw_to_percent(raw, min, max))
+                match self.range_db {
+                    Some(range) => {
+                        step_percent(selem, raw, min, db_scale(selem, range, (min, max))?)
+                    }
+                    None => Ok(raw_to_percent(raw, min, max)),
+                }
             })?;
             *self.cache.lock() = Some((Instant::now(), v));
             Ok(v)
@@ -675,6 +846,45 @@ mod tests {
     }
 
     #[test]
+    fn db_floor_stops_at_the_control_bottom() {
+        assert_eq!(db_floor(-10350, 0, 6400), -6400);
+        assert_eq!(db_floor(-5000, 0, 6400), -5000);
+    }
+
+    #[test]
+    fn db_floor_saturates_on_huge_ranges() {
+        assert_eq!(db_floor(-10350, -600, i64::MAX), -10350);
+    }
+
+    #[test]
+    fn percent_to_db_maps_ends_and_middle() {
+        assert_eq!(percent_to_db(100, -6400, 0), 0);
+        assert_eq!(percent_to_db(50, -6400, 0), -3200);
+        assert_eq!(percent_to_db(1, -6400, 0), -6336);
+        assert_eq!(percent_to_db(0, -6400, 0), -6400);
+        assert_eq!(percent_to_db(200, -6400, 0), 0);
+    }
+
+    #[test]
+    fn db_to_percent_rounds_and_clamps() {
+        assert_eq!(db_to_percent(0, -6400, 0), 100);
+        assert_eq!(db_to_percent(-3200, -6400, 0), 50);
+        assert_eq!(db_to_percent(-3230, -6400, 0), 50);
+        assert_eq!(db_to_percent(-6400, -6400, 0), 0);
+        assert_eq!(db_to_percent(-8000, -6400, 0), 0);
+        assert_eq!(db_to_percent(300, -6400, 0), 100);
+    }
+
+    #[test]
+    fn db_roundtrip_is_exact_for_half_db_steps() {
+        for p in 1..=100u8 {
+            let target = percent_to_db(p, -6400, 0);
+            let step = (target + 25).div_euclid(50) * 50;
+            assert_eq!(db_to_percent(step, -6400, 0), p, "volume {p}");
+        }
+    }
+
+    #[test]
     fn mixer_device_derivation() {
         assert_eq!(mixer_device_for_pcm("hw:1,0").as_deref(), Some("hw:1"));
         assert_eq!(mixer_device_for_pcm("hw:2").as_deref(), Some("hw:2"));
@@ -728,6 +938,59 @@ mod tests {
             params_for_output(&out("cpal", &[("mixer_index", "x")]), &sw).unwrap_err(),
             MixerError::InvalidIndex("x".into())
         );
+    }
+
+    fn with_range(value: toml::Value) -> OutputConfig {
+        let mut cfg = out("alsa", &[("mixer_type", "hardware")]);
+        cfg.settings.insert("mixer_range_db".to_owned(), value);
+        cfg
+    }
+
+    #[test]
+    fn mixer_range_db_reads_integers_floats_and_strings() {
+        let sw = Arc::new(AtomicU8::new(100));
+        let range = |value| params_for_output(&with_range(value), &sw).unwrap().range_db;
+        assert_eq!(range(toml::Value::Integer(64)), Some(6400));
+        assert_eq!(range(toml::Value::Float(64.5)), Some(6450));
+        assert_eq!(range(toml::Value::String("64".into())), Some(6400));
+        let unset = out("alsa", &[("mixer_type", "hardware")]);
+        assert_eq!(params_for_output(&unset, &sw).unwrap().range_db, None);
+    }
+
+    #[test]
+    fn mixer_range_db_rejects_bad_values() {
+        let sw = Arc::new(AtomicU8::new(100));
+        for value in [
+            toml::Value::Integer(0),
+            toml::Value::Integer(-3),
+            toml::Value::String("abc".into()),
+            toml::Value::String("inf".into()),
+            toml::Value::Float(0.001),
+        ] {
+            assert!(
+                matches!(
+                    params_for_output(&with_range(value.clone()), &sw),
+                    Err(MixerError::InvalidRange(_))
+                ),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixer_range_db_error_shows_the_bare_value() {
+        let sw = Arc::new(AtomicU8::new(100));
+        assert_eq!(
+            params_for_output(&with_range(toml::Value::String("abc".into())), &sw).unwrap_err(),
+            MixerError::InvalidRange("abc".into())
+        );
+    }
+
+    #[test]
+    fn mixer_range_db_treats_an_empty_string_as_unset() {
+        let sw = Arc::new(AtomicU8::new(100));
+        let cfg = with_range(toml::Value::String("  ".into()));
+        assert_eq!(params_for_output(&cfg, &sw).unwrap().range_db, None);
     }
 
     #[test]
