@@ -8,8 +8,7 @@ use crate::state::AppState;
 
 use super::utils::{
     ACK_ERROR_ARG, ACK_ERROR_EXIST, ACK_ERROR_NO_EXIST, ACK_ERROR_PLAYLIST_MAX, ACK_ERROR_SYS,
-    apply_range, format_iso8601_timestamp, internal_error, open_db, parse_sort_tag, sort_songs,
-    sys_error,
+    apply_range, format_iso8601_timestamp, internal_error, open_db, sort_songs, sys_error,
 };
 use crate::parser::InsertPosition;
 use std::collections::HashMap;
@@ -806,43 +805,31 @@ pub async fn handle_searchaddpl_command(
         return ResponseBuilder::error(ACK_ERROR_ARG, 0, "searchaddpl", &e);
     }
 
-    let state_db = state.clone();
-    let filters = filters.to_vec();
-    let sort = sort.map(|s| s.to_string());
-    let songs = match tokio::task::spawn_blocking(move || {
-        let db = open_db(&state_db, "searchaddpl")?;
-        // `searchaddpl`'s parameters have the same meaning as `search`
-        // (case-insensitive).
-        let mut songs = crate::helpers::resolve_filters(&db, &filters, "searchaddpl", false)?;
-        if let Some(sort_arg) = sort.as_deref() {
-            match parse_sort_tag(sort_arg) {
-                Some((key, descending)) => sort_songs(&mut songs, &key, descending),
-                None => {
-                    return Err(ResponseBuilder::error(
-                        ACK_ERROR_ARG,
-                        0,
-                        "searchaddpl",
-                        "Unknown sort tag",
-                    ));
-                }
-            }
-        }
-        Ok(songs)
-    })
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return e,
-        Err(_) => return internal_error("searchaddpl"),
+    // `searchaddpl`'s parameters have the same meaning as `search`
+    // (case-insensitive).
+    let expr = match super::utils::parse_filter_args(filters, true) {
+        Ok(e) => e,
+        Err(e) => return super::utils::filter_parse_ack("searchaddpl", &e),
     };
-    let new_paths: Vec<String> = apply_range(&songs, window)
-        .iter()
-        .map(|s| s.path.to_string())
-        .collect();
+    let sort = match crate::helpers::parse_sort_arg(sort, "searchaddpl") {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let mut songs = match crate::helpers::find_songs(state, expr, "searchaddpl").await {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
 
     let state = state.clone();
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
+        if let Some((key, descending)) = &sort {
+            sort_songs(&mut songs, key, *descending);
+        }
+        let new_paths: Vec<String> = apply_range(&songs, window)
+            .iter()
+            .map(|s| s.path.to_string())
+            .collect();
         let playlist_dir = match &state.playlist_dir {
             Some(d) => d.clone(),
             None => {

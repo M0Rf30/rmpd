@@ -911,145 +911,6 @@ pub async fn handle_plchangesposid_command(
     resp.ok()
 }
 
-/// Regexes of a filter expression, compiled once per request and keyed by
-/// `(pattern, case_sensitive)`.
-type RegexCache = std::collections::HashMap<(String, bool), regex::Regex>;
-
-/// Compile every regex in `expr` into `cache`; the error is the ACK message.
-fn compile_filter_regexes(
-    expr: &rmpd_core::filter::FilterExpression,
-    cache: &mut RegexCache,
-) -> Result<(), String> {
-    use rmpd_core::filter::{CompareOp, FilterExpression};
-    match expr {
-        FilterExpression::Compare {
-            op: CompareOp::Regex,
-            value,
-            case_sensitive,
-            ..
-        } => {
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                cache.entry((value.clone(), *case_sensitive))
-            {
-                slot.insert(
-                    regex::RegexBuilder::new(value)
-                        .case_insensitive(!*case_sensitive)
-                        .build()
-                        .map_err(|e| format!("Invalid regular expression: {e}"))?,
-                );
-            }
-            Ok(())
-        }
-        FilterExpression::And(left, right) => {
-            compile_filter_regexes(left, cache)?;
-            compile_filter_regexes(right, cache)
-        }
-        FilterExpression::Not(inner) => compile_filter_regexes(inner, cache),
-        _ => Ok(()),
-    }
-}
-
-/// Evaluate a `FilterExpression` against a queue item's song and priority
-/// in memory (no SQL involved — unlike the database `find`/`search`, which
-/// go through `FilterExpression::to_sql`). Mirrors `SongFilter::Match` in
-/// MPD's `song/Filter.cxx`.
-fn filter_matches_item(
-    expr: &rmpd_core::filter::FilterExpression,
-    item: &rmpd_core::queue::QueueItem,
-    regexes: &RegexCache,
-) -> bool {
-    use rmpd_core::filter::FilterExpression;
-    match expr {
-        FilterExpression::Compare {
-            tag,
-            op,
-            value,
-            case_sensitive,
-            negated,
-        } => {
-            let tag_lower = tag.to_lowercase();
-            let matched = if tag_lower == "file" {
-                compare_str(
-                    *op,
-                    value,
-                    item.song.path.as_str(),
-                    *case_sensitive,
-                    regexes,
-                )
-            } else if tag_lower == "any" {
-                item.song
-                    .tags
-                    .iter()
-                    .any(|(_, v)| compare_str(*op, value, v, *case_sensitive, regexes))
-            } else {
-                let values = item.song.tag_values_with_fallback(&tag_lower);
-                if value.is_empty() && *op == rmpd_core::filter::CompareOp::Equal {
-                    values.iter().all(|v| v.is_empty())
-                } else {
-                    values
-                        .iter()
-                        .any(|v| compare_str(*op, value, v, *case_sensitive, regexes))
-                }
-            };
-            matched != *negated
-        }
-        FilterExpression::Base(prefix) => {
-            let path = item.song.path.as_str();
-            if prefix.is_empty() {
-                !path.is_empty()
-            } else {
-                path == prefix.as_str() || path.starts_with(&format!("{prefix}/"))
-            }
-        }
-        FilterExpression::ModifiedSince(ts) => item.song.last_modified >= *ts,
-        FilterExpression::AddedSince(ts) => item.song.added_at >= *ts,
-        FilterExpression::AudioFormat {
-            sample_rate,
-            bits,
-            channels,
-        } => {
-            item.song.sample_rate.is_some()
-                && item.song.bits_per_sample.is_some()
-                && item.song.channels.is_some()
-                && sample_rate.is_none_or(|v| item.song.sample_rate == Some(v))
-                && bits.is_none_or(|v| item.song.bits_per_sample == Some(v))
-                && channels.is_none_or(|v| item.song.channels == Some(v))
-        }
-        // Unlike database songs (never queued, implicit priority 0), a
-        // queue item's priority is real.
-        FilterExpression::Priority(n) => item.priority == *n,
-        FilterExpression::And(left, right) => {
-            filter_matches_item(left, item, regexes) && filter_matches_item(right, item, regexes)
-        }
-        FilterExpression::Not(inner) => !filter_matches_item(inner, item, regexes),
-    }
-}
-
-/// One string comparison, mirroring `compare_sql`'s semantics but evaluated
-/// directly against an in-memory value instead of building SQL.
-fn compare_str(
-    op: rmpd_core::filter::CompareOp,
-    pattern: &str,
-    candidate: &str,
-    case_sensitive: bool,
-    regexes: &RegexCache,
-) -> bool {
-    use rmpd_core::filter::CompareOp;
-    match op {
-        CompareOp::Equal if case_sensitive => candidate == pattern,
-        CompareOp::Equal => candidate.eq_ignore_ascii_case(pattern),
-        CompareOp::Contains if case_sensitive => candidate.contains(pattern),
-        CompareOp::Contains => candidate.to_lowercase().contains(&pattern.to_lowercase()),
-        CompareOp::StartsWith if case_sensitive => candidate.starts_with(pattern),
-        CompareOp::StartsWith => candidate
-            .to_lowercase()
-            .starts_with(&pattern.to_lowercase()),
-        CompareOp::Regex => regexes
-            .get(&(pattern.to_owned(), case_sensitive))
-            .is_some_and(|re| re.is_match(candidate)),
-    }
-}
-
 /// Compare two songs by a resolved `sort` key, mirroring
 /// `commands::utils::sort_songs`'s per-key logic but over item references
 /// (queue items own `Arc<Song>`, so that helper's `&mut [Song]` signature
@@ -1086,16 +947,16 @@ async fn handle_playlist_match(
         Err(e) => return super::utils::filter_parse_ack(command, &e),
     };
 
-    let mut regexes = RegexCache::new();
-    if let Err(msg) = compile_filter_regexes(&expr, &mut regexes) {
-        return ResponseBuilder::error(ACK_ERROR_ARG, 0, command, &msg);
-    }
+    let filter = match expr.compile() {
+        Ok(f) => f,
+        Err(e) => return super::utils::filter_parse_ack(command, &e),
+    };
 
     let queue = state.queue.read().await;
     let mut matched: Vec<&rmpd_core::queue::QueueItem> = queue
         .items()
         .iter()
-        .filter(|item| filter_matches_item(&expr, item, &regexes))
+        .filter(|item| filter.matches(&item.song, item.priority))
         .collect();
 
     if let Some(sort_arg) = sort {

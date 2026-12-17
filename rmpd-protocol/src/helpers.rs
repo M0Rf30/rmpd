@@ -3,10 +3,14 @@
 
 //! Shared `pub(crate)` helpers for protocol command handlers.
 
-use crate::commands::utils::{ACK_ERROR_SYS, filter_parse_ack, parse_filter_args};
+use crate::commands::utils::{
+    ACK_ERROR_ARG, ACK_ERROR_SYS, SortKey, filter_parse_ack, internal_error, open_db,
+    parse_filter_args, parse_sort_tag,
+};
 use crate::response::ResponseBuilder;
 use crate::state::AppState;
 use rmpd_core::event::Event;
+use rmpd_core::filter::FilterExpression;
 use rmpd_core::song::{AudioFormat, Song};
 use rmpd_core::state::PlayerState;
 
@@ -125,4 +129,49 @@ pub(crate) fn resolve_filters(
     db.find_songs_filter(&expr).map_err(|e| {
         ResponseBuilder::error(ACK_ERROR_SYS, 0, command, &format!("query error: {e}"))
     })
+}
+
+/// The database songs matching `expr`, then the matching songs of the
+/// on-demand sources, queried concurrently. Errors are ACK responses for
+/// `cmd`.
+pub(crate) async fn find_songs(
+    state: &AppState,
+    expr: FilterExpression,
+    cmd: &'static str,
+) -> Result<Vec<Song>, String> {
+    let filter = if state.sources.has_on_demand() {
+        Some(expr.compile().map_err(|e| filter_parse_ack(cmd, &e))?)
+    } else {
+        None
+    };
+    let db_state = state.clone();
+    let database = tokio::task::spawn_blocking(move || {
+        open_db(&db_state, cmd)?
+            .find_songs_filter(&expr)
+            .map_err(|e| {
+                ResponseBuilder::error(ACK_ERROR_SYS, 0, cmd, &format!("query error: {e}"))
+            })
+    });
+    let sources = async {
+        match &filter {
+            Some(filter) => state.sources.find_on_demand(filter).await,
+            None => Vec::new(),
+        }
+    };
+    let (database, sources) = tokio::join!(database, sources);
+    let mut songs = database.map_err(|_| internal_error(cmd))??;
+    songs.extend(sources);
+    Ok(songs)
+}
+
+/// The parsed `sort` argument; an unknown tag is an ACK response for `cmd`.
+pub(crate) fn parse_sort_arg(
+    sort: Option<&str>,
+    cmd: &str,
+) -> Result<Option<(SortKey, bool)>, String> {
+    sort.map(|arg| {
+        parse_sort_tag(arg)
+            .ok_or_else(|| ResponseBuilder::error(ACK_ERROR_ARG, 0, cmd, "Unknown sort tag"))
+    })
+    .transpose()
 }

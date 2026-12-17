@@ -63,8 +63,13 @@ extensions:
 | `lookup(uri)`          | `Ok(None)`         | resolve one URI to a `Song` without a sync      |
 | `playlists()`          | `Ok(vec![])`       | server-side playlist names                      |
 | `playlist_items(name)` | `Err(NotFound)`    | songs of a server-side playlist                 |
+| `find_songs(filter)`   | `Ok(vec![])`       | `OnDemand`: songs for filtered `list`/`find`/`search`/`count`; `SourceRegistry::find_on_demand` keeps the matches (`CompiledFilter`) |
+| `tag_entries(tag, groups)` | `Ok(vec![])`   | `OnDemand`: `TagEntry` tag lists for an unfiltered `list TAG [group ...]` (`SourceRegistry::tag_entries_on_demand`) |
 | `is_live(song_id)`     | `false`            | unbounded stream (radio): no duration, no seek  |
 | `sync_policy()`        | `SyncPolicy::Full` | `Full` mirrors `list_all` into the DB; `OnDemand` never calls `list_all` and `lsinfo` under the mount delegates to `browse` (`SourceRegistry::browse_on_demand`) |
+
+Library queries wait at most `ON_DEMAND_QUERY_TIMEOUT` (10 s) for each
+`OnDemand` source.
 
 Registry entries are `SourcePlugin { name, settings, factory }`.
 
