@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::audio_output::{AudioOutput, PauseState};
-use crate::bounded_send::{ChunkPool, STALL_TIMEOUT, StreamError, new_stream_error, send_chunk};
+use crate::bounded_send::{
+    ChunkPool, ReopenGuard, STALL_TIMEOUT, SendFailure, StreamError, new_stream_error, send_chunk,
+};
 use crate::cpal_utils::CpalDeviceConfig;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
@@ -45,6 +47,8 @@ pub struct CpalOutput {
     /// Last error reported by the stream's error callback; a dead stream
     /// fails `write` instead of letting it wait on a channel nobody drains.
     stream_error: StreamError,
+    /// Limits reopening a stream that stopped taking audio (see `write`).
+    reopen: ReopenGuard,
     /// Output buffer time in milliseconds; sizes the sync-channel depth.
     buffer_time_ms: u32,
     /// Shared, lock-free pause/flush/gain state. The real-time callback
@@ -125,6 +129,7 @@ impl CpalOutput {
             resampler,
             source_channels: format.channels as usize,
             stream_error: new_stream_error(),
+            reopen: ReopenGuard::default(),
             buffer_time_ms,
             control,
         })
@@ -158,6 +163,7 @@ impl CpalOutput {
             resampler: None,
             source_channels: format.channels as usize,
             stream_error: new_stream_error(),
+            reopen: ReopenGuard::default(),
             buffer_time_ms,
             control,
         })
@@ -180,6 +186,7 @@ impl CpalOutput {
             resampler: None,
             source_channels: format.channels as usize,
             stream_error: new_stream_error(),
+            reopen: ReopenGuard::default(),
             buffer_time_ms,
             control,
         })
@@ -339,25 +346,48 @@ impl CpalOutput {
         };
         let n = out.len();
 
-        match &self.sample_sender {
-            Some(sender) => {
-                if n > 0 {
-                    let chunk = Chunk::new(self.control.generation(), out);
-                    // Stop-aware: a device that stopped draining must fail the
-                    // write, not hang the output worker (and with it `stop`).
-                    send_chunk(
-                        sender,
-                        chunk,
-                        &self.control,
-                        Some(&self.stream_error),
-                        STALL_TIMEOUT,
-                        "audio output",
-                    )?;
-                }
-                Ok(n)
-            }
-            None => Err(RmpdError::Player("Output not started".to_owned())),
+        if self.sample_sender.is_none() {
+            return Err(RmpdError::Player("Output not started".to_owned()));
         }
+        if n == 0 {
+            return Ok(0);
+        }
+        let chunk = Chunk::new(self.control.generation(), out);
+        // Stop-aware: a device that stopped draining must fail the write, not
+        // hang the output worker (and with it `stop`).
+        let Err(failure) = self.send(chunk) else {
+            return Ok(n);
+        };
+        // The stream stopped taking audio or reported an error. A fresh
+        // stream on the same device often plays again (as it does on the next
+        // song): reopen it and keep playing. The audio still queued for the
+        // old stream (up to `buffer_time`) is lost.
+        if !self.reopen.allow(self.control.played_frames()) {
+            return Err(failure.error);
+        }
+        tracing::warn!("{}; reopening the device", failure.error);
+        self.stop()?;
+        self.start()?;
+        self.send(failure.chunk).map_err(|f| f.error)?;
+        Ok(n)
+    }
+
+    /// Queue `chunk` for the real-time callback (see [`send_chunk`]).
+    fn send(&self, chunk: Chunk<f32>) -> std::result::Result<(), SendFailure<f32>> {
+        let Some(sender) = &self.sample_sender else {
+            return Err(SendFailure {
+                error: RmpdError::Player("Output not started".to_owned()),
+                chunk,
+            });
+        };
+        send_chunk(
+            sender,
+            chunk,
+            &self.control,
+            Some(&self.stream_error),
+            STALL_TIMEOUT,
+            "audio output",
+        )
     }
 
     pub fn pause(&mut self) -> Result<()> {

@@ -151,6 +151,7 @@ fn shout_factory(
 pub static OUTPUT_PLUGINS: &[(&str, OutputFactory)] = &[
     ("cpal", cpal_factory),
     ("default", cpal_factory),
+    ("alsa", cpal_factory),
     ("null", null_factory),
     ("fifo", fifo_factory),
     ("pipe", pipe_factory),
@@ -186,9 +187,10 @@ pub fn create_output(
         type_lower
     };
     // Route cpal-family types directly so buffer_time_ms and the shared
-    // OutputControl are forwarded.
+    // OutputControl are forwarded. `alsa` (MPD's name) is the same path: cpal
+    // plays through ALSA on Linux, on the output's `device` when one is set.
     match type_lower.as_str() {
-        "cpal" | "default" => {
+        "cpal" | "default" | "alsa" => {
             let out = match dsd_target_rate {
                 Some(rate) => {
                     CpalOutput::with_target_rate(format, quality, buffer_time_ms, rate, control)?

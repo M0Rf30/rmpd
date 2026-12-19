@@ -9,12 +9,13 @@
 //! `stop`/`play`, would hang forever. [`send_chunk`] instead waits for room in
 //! short slices and gives up when the audio was flushed away, the stream
 //! reported an error, or no slot freed up for [`STALL_TIMEOUT`] of unpaused
-//! time.
+//! time. [`ReopenGuard`] lets a backend reopen such a stream once before it
+//! reports the failure.
 
 use parking_lot::Mutex;
 use playcore::control::OutputControl;
 use playcore::convert::Chunk;
-use rmpd_core::error::{Result, RmpdError};
+use rmpd_core::error::RmpdError;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
@@ -66,6 +67,21 @@ impl<T: Copy> ChunkPool<T> {
     }
 }
 
+/// A [`send_chunk`] that gave up: why, and the chunk it could not queue, so
+/// the caller can hand it to a reopened stream instead of losing it.
+pub(crate) struct SendFailure<T> {
+    pub(crate) error: RmpdError,
+    pub(crate) chunk: Chunk<T>,
+}
+
+impl<T> std::fmt::Debug for SendFailure<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendFailure")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Send `chunk`, waiting for room while the stream is alive.
 ///
 /// * `Ok(())` — queued, or silently dropped because a flush made it stale.
@@ -81,33 +97,68 @@ pub(crate) fn send_chunk<T>(
     stream_error: Option<&StreamError>,
     stall_timeout: Duration,
     what: &str,
-) -> Result<()> {
+) -> Result<(), SendFailure<T>> {
     let mut stalled = Duration::ZERO;
     loop {
         if let Some(message) = stream_error.and_then(|e| e.lock().clone()) {
-            return Err(RmpdError::Player(format!("{what} error: {message}")));
+            return Err(SendFailure {
+                error: RmpdError::Player(format!("{what} error: {message}")),
+                chunk,
+            });
         }
         if chunk.generation != control.generation() {
             return Ok(());
         }
         match sender.try_send(chunk) {
             Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(RmpdError::Player(format!("{what} stream closed")));
+            Err(TrySendError::Disconnected(returned)) => {
+                return Err(SendFailure {
+                    error: RmpdError::Player(format!("{what} stream closed")),
+                    chunk: returned,
+                });
             }
             Err(TrySendError::Full(returned)) => {
                 chunk = returned;
                 if !control.is_paused() {
                     stalled += POLL;
                     if stalled >= stall_timeout {
-                        return Err(RmpdError::Player(format!(
-                            "{what} stalled: the device stopped consuming audio"
-                        )));
+                        return Err(SendFailure {
+                            error: RmpdError::Player(format!(
+                                "{what} stalled: the device stopped consuming audio"
+                            )),
+                            chunk,
+                        });
                     }
                 }
                 std::thread::sleep(POLL);
             }
         }
+    }
+}
+
+/// Decides when a failed stream may be reopened.
+///
+/// A device can stop consuming audio and still work once reopened (a sound
+/// server that does not restart a stream resumed after a long pause, a sink
+/// that went away and came back): reopening is what playing another song
+/// does. A device that is really gone fails again without playing anything,
+/// so a reopen is allowed only when audio was played since the previous one;
+/// the next failure is then reported instead of reopening forever.
+#[derive(Debug, Default)]
+pub(crate) struct ReopenGuard {
+    /// `OutputControl::played_frames` at the last reopen.
+    reopened_at: Option<u64>,
+}
+
+impl ReopenGuard {
+    /// Whether to reopen now, given the current played-frames count; records
+    /// the reopen when it is allowed.
+    pub(crate) fn allow(&mut self, played_frames: u64) -> bool {
+        if self.reopened_at == Some(played_frames) {
+            return false;
+        }
+        self.reopened_at = Some(played_frames);
+        true
     }
 }
 
@@ -147,7 +198,8 @@ mod tests {
             Duration::from_millis(50),
             "test",
         )
-        .expect_err("a stalled stream must fail the send");
+        .expect_err("a stalled stream must fail the send")
+        .error;
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(format!("{err}").contains("stalled"), "{err}");
     }
@@ -175,7 +227,8 @@ mod tests {
             STALL_TIMEOUT,
             "test",
         )
-        .expect_err("stream error");
+        .expect_err("stream error")
+        .error;
         assert!(format!("{err}").contains("device lost"), "{err}");
     }
 
@@ -231,5 +284,34 @@ mod tests {
         assert!(!handle.is_finished(), "paused wait must not time out");
         control.set_paused(false);
         assert!(handle.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn failed_send_hands_the_chunk_back() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(1);
+        drop(rx);
+        let control = OutputControl::new();
+        let failure = send_chunk(
+            &tx,
+            Chunk::new(0, vec![1.0f32, 2.0]),
+            &control,
+            None,
+            STALL_TIMEOUT,
+            "test",
+        )
+        .expect_err("closed stream");
+        assert_eq!(failure.chunk.samples, vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn reopen_needs_playback_since_the_previous_one() {
+        let mut guard = ReopenGuard::default();
+        assert!(guard.allow(1000), "first failure reopens");
+        assert!(
+            !guard.allow(1000),
+            "nothing played since: report the failure"
+        );
+        assert!(guard.allow(5000), "played again: a new failure reopens");
+        assert!(!guard.allow(5000));
     }
 }
