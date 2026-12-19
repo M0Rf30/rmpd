@@ -55,11 +55,17 @@ port = 6600
 # unix_socket = "/run/user/1000/rmpd.sock"
 
 [audio]
-default_output = "alsa"
 replay_gain = "auto"
+
+# Optional: without [[output]] blocks rmpd plays on the system default device.
+[[output]]
+name = "PipeWire"
+type = "alsa"
+device = "pipewire"
 ```
 
-See [rmpd.toml](../../rmpd.toml) for a complete, annotated configuration example.
+[Audio outputs](audio.md#audio-outputs) covers the output types and
+PipeWire/PulseAudio. See [rmpd.toml](../../rmpd.toml) for a complete, annotated configuration example.
 
 Additional `[general]`/`[network]` keys (see [rmpd.toml](../../rmpd.toml) for full examples):
 

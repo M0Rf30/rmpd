@@ -7,7 +7,7 @@
 - [Status](usage/status.md)
 - [Configuration](configuration/overview.md)
 - [Command line](configuration/command-line.md)
-- [Volume, mixers and DSP filters](configuration/audio.md)
+- [Audio outputs, volume, mixers and DSP filters](configuration/audio.md)
 - [MPRIS & mDNS](integrations/desktop.md)
 - [Scrobbling & webhooks](integrations/scrobbling-webhooks.md)
 - [HTTP / WebSocket API](integrations/http-api.md)

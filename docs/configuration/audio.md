@@ -1,4 +1,47 @@
-# Volume, mixers and DSP filters
+# Audio outputs, volume, mixers and DSP filters
+
+## Audio outputs
+
+Outputs are `[[output]]` blocks, as in MPD's `audio_output`. With none
+configured, rmpd plays on the system default device, as with
+`type = "default"`. `[audio].default_output` only names that implicit output
+(in `outputs`); it does not choose a backend.
+
+| `type` | Plays through |
+|---|---|
+| `default`, `cpal`, `alsa` | the platform audio API: ALSA on Linux, CoreAudio on macOS, WASAPI on Windows. On Linux this is the ALSA PCM set by `device` (or `[audio].device`), else ALSA's `default` |
+| `pipewire` | a native PipeWire stream; needs a build with `--features pipewire`, otherwise it plays like `default` |
+| `jack`, `asio` | JACK / ASIO, in builds with those features |
+| `httpd`, `shout`, `recorder`, `fifo`, `pipe`, `null` | network, file and pipe outputs (see [multi-room](../integrations/multi-room.md)) |
+
+### PipeWire and PulseAudio
+
+rmpd does not link libpulse, so there is no `pulse` output type. It reaches a
+sound server through an ALSA plugin, like any other ALSA program:
+
+- **PipeWire** (pipewire-pulse setups included): when PipeWire's ALSA
+  plugin is ALSA's `default` (the `pipewire-alsa` package on Arch), no
+  `[[output]]` is needed. Otherwise ALSA's `default` may be the sound card
+  itself, which competes with PipeWire for it; set `device = "pipewire"`.
+- **PulseAudio**, or PipeWire through its PulseAudio server: with ALSA's
+  `pulse` plugin (`alsa-plugins`), set `device = "pulse"`.
+
+```toml
+[[output]]
+name = "PipeWire"
+type = "alsa"
+device = "pipewire"   # or "pulse"
+```
+
+`aplay -L` lists the ALSA device names. Starting rmpd with
+`RMPD_LIST_DEVICES=1` logs the devices it sees when playback starts; a
+`device` that matches none of them logs a warning and falls back to the
+default.
+
+When the device stops taking audio while playing, or the stream reports an
+error, rmpd reopens it and plays on, dropping up to `buffer_time` of audio.
+If the reopened stream fails before it has played anything, playback stops
+with an error.
 
 ## Volume & Mixers
 

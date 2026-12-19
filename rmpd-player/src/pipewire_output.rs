@@ -333,6 +333,7 @@ impl PipeWireOutput {
                     STALL_TIMEOUT,
                     "pipewire output",
                 )
+                .map_err(|f| f.error)
             }
             None => Err(RmpdError::Player("pipewire output not started".to_owned())),
         }
