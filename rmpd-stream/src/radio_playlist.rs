@@ -9,6 +9,8 @@
 //! the decisions are unit-testable without a network.
 
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rmpd_plugin::playlist::{PlaylistEntry, PlaylistParser, parser_for_mime, parser_for_suffix};
 
@@ -18,6 +20,13 @@ pub const MAX_PLAYLIST_BYTES: u64 = 1024 * 1024;
 /// Maximum number of nested playlist levels (a playlist whose entry is itself
 /// a playlist, ...). The fourth level is rejected.
 pub const MAX_PLAYLIST_DEPTH: u32 = 3;
+
+/// Entries tried per playlist: a hostile or broken list of dead hosts must not keep the
+/// decoder thread connecting for minutes.
+const MAX_TRIED_ENTRIES: usize = 8;
+
+/// Wall-clock budget for walking one playlist's entries.
+const TRY_ENTRIES_BUDGET: Duration = Duration::from_secs(30);
 
 /// Tags that only occur in HLS (HTTP Live Streaming) playlists.
 const HLS_TAGS: &[&str] = &[
@@ -121,23 +130,35 @@ pub fn resolve_entry(base: &str, entry: &str) -> Option<String> {
         .map(|u| u.to_string())
 }
 
-/// Try `entries` in order until `open` succeeds. Returns the last error when
-/// every entry fails, or `NotFound` when there is nothing to try.
+/// Try `entries` in order until `open` succeeds, giving up after
+/// [`MAX_TRIED_ENTRIES`] attempts or [`TRY_ENTRIES_BUDGET`], or as soon as `stop` is raised.
+/// Returns the last error when every entry fails, or `NotFound` when there is nothing to try.
 ///
 /// # Errors
-/// See above.
+/// See above; `Interrupted` when `stop` was raised.
 pub fn try_entries<T>(
     base: &str,
     entries: &[PlaylistEntry],
+    stop: &AtomicBool,
     mut open: impl FnMut(&str) -> io::Result<T>,
 ) -> io::Result<T> {
+    let started = Instant::now();
+    let mut tried = 0;
     let mut last_err: Option<io::Error> = None;
     for entry in entries {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "open cancelled"));
+        }
+        if tried >= MAX_TRIED_ENTRIES || started.elapsed() >= TRY_ENTRIES_BUDGET {
+            break;
+        }
         let Some(target) = resolve_entry(base, &entry.uri) else {
             continue;
         };
+        tried += 1;
         match open(&target) {
             Ok(v) => return Ok(v),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
             Err(e) => {
                 tracing::debug!(
                     entry = %crate::redact_url(&target),
@@ -325,7 +346,7 @@ mod tests {
             entry("http://c/3"),
         ];
         let mut tried = Vec::new();
-        let got = try_entries("http://h/l.pls", &entries, |u| {
+        let got = try_entries("http://h/l.pls", &entries, &AtomicBool::new(false), |u| {
             tried.push(u.to_owned());
             if u.contains("//b/") {
                 Ok(u.to_owned())
@@ -341,18 +362,45 @@ mod tests {
     #[test]
     fn try_entries_reports_last_error_or_not_found() {
         let entries = [entry("http://a/1"), entry("http://b/2")];
-        let err = try_entries::<()>("http://h/l.pls", &entries, |u| {
+        let err = try_entries::<()>("http://h/l.pls", &entries, &AtomicBool::new(false), |u| {
             Err(io::Error::other(format!("fail {u}")))
         })
         .unwrap_err();
         assert!(err.to_string().contains("http://b/2"));
 
-        let err = try_entries::<()>("http://h/l.pls", &[], |_| Ok(())).unwrap_err();
+        let err = try_entries::<()>("http://h/l.pls", &[], &AtomicBool::new(false), |_| Ok(()))
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
         // Blank entries are skipped, not opened.
-        let err = try_entries::<()>("http://h/l.pls", &[entry("  ")], |_| Ok(())).unwrap_err();
+        let err = try_entries::<()>(
+            "http://h/l.pls",
+            &[entry("  ")],
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn try_entries_stops_when_cancelled_and_caps_attempts() {
+        let entries: Vec<_> = (0..20).map(|i| entry(&format!("http://h/{i}"))).collect();
+        let mut attempts = 0;
+        let err = try_entries::<()>("http://h/l.pls", &entries, &AtomicBool::new(false), |_| {
+            attempts += 1;
+            Err(io::Error::other("down"))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, MAX_TRIED_ENTRIES);
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        let stop = AtomicBool::new(true);
+        let err = try_entries::<()>("http://h/l.pls", &entries, &stop, |_| {
+            panic!("must not open once stopped")
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

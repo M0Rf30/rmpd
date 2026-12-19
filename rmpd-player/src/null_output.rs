@@ -122,7 +122,7 @@ impl AudioOutput for NullOutput {
         Ok(())
     }
 
-    fn write(&mut self, samples: &[f32]) -> Result<()> {
+    fn write(&mut self, samples: &[f32], _generation: u64) -> Result<()> {
         if self.is_paused() {
             return Ok(());
         }

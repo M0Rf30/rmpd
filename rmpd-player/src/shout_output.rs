@@ -29,6 +29,7 @@ use rmpd_core::error::{Result, RmpdError};
 use rmpd_core::song::AudioFormat;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -250,6 +251,32 @@ impl ShoutConfig {
         Err(last.unwrap_or_else(|| std::io::Error::other("host resolved to no addresses")))
     }
 
+    /// Connect and complete the source handshake (`100 Continue` / `200 OK`) for `request`.
+    /// Blocking for up to the connect and I/O timeouts: runs on its own thread, never on the
+    /// output worker (a dead server must not stall the pipeline feeding every other output).
+    fn handshake(&self, request: &str) -> std::result::Result<TcpStream, String> {
+        let mut s = self.open().map_err(|e| format!("connect failed: {e}"))?;
+        s.write_all(request.as_bytes())
+            .map_err(|e| format!("request failed: {e}"))?;
+
+        // Wait for the status line (`100 Continue` or, on older servers, `200 OK`).
+        let mut buf = Vec::with_capacity(256);
+        let mut tmp = [0u8; 256];
+        while !buf.windows(2).any(|w| w == b"\r\n") && buf.len() < 2048 {
+            let n = s.read(&mut tmp).map_err(|e| format!("no response: {e}"))?;
+            if n == 0 {
+                return Err("server closed the connection".into());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        match parse_status(&String::from_utf8_lossy(&buf)) {
+            Some(100 | 200) => Ok(s),
+            Some(401) => Err("authentication failed (HTTP 401)".into()),
+            Some(code) => Err(format!("server rejected the source (HTTP {code})")),
+            None => Err("malformed response".into()),
+        }
+    }
+
     /// Fire-and-forget metadata update on its own thread.
     fn send_metadata(&self, title: String) {
         let cfg = self.clone();
@@ -277,6 +304,8 @@ pub struct ShoutOutput {
     format: AudioFormat,
     encoder: Box<dyn Encoder>,
     stream: Option<TcpStream>,
+    /// A connection attempt running on its helper thread.
+    pending: Option<mpsc::Receiver<std::result::Result<TcpStream, String>>>,
     next_retry: Instant,
     /// Title last announced via `/admin/metadata` on the current connection.
     meta_sent: Option<String>,
@@ -296,6 +325,7 @@ impl ShoutOutput {
             format,
             encoder,
             stream: None,
+            pending: None,
             next_retry: Instant::now(),
             meta_sent: None,
             pacer: sync.then(|| Pacer::new(format)),
@@ -303,35 +333,58 @@ impl ShoutOutput {
         })
     }
 
-    fn connect(&mut self) -> std::result::Result<(), String> {
-        let mut s = self
-            .cfg
-            .open()
-            .map_err(|e| format!("connect failed: {e}"))?;
+    /// Start connecting on a helper thread; [`Self::poll_connection`] picks the result up.
+    /// Until then audio is dropped, which is what a live stream does while its server is away.
+    fn begin_connect(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
         let request = self.cfg.source_request(
             self.encoder.content_type(),
             self.encoder.output_format(self.format),
         );
-        s.write_all(request.as_bytes())
-            .map_err(|e| format!("request failed: {e}"))?;
-
-        // Wait for the status line (`100 Continue` or, on older servers, `200 OK`).
-        let mut buf = Vec::with_capacity(256);
-        let mut tmp = [0u8; 256];
-        while !buf.windows(2).any(|w| w == b"\r\n") && buf.len() < 2048 {
-            let n = s.read(&mut tmp).map_err(|e| format!("no response: {e}"))?;
-            if n == 0 {
-                return Err("server closed the connection".into());
+        let cfg = self.cfg.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("rmpd-shout-connect".to_owned())
+            .spawn(move || {
+                // The receiver is gone when the output stopped meanwhile; the stream then
+                // drops with the unsent result.
+                let _ = tx.send(cfg.handshake(&request));
+            });
+        match spawned {
+            Ok(_) => self.pending = Some(rx),
+            Err(e) => {
+                warn!("shout: cannot start the connect thread: {e}; will retry");
+                self.next_retry = Instant::now() + RETRY_INTERVAL;
             }
-            buf.extend_from_slice(&tmp[..n]);
         }
-        match parse_status(&String::from_utf8_lossy(&buf)) {
-            Some(100 | 200) => {}
-            Some(401) => return Err("authentication failed (HTTP 401)".into()),
-            Some(code) => return Err(format!("server rejected the source (HTTP {code})")),
-            None => return Err("malformed response".into()),
-        }
+    }
 
+    /// Adopt a finished connection attempt, if any.
+    fn poll_connection(&mut self) {
+        let Some(rx) = &self.pending else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("connect thread died".to_owned()),
+        };
+        self.pending = None;
+        match result.and_then(|s| self.finish_connect(s)) {
+            Ok(()) => info!(
+                "shout: streaming to {}:{}{}",
+                self.cfg.host, self.cfg.port, self.cfg.mount
+            ),
+            Err(e) => {
+                warn!("shout: {e}; will retry");
+                self.next_retry = Instant::now() + RETRY_INTERVAL;
+            }
+        }
+    }
+
+    fn finish_connect(&mut self, mut s: TcpStream) -> std::result::Result<(), String> {
         // A new connection starts a new stream: restart the encoder so the
         // header we send matches the frames that follow.
         self.encoder.reset();
@@ -343,10 +396,6 @@ impl ShoutOutput {
         s.set_read_timeout(None).ok();
         self.stream = Some(s);
         self.meta_sent = None;
-        info!(
-            "shout: streaming to {}:{}{}",
-            self.cfg.host, self.cfg.port, self.cfg.mount
-        );
         Ok(())
     }
 
@@ -358,24 +407,18 @@ impl ShoutOutput {
 
 impl AudioOutput for ShoutOutput {
     fn start(&mut self) -> Result<()> {
-        if let Err(e) = self.connect() {
-            warn!("shout: {e}; will retry");
-            self.next_retry = Instant::now() + RETRY_INTERVAL;
-        }
+        self.begin_connect();
         self.pause_state.set_paused(false);
         Ok(())
     }
 
-    fn write(&mut self, samples: &[f32]) -> Result<()> {
+    fn write(&mut self, samples: &[f32], _generation: u64) -> Result<()> {
         if self.is_paused() {
             return Ok(());
         }
-        if self.stream.is_none()
-            && Instant::now() >= self.next_retry
-            && let Err(e) = self.connect()
-        {
-            warn!("shout: {e}; will retry");
-            self.next_retry = Instant::now() + RETRY_INTERVAL;
+        self.poll_connection();
+        if self.stream.is_none() && self.pending.is_none() && Instant::now() >= self.next_retry {
+            self.begin_connect();
         }
         if self.stream.is_some() {
             let title = now_playing();
@@ -403,6 +446,7 @@ impl AudioOutput for ShoutOutput {
 
     fn stop(&mut self) -> Result<()> {
         self.stream = None;
+        self.pending = None;
         if let Some(p) = self.pacer.as_mut() {
             p.reset();
         }
@@ -445,6 +489,39 @@ mod tests {
             channels: 2,
             bits_per_sample: 16,
         }
+    }
+
+    impl ShoutOutput {
+        /// Block until the helper thread's attempt has been adopted.
+        fn wait_connected(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.pending.is_some() && Instant::now() < deadline {
+                self.poll_connection();
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// An unreachable server must cost the output worker no connect time at all.
+    #[test]
+    fn start_does_not_wait_for_the_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts into the backlog but never answers the handshake.
+        let c = cfg(&[
+            ("password", "pw"),
+            ("host", "127.0.0.1"),
+            ("port", port.to_string().as_str()),
+            ("encoder", "pcm"),
+        ]);
+        let mut out = ShoutOutput::try_new(fmt(), &c).unwrap();
+        let started = Instant::now();
+        out.start().unwrap();
+        out.write(&[0.0f32; 20], 0).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(out.stream.is_none(), "audio is dropped while connecting");
+        out.stop().unwrap();
+        drop(listener);
     }
 
     fn cfg(pairs: &[(&str, &str)]) -> OutputConfig {
@@ -636,8 +713,9 @@ mod tests {
         ]);
         let mut out = ShoutOutput::try_new(fmt(), &c).unwrap();
         out.start().unwrap();
+        out.wait_connected();
         assert!(out.stream.is_some(), "handshake should succeed");
-        out.write(&[0.0f32; 20]).unwrap();
+        out.write(&[0.0f32; 20], 0).unwrap();
         out.stop().unwrap();
 
         let (req, body) = server.join().unwrap();
@@ -663,6 +741,7 @@ mod tests {
         ]);
         let mut out = ShoutOutput::try_new(fmt(), &c).unwrap();
         out.start().unwrap(); // retries later, never errors
+        out.wait_connected();
         assert!(out.stream.is_none());
         server.join().unwrap();
     }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::bounded_send::ChunkPool;
+use crate::bounded_send::{ChunkPool, STALL_TIMEOUT, StreamError, new_stream_error, send_chunk};
 /// DoP-specific audio output using integer samples
 /// DoP requires exact bit patterns, so we use I32 format instead of F32
 use crate::cpal_utils::CpalDeviceConfig;
@@ -76,6 +76,9 @@ pub struct DopOutput {
     /// passthrough so `control.gain()` is intentionally NOT applied here
     /// (matches the pre-existing behaviour of not attenuating DoP streams).
     control: Arc<OutputControl>,
+    /// Latest error reported by the stream's error callback, so a dead DAC fails
+    /// the write instead of silently swallowing audio.
+    stream_error: StreamError,
 }
 
 impl DopOutput {
@@ -95,6 +98,7 @@ impl DopOutput {
             config: device_config.config,
             is_paused: false,
             control,
+            stream_error: new_stream_error(),
         })
     }
 
@@ -116,6 +120,7 @@ impl DopOutput {
         let (recycle_tx, pool) = ChunkPool::new(32 + 2);
         let channels = self.config.channels as usize;
         let control = self.control.clone();
+        *self.stream_error.lock() = None;
 
         let stream = match sample_format {
             SampleFormat::I32 | SampleFormat::I24 => {
@@ -128,8 +133,12 @@ impl DopOutput {
                                 *sample = buf.next_sample();
                             }
                         },
-                        |err| {
-                            tracing::error!("DoP output error: {}", err);
+                        {
+                            let stream_error = self.stream_error.clone();
+                            move |err| {
+                                tracing::error!("DoP output error: {}", err);
+                                *stream_error.lock() = Some(err.to_string());
+                            }
                         },
                         None,
                     )
@@ -147,8 +156,12 @@ impl DopOutput {
                                 *sample = (val as f32) / 2147483648.0;
                             }
                         },
-                        |err| {
-                            tracing::error!("DoP output error: {}", err);
+                        {
+                            let stream_error = self.stream_error.clone();
+                            move |err| {
+                                tracing::error!("DoP output error: {}", err);
+                                *stream_error.lock() = Some(err.to_string());
+                            }
                         },
                         None,
                     )
@@ -229,7 +242,7 @@ impl DopOutput {
         Ok(())
     }
 
-    pub fn write(&mut self, samples: &[i32]) -> Result<usize> {
+    pub fn write(&mut self, samples: &[i32], generation: u64) -> Result<usize> {
         // Pause is handled entirely in the real-time callback (it holds
         // position and does not drain the channel); writes must keep
         // flowing so post-seek/pre-fill audio decoded while paused is ready
@@ -238,23 +251,26 @@ impl DopOutput {
             return Err(RmpdError::Player("DoP output not started".to_owned()));
         };
 
-        // Bounded send: normally returns quickly (backpressure paces the decoder
-        // to playback rate). If the output callback stalls (device xrun or
-        // disconnect), don't block forever — drop this buffer so the playback
-        // loop stays responsive to stop/seek and the device can be released.
+        // Stop-aware send: normally returns quickly (backpressure paces the decoder to
+        // playback rate). A flush drops the chunk; a callback that stays stalled (xrun,
+        // unplugged DAC) or a stream error fails the write, so the playback loop reports the
+        // dead output instead of playing on silently.
         let chunk = Chunk::new(
-            self.control.generation(),
+            generation,
             self.pool
                 .as_ref()
                 .map_or_else(|| samples.to_vec(), |p| p.filled(samples)),
         );
-        match send_bounded(sender, chunk, Duration::from_millis(500)) {
-            SendOutcome::Sent => Ok(samples.len()),
-            SendOutcome::TimedOut => Ok(0),
-            SendOutcome::Disconnected => {
-                Err(RmpdError::Player("DoP output stream closed".to_owned()))
-            }
-        }
+        send_chunk(
+            sender,
+            chunk,
+            &self.control,
+            Some(&self.stream_error),
+            STALL_TIMEOUT,
+            "DoP output",
+        )
+        .map(|()| samples.len())
+        .map_err(|failure| failure.error)
     }
 
     pub fn pause(&mut self) -> Result<()> {

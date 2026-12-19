@@ -20,74 +20,106 @@ use rmpd_core::error::{Result, RmpdError};
 use rmpd_core::song::AudioFormat;
 use std::sync::Arc;
 
-pub type OutputFactory =
-    fn(AudioFormat, ResamplerQuality, &OutputConfig) -> Result<Box<dyn AudioOutput>>;
+/// Everything an output factory may need to build its backend.
+pub struct OutputParams<'a> {
+    pub format: AudioFormat,
+    pub quality: ResamplerQuality,
+    pub cfg: &'a OutputConfig,
+    pub buffer_time_ms: u32,
+    /// Device-native rate to open the stream at when the decoded rate is resampled to it
+    /// (DSD-to-PCM); `None` opens at the decoded rate.
+    pub dsd_target_rate: Option<u32>,
+    /// The engine-shared control block the real-time callback reads.
+    pub control: Arc<OutputControl>,
+}
 
-// cpal_factory is kept for the OutputPlugins table but is not used by
-// create_output (which routes cpal directly to carry buffer_time_ms and the
-// shared OutputControl). It builds a standalone control block since callers
-// reaching it through the table have no engine-shared one to pass in.
-fn cpal_factory(
-    format: AudioFormat,
-    quality: ResamplerQuality,
-    _cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
-    Ok(Box::new(CpalOutput::new(
-        format,
-        quality,
-        500,
-        Arc::new(OutputControl::new()),
+pub type OutputFactory = fn(&OutputParams) -> Result<Box<dyn AudioOutput>>;
+
+fn cpal_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    let out = match p.dsd_target_rate {
+        Some(rate) => CpalOutput::with_target_rate(
+            p.format,
+            p.quality,
+            p.buffer_time_ms,
+            rate,
+            Arc::clone(&p.control),
+        )?,
+        None => CpalOutput::new(
+            p.format,
+            p.quality,
+            p.buffer_time_ms,
+            Arc::clone(&p.control),
+        )?,
+    };
+    Ok(Box::new(out))
+}
+
+/// PipeWire owns the graph rate: the stream opens at the decoded rate and the server
+/// follows/resamples, so `dsd_target_rate` is intentionally ignored.
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+fn pipewire_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    Ok(Box::new(crate::pipewire_output::PipeWireOutput::new(
+        p.format,
+        p.cfg,
+        p.buffer_time_ms,
+        Arc::clone(&p.control),
     )?))
 }
 
-fn null_factory(
-    format: AudioFormat,
-    _quality: ResamplerQuality,
-    cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
+#[cfg(feature = "jack")]
+fn jack_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    Ok(Box::new(CpalOutput::new_jack(
+        p.format,
+        p.buffer_time_ms,
+        Arc::clone(&p.control),
+    )?))
+}
+
+#[cfg(all(feature = "asio", target_os = "windows"))]
+fn asio_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    Ok(Box::new(CpalOutput::new_asio(
+        p.format,
+        p.buffer_time_ms,
+        Arc::clone(&p.control),
+    )?))
+}
+
+fn null_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
     // MPD's null plugin: `sync` defaults to true, pacing playback in real
     // time via a Timer.
-    let sync = cfg
+    let sync = p
+        .cfg
         .setting_str("sync")
         .map(|v| !matches!(v.as_str(), "0" | "no" | "false"))
         .unwrap_or(true);
     Ok(Box::new(if sync {
-        NullOutput::synced(format)
+        NullOutput::synced(p.format)
     } else {
         NullOutput::new()
     }))
 }
 
-fn fifo_factory(
-    format: AudioFormat,
-    _quality: ResamplerQuality,
-    cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
-    let path = cfg
+fn fifo_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    let path = p
+        .cfg
         .setting_str("path")
-        .or_else(|| cfg.setting_str("fifo_path"))
+        .or_else(|| p.cfg.setting_str("fifo_path"))
         .ok_or_else(|| {
             RmpdError::Player("fifo output requires a 'path' (or 'fifo_path') setting".into())
         })?;
-    Ok(Box::new(FifoOutput::new(path, format)))
+    Ok(Box::new(FifoOutput::new(path, p.format)))
 }
 
-fn pipe_factory(
-    _format: AudioFormat,
-    _quality: ResamplerQuality,
-    cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
-    let command = cfg
+fn pipe_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    let command = p
+        .cfg
         .setting_str("command")
         .ok_or_else(|| RmpdError::Player("pipe output requires a 'command' setting".into()))?;
     Ok(Box::new(PipeOutput::new(command)))
 }
 
-fn recorder_factory(
-    format: AudioFormat,
-    _quality: ResamplerQuality,
-    cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
+fn recorder_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    let (format, cfg) = (p.format, p.cfg);
     let path = cfg
         .setting_str("path")
         .ok_or_else(|| RmpdError::Player("recorder output requires a 'path' setting".into()))?;
@@ -106,52 +138,23 @@ fn recorder_factory(
     }
 }
 
-#[cfg(feature = "jack")]
-fn jack_factory(
-    format: AudioFormat,
-    _quality: ResamplerQuality,
-    _cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
-    Ok(Box::new(CpalOutput::new_jack(
-        format,
-        500,
-        Arc::new(OutputControl::new()),
-    )?))
+fn httpd_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    Ok(Box::new(HttpdOutput::try_new(p.format, p.cfg)?))
 }
 
-#[cfg(all(feature = "asio", target_os = "windows"))]
-fn asio_factory(
-    format: AudioFormat,
-    _quality: ResamplerQuality,
-    _cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
-    Ok(Box::new(CpalOutput::new_asio(
-        format,
-        500,
-        Arc::new(OutputControl::new()),
-    )?))
+fn shout_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
+    Ok(Box::new(ShoutOutput::try_new(p.format, p.cfg)?))
 }
 
-fn httpd_factory(
-    format: AudioFormat,
-    _quality: ResamplerQuality,
-    cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
-    Ok(Box::new(HttpdOutput::try_new(format, cfg)?))
-}
-
-fn shout_factory(
-    format: AudioFormat,
-    _quality: ResamplerQuality,
-    cfg: &OutputConfig,
-) -> Result<Box<dyn AudioOutput>> {
-    Ok(Box::new(ShoutOutput::try_new(format, cfg)?))
-}
-
+/// Every compiled-in output type by its `[[output]] type =` name (`rmpd deps` lists these).
 pub static OUTPUT_PLUGINS: &[(&str, OutputFactory)] = &[
     ("cpal", cpal_factory),
     ("default", cpal_factory),
+    // MPD's name for the same path: cpal plays through ALSA on Linux, on the output's
+    // `device` when one is set.
     ("alsa", cpal_factory),
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    ("pipewire", pipewire_factory),
     ("null", null_factory),
     ("fifo", fifo_factory),
     ("pipe", pipe_factory),
@@ -186,52 +189,18 @@ pub fn create_output(
     } else {
         type_lower
     };
-    // Route cpal-family types directly so buffer_time_ms and the shared
-    // OutputControl are forwarded. `alsa` (MPD's name) is the same path: cpal
-    // plays through ALSA on Linux, on the output's `device` when one is set.
-    match type_lower.as_str() {
-        "cpal" | "default" | "alsa" => {
-            let out = match dsd_target_rate {
-                Some(rate) => {
-                    CpalOutput::with_target_rate(format, quality, buffer_time_ms, rate, control)?
-                }
-                None => CpalOutput::new(format, quality, buffer_time_ms, control)?,
-            };
-            return Ok(Box::new(out));
-        }
-        #[cfg(all(feature = "pipewire", target_os = "linux"))]
-        "pipewire" => {
-            // PipeWire owns the graph rate: we open at the decoded rate and let
-            // it follow/resample, so `dsd_target_rate` is intentionally ignored.
-            return Ok(Box::new(crate::pipewire_output::PipeWireOutput::new(
-                format,
-                cfg,
-                buffer_time_ms,
-                control,
-            )?));
-        }
-        #[cfg(feature = "jack")]
-        "jack" => {
-            return Ok(Box::new(CpalOutput::new_jack(
-                format,
-                buffer_time_ms,
-                control,
-            )?));
-        }
-        #[cfg(all(feature = "asio", target_os = "windows"))]
-        "asio" => {
-            return Ok(Box::new(CpalOutput::new_asio(
-                format,
-                buffer_time_ms,
-                control,
-            )?));
-        }
-        _ => {}
-    }
+    let params = OutputParams {
+        format,
+        quality,
+        cfg,
+        buffer_time_ms,
+        dsd_target_rate,
+        control,
+    };
     OUTPUT_PLUGINS
         .iter()
         .find(|(name, _)| *name == type_lower)
-        .map(|(_, factory)| factory(format, quality, cfg))
+        .map(|(_, factory)| factory(&params))
         .unwrap_or_else(|| {
             Err(RmpdError::Player(format!(
                 "unknown audio output type: {}",

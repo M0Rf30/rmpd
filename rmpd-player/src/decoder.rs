@@ -11,7 +11,8 @@ use playcore::decoder::{DecoderOptions, Hint};
 use playcore::{SymphoniaDecoder, format};
 use rmpd_core::error::{Result, RmpdError};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock};
 
 /// Open `path` — a local file or a remote stream URI — for decoding.
 ///
@@ -21,12 +22,19 @@ use std::sync::LazyLock;
 /// playing" title wired to [`SymphoniaDecoder::stream_title`]; local WavPack files pick up a
 /// sibling `.wvc` correction file.
 pub fn open(path: &Path) -> Result<SymphoniaDecoder> {
+    open_cancellable(path, &Arc::new(AtomicBool::new(false)))
+}
+
+/// [`open`] for the playback thread: raising `stop` abandons a stream that is still
+/// connecting (and stops its read-ahead afterwards), so stop/next/play never wait out a
+/// slow or dead server.
+pub fn open_cancellable(path: &Path, stop: &Arc<AtomicBool>) -> Result<SymphoniaDecoder> {
     let options = DecoderOptions { gapless: true };
     let Some(uri) = path.to_str().filter(|s| rmpd_stream::is_input_uri(s)) else {
         return Ok(SymphoniaDecoder::open(path, options)?);
     };
 
-    let input = rmpd_stream::open(uri)
+    let input = rmpd_stream::open_with(uri, &rmpd_stream::OpenContext::with_stop(Arc::clone(stop)))
         .map_err(|e| RmpdError::Player(format!("Failed to open stream: {e}")))?;
     let mut hint = Hint::new();
     if let Some(ext) = input.extension_hint.as_deref() {

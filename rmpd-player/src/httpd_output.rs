@@ -233,8 +233,14 @@ fn serve_client(
     // client cap never sees the connection twice or not at all.
     {
         let mut guard = clients.lock();
-        guard.push(HttpdClient { tx });
         pending.fetch_sub(1, Ordering::AcqRel);
+        // `stop` clears the list after lowering `running`; checking again under the same
+        // lock means a client either lands before the clear or sees the output stopped,
+        // never lingers registered on a dead output.
+        if !running.load(Ordering::Acquire) {
+            return;
+        }
+        guard.push(HttpdClient { tx });
     }
     let mut last_title: Option<String> = None;
     while let Ok(bytes) = rx.recv() {
@@ -474,7 +480,7 @@ impl AudioOutput for HttpdOutput {
         Ok(())
     }
 
-    fn write(&mut self, samples: &[f32]) -> Result<()> {
+    fn write(&mut self, samples: &[f32], _generation: u64) -> Result<()> {
         if self.is_paused() {
             return Ok(());
         }
@@ -668,7 +674,7 @@ mod tests {
         wait_for_clients(&output, 1);
 
         // Now push a PCM chunk; `clients` contains our stream.
-        output.write(&[0.5_f32; 8]).expect("write failed");
+        output.write(&[0.5_f32; 8], 0).expect("write failed");
 
         // Read until audio bytes appear after the HTTP header (header and audio
         // may arrive in separate TCP segments).
@@ -717,7 +723,7 @@ mod tests {
         wait_for_clients(&output, 1);
 
         output.pause().unwrap();
-        output.write(&[0.5_f32; 16]).unwrap();
+        output.write(&[0.5_f32; 16], 0).unwrap();
 
         // The client should receive the HTTP header but no audio bytes after it,
         // since the write was skipped. Read until the header terminator arrives.
@@ -753,7 +759,7 @@ mod tests {
             .unwrap();
 
         wait_for_clients(&output, 1);
-        output.write(&[0.0_f32; 8]).unwrap();
+        output.write(&[0.0_f32; 8], 0).unwrap();
 
         // Read until the ICY greeting terminator arrives.
         let received = read_until(&mut icy_client, |b| b.windows(4).any(|w| w == b"\r\n\r\n"));
@@ -797,7 +803,7 @@ mod tests {
         icy_client.write_all(b"Icy-MetaData: 1\r\n\r\n").unwrap();
 
         wait_for_clients(&output, 1);
-        output.write(&[0.0_f32; 8]).unwrap();
+        output.write(&[0.0_f32; 8], 0).unwrap();
 
         let received = read_until(&mut icy_client, |b| b.windows(4).any(|w| w == b"\r\n\r\n"));
 
@@ -824,7 +830,7 @@ mod tests {
             .unwrap();
 
         wait_for_clients(&output, 1);
-        output.write(&[0.0_f32; 8]).unwrap();
+        output.write(&[0.0_f32; 8], 0).unwrap();
 
         // Read until the HTTP greeting terminator arrives.
         let received = read_until(&mut plain_client, |b| {
@@ -868,7 +874,7 @@ mod tests {
 
         // PCM encoder: 1 f32 → 2 bytes; 8000 samples → 16000 bytes = ICY_METAINT.
         // After exactly one metaint block the server emits a metadata block.
-        output.write(&vec![0.0_f32; 8000]).unwrap();
+        output.write(&vec![0.0_f32; 8000], 0).unwrap();
 
         // Drain until the metadata block past the first metaint boundary is
         // fully buffered: HTTP header + ICY_METAINT audio bytes + the length
@@ -982,7 +988,7 @@ mod tests {
         let chunk = vec![0.5_f32; 16384];
         let start = Instant::now();
         for _ in 0..(CLIENT_QUEUE_DEPTH * 4) {
-            output.write(&chunk).expect("write must not fail");
+            output.write(&chunk, 0).expect("write must not fail");
         }
         let elapsed = start.elapsed();
         assert!(
@@ -995,7 +1001,7 @@ mod tests {
         // non-deterministic across hosts, so exercise the dead-write path).
         drop(client);
         for _ in 0..4 {
-            output.write(&chunk).unwrap();
+            output.write(&chunk, 0).unwrap();
             thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(
