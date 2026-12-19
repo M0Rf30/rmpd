@@ -1655,6 +1655,37 @@ impl Config {
             )?;
         }
 
+        // A source name is a path component (its mount directory) and keys the
+        // runtime registry; an integration name keys its registry too. Reject
+        // names that would collide or escape the mount point.
+        fn validate_names<'a>(section: &str, names: impl Iterator<Item = &'a str>) -> Result<()> {
+            let mut seen = std::collections::HashSet::new();
+            for (i, name) in names.enumerate() {
+                if name.is_empty() {
+                    return Err(RmpdError::Config(format!(
+                        "[[{section}]] #{} has an empty name",
+                        i + 1
+                    )));
+                }
+                if name.contains('/') || name == "." || name == ".." {
+                    return Err(RmpdError::Config(format!(
+                        "[[{section}]] name {name:?} must not contain '/' or be '.' or '..'"
+                    )));
+                }
+                if !seen.insert(name) {
+                    return Err(RmpdError::Config(format!(
+                        "[[{section}]] name {name:?} is used more than once"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        validate_names("source", config.source.iter().map(|s| s.name.as_str()))?;
+        validate_names(
+            "integration",
+            config.integration.iter().map(|s| s.name.as_str()),
+        )?;
+
         if !config.general.music_directory.exists() {
             diagnostics.push(Diagnostic::warn(format!(
                 "music directory {} does not exist; library scanning is disabled until it exists",
@@ -2414,6 +2445,20 @@ some_backend_specific_key = 1
         let r = Config::load_content(content, "test", Some(base.as_std_path()));
         let _ = std::fs::remove_dir_all(&base);
         r
+    }
+
+    #[test]
+    fn source_and_integration_names_are_validated() {
+        let block =
+            |section: &str, name: &str| format!("[[{section}]]\nname = \"{name}\"\ntype = \"x\"\n");
+        for section in ["source", "integration"] {
+            assert!(load_str(&block(section, "ok")).is_ok());
+            for bad in ["", "a/b", ".", ".."] {
+                assert!(load_str(&block(section, bad)).is_err(), "{section} {bad:?}");
+            }
+            let dup = format!("{}{}", block(section, "dup"), block(section, "dup"));
+            assert!(load_str(&dup).is_err(), "duplicate {section}");
+        }
     }
 
     #[test]
