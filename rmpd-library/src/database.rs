@@ -293,7 +293,11 @@ impl Database {
     /// a batch scan insert loop) use this instead of autocommitting once per
     /// statement.
     pub fn with_transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("BEGIN")?;
+        // IMMEDIATE takes the write lock up front: a deferred BEGIN that
+        // starts with a read and then upgrades fails with SQLITE_BUSY
+        // immediately (busy_timeout is not honoured for the upgrade) when
+        // another connection wrote in between.
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         match f(self) {
             Ok(v) => match self.conn.execute_batch("COMMIT") {
                 Ok(()) => Ok(v),
@@ -495,7 +499,9 @@ impl Database {
         // references the table.
         self.conn.execute_batch(
             "DROP TRIGGER IF EXISTS songs_fts_delete;
-             DROP TABLE IF EXISTS songs_fts;",
+             DROP TABLE IF EXISTS songs_fts;
+             DROP TABLE IF EXISTS albums;
+             DROP TABLE IF EXISTS artists;",
         )?;
 
         Ok(())
@@ -550,24 +556,11 @@ impl Database {
             [],
         )?;
 
-        // Artists table (normalized)
+        // Key/value store for database-wide facts (e.g. `db_update`).
         self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS artists (
-                id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL UNIQUE COLLATE NOCASE
-            )",
-            [],
-        )?;
-
-        // Albums table (normalized)
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS albums (
-                id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                artist_id INTEGER,
-                date TEXT,
-                UNIQUE(name, artist_id),
-                FOREIGN KEY (artist_id) REFERENCES artists(id)
+            "CREATE TABLE IF NOT EXISTS db_meta (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
             )",
             [],
         )?;
@@ -942,14 +935,38 @@ impl Database {
         )?)
     }
 
-    /// Get all database statistics in a single query.
-    /// Returns (songs, artists, albums, playtime_secs, last_update).
-    pub fn get_stats(&self) -> Result<(u32, u32, u32, u64, i64)> {
-        // One pass over the songs table: count, playtime, and last_update together.
-        let (song_count, playtime, last_update): (u32, f64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(duration), 0.0), COALESCE(MAX(added_at), 0) FROM songs",
+    /// Record that the library content just changed (scan, watcher update,
+    /// prune), which is what MPD's `db_update` stat reports.
+    pub fn touch_db_update(&self) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO db_meta (key, value) VALUES ('db_update', strftime('%s', 'now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(())
+    }
+
+    /// Get all database statistics.
+    /// Returns (songs, artists, albums, playtime_secs, last_update). Songs
+    /// and playtime count visible songs only (MPD does not count a cue/
+    /// embedded-cue container alongside its tracks); `last_update` is the
+    /// last `touch_db_update`, falling back to the newest `added_at` for
+    /// databases that predate it.
+    pub fn get_stats(&self) -> Result<(u32, u32, u32, u64, i64)> {
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(s.duration), 0.0) FROM songs s WHERE 1 {}",
+            self.hide_playlist_targets_clause("s.path")
+        );
+        let (song_count, playtime): (u32, f64) = self
+            .conn
+            .query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let last_update: i64 = self.conn.query_row(
+            "SELECT COALESCE(
+                 (SELECT value FROM db_meta WHERE key = 'db_update'),
+                 (SELECT MAX(added_at) FROM songs),
+                 0)",
+            [],
+            |row| row.get(0),
         )?;
         let artists: u32 = self.count_artists()?;
         let albums: u32 = self.count_albums()?;
@@ -1072,32 +1089,6 @@ impl Database {
         Ok(rows)
     }
 
-    pub fn list_filtered(
-        &self,
-        tag: &str,
-        filter_tag: &str,
-        filter_value: &str,
-    ) -> Result<Vec<String>> {
-        let tag_lower = tag.to_lowercase();
-        let filter_lower = filter_tag.to_lowercase();
-
-        // Find songs matching the filter, then extract the requested tag values
-        let sql = "SELECT DISTINCT t1.value FROM song_tags t1
-             JOIN song_tags t2 ON t1.song_id = t2.song_id
-             WHERE t1.tag = ?1 AND t1.value != ''
-               AND t2.tag = ?2 AND t2.value = ?3";
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut values: Vec<String> = stmt
-            .query_map(params![tag_lower, filter_lower, filter_value], |row| {
-                row.get(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        // MPD uses std::map<std::string> which sorts by byte order (not ICU collation).
-        values.sort();
-        Ok(values)
-    }
-
     /// Get all songs from the database.
     /// Thin delegator to [`Self::list_all_songs`]; kept because callers in rmpd-protocol use
     /// this name. The previously-duplicated body has been removed.
@@ -1141,41 +1132,6 @@ impl Database {
             stmt.query_map(params![tag_lower, value], song_from_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?
         };
-        self.load_tags_for_songs(&mut songs)?;
-        Ok(songs)
-    }
-
-    /// Case-insensitive substring tag match. Unreferenced by the live `search`/
-    /// `searchcount` command paths (those route through `find_songs_filter`/
-    /// `FilterExpression::to_sql` in rmpd-core) — kept for direct callers/tests
-    /// that want a simple single-tag substring lookup without building a filter.
-    pub fn search_songs_by_tag(&self, tag: &str, value: &str) -> Result<Vec<Song>> {
-        let tag_lower = tag.to_lowercase();
-        // `file` is a pseudo-tag matching the path column, not song_tags
-        if tag_lower == "file" {
-            let pattern = format!("%{}%", value.replace('%', "\\%").replace('_', "\\_"));
-            let sql = format!(
-                "SELECT {SONG_COLUMNS} FROM songs WHERE path LIKE ?1 ESCAPE '\\' ORDER BY path"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut songs: Vec<Song> = stmt
-                .query_map(params![pattern], song_from_row)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            self.load_tags_for_songs(&mut songs)?;
-            return Ok(songs);
-        }
-        // Use SQLite LIKE which is case-insensitive for ASCII by default.
-        // Wrap value in % for substring matching.
-        let pattern = format!("%{}%", value.replace('%', "\\%").replace('_', "\\_"));
-        let sql = format!(
-            "SELECT {SONG_COLUMNS} FROM songs
-             WHERE id IN (SELECT song_id FROM song_tags WHERE tag = ?1 AND value LIKE ?2 ESCAPE '\\')
-             ORDER BY path"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut songs: Vec<Song> = stmt
-            .query_map(params![tag_lower, pattern], song_from_row)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         self.load_tags_for_songs(&mut songs)?;
         Ok(songs)
     }
@@ -1240,7 +1196,7 @@ impl Database {
             params![path],
         )?;
         self.delete_directory_by_path(path)?;
-        Ok(())
+        self.touch_db_update()
     }
 
     /// Delete every local embedded-cue virtual track (`range_start` set) at or
@@ -1330,6 +1286,9 @@ impl Database {
                 }
             }
         }
+        if !deleted.is_empty() {
+            self.touch_db_update()?;
+        }
         tx.commit()?;
         Ok(deleted)
     }
@@ -1351,6 +1310,7 @@ impl Database {
             [],
         )? > 0
         {}
+        self.touch_db_update()?;
         tx.commit()?;
         Ok(deleted)
     }
@@ -2429,6 +2389,30 @@ mod tests {
         track.range = Some((0.0, 1.0));
         db.sync_container_tracks("x.flac", &[track]).unwrap();
         assert!(db.get_directory_mtime("x.flac").unwrap().is_some());
+    }
+
+    #[test]
+    fn stats_count_visible_songs_and_track_db_update() {
+        let (_dir, db) = open_temp();
+        container_with_track(&db);
+        db.add_song(&song("plain.flac", None)).unwrap();
+        let (songs, ..) = db.get_stats().unwrap();
+        assert_eq!(
+            songs, 2,
+            "container is hidden, its track and a plain file count"
+        );
+
+        db.with_transaction(|db| {
+            db.conn.execute(
+                "INSERT INTO db_meta (key, value) VALUES ('db_update', 1234)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.get_stats().unwrap().4, 1234);
+        db.delete_song_by_path("plain.flac").unwrap();
+        assert!(db.get_stats().unwrap().4 > 1234, "deleting bumps db_update");
     }
 
     /// Deleting an embedded-cue container leaves neither virtual tracks nor

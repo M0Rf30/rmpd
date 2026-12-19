@@ -12,6 +12,18 @@ use crate::metadata::{Artwork, MetadataExtractor};
 
 const MAX_ARTWORK_SIZE: usize = 5 * 1024 * 1024; // 5MB
 
+/// `artwork.picture_type` of an empty marker row recording that the file's
+/// embedded picture exceeds [`MAX_ARTWORK_SIZE`], so later requests do not
+/// re-probe the file. It lives in the same table as the picture, so a file
+/// change drops it together with any cached picture.
+const OVERSIZED_MARKER: &str = "oversized";
+
+fn too_large(size: usize) -> RmpdError {
+    RmpdError::Library(format!(
+        "Artwork too large: {size} bytes (max {MAX_ARTWORK_SIZE})"
+    ))
+}
+
 /// Standalone cover-art filenames searched in a song's directory, in MPD's
 /// priority order (`FileCommands.cxx::find_stream_art`). Used by `albumart`
 /// only — never by `readpicture`, which reads embedded tag pictures instead.
@@ -127,6 +139,12 @@ impl AlbumArtExtractor {
             return Ok(Some((data, mime)));
         }
 
+        if self.db.has_artwork(cache_key, OVERSIZED_MARKER)? {
+            return Err(RmpdError::Library(format!(
+                "Artwork too large (max {MAX_ARTWORK_SIZE})"
+            )));
+        }
+
         // Not in cache, extract from file using absolute path
         let path = Utf8PathBuf::from(file_path);
         let artworks = MetadataExtractor::extract_artwork_from_file(&path)?;
@@ -142,11 +160,13 @@ impl AlbumArtExtractor {
 
             // Check size limit
             if data.len() > MAX_ARTWORK_SIZE {
-                return Err(RmpdError::Library(format!(
-                    "Artwork too large: {} bytes (max {})",
-                    data.len(),
-                    MAX_ARTWORK_SIZE
-                )));
+                if let Err(e) = self
+                    .db
+                    .store_artwork(cache_key, OVERSIZED_MARKER, "", &[], "")
+                {
+                    tracing::warn!("could not cache oversized-artwork marker for {cache_key}: {e}");
+                }
+                return Err(too_large(data.len()));
             }
 
             let hash = sha256_hex(data);

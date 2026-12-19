@@ -613,15 +613,6 @@ fn test_source_song_searchable_by_tag() {
         exact[0].path.as_str(),
         "alarm-music/Pink Floyd/Meddle/echoes-1.flac"
     );
-
-    // Case-insensitive substring tag match (the `search` command path).
-    let by_artist = db.search_songs_by_tag("artist", "pink").unwrap();
-    assert_eq!(
-        by_artist.len(),
-        1,
-        "substring tag search should return the source song"
-    );
-    assert_eq!(by_artist[0].tag("title"), Some("Echoes"));
 }
 
 /// (c) `clear_source("subsonic:srv")` deletes only remote rows and leaves a

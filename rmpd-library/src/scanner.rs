@@ -199,7 +199,7 @@ impl<'a> Visibility<'a> {
     }
 
     fn name_visible(patterns: &[IgnorePattern], name: &str) -> bool {
-        !name.starts_with('.') && !is_mpdignore_excluded(patterns, name)
+        !name.starts_with('.') && !name.contains('\n') && !is_mpdignore_excluded(patterns, name)
     }
 
     fn dir_patterns(&mut self, rel: &str) -> Option<Arc<Vec<IgnorePattern>>> {
@@ -341,6 +341,12 @@ impl Scanner {
         scanner_with_dir.prune_missing(db, prefix.as_str(), &mut stats);
         scanner_with_dir.prune_embedded_cue_tracks(db, prefix.as_str(), &mut stats);
         scanner_with_dir.prune_empty_directories(db, &mut stats);
+
+        if stats.added + stats.updated > 0
+            && let Err(e) = db.touch_db_update()
+        {
+            warn!("failed to record database update time: {}", e);
+        }
 
         info!(
             "scan complete: {} files scanned, {} added, {} updated, {} removed, {} errors",
@@ -781,8 +787,10 @@ impl Scanner {
             let file_name = entry_path.file_name().and_then(|n| n.to_str());
 
             // Skip hidden files and directories
+            // Skip names containing a newline too: they cannot be sent over the
+            // line-based protocol (same rule as `live::name_visible`).
             if let Some(name) = file_name
-                && name.starts_with('.')
+                && (name.starts_with('.') || name.contains('\n'))
             {
                 continue;
             }
@@ -937,12 +945,13 @@ impl Scanner {
         );
         let file_size = metadata.size();
 
-        // Skip if file hasn't been modified (unless a forced rescan). A same/newer
-        // mtime with a changed size (e.g. `cp -p`, a backup restore, some taggers
-        // that preserve mtime) still counts as modified — mtime alone would miss it.
+        // Skip if file hasn't been modified (unless a forced rescan). Any mtime
+        // difference counts (an older one means a restored/replaced file), and
+        // a same mtime with a changed size (e.g. `cp -p`, some taggers that
+        // preserve mtime) is still modified.
         if !self.force_rescan
             && let Some((last_modified, stored_size)) = stamp
-            && last_modified >= mtime
+            && last_modified == mtime
             && !stored_size.is_some_and(|s| s != file_size)
         {
             return;

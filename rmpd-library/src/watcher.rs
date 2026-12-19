@@ -294,6 +294,9 @@ async fn handle_fs_event(
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"));
                 let extraction = tokio::task::spawn_blocking(move || {
+                    // Stat before reading so a concurrent change leaves the
+                    // stored stamp stale and the next scan re-reads the file.
+                    let file_size = std::fs::metadata(&abs_path).ok().map(|m| m.len());
                     let (mut song, cue_sources) = if wants_cue {
                         let (song, sources) =
                             MetadataExtractor::extract_with_cue_sources(&abs_path)?;
@@ -312,11 +315,11 @@ async fn handle_fs_event(
                         })
                         .map(|tracks| crate::embedded_cue::build_container_tracks(&song, &tracks))
                         .unwrap_or_default();
-                    Ok::<_, RmpdError>((song, container_tracks))
+                    Ok::<_, RmpdError>((song, container_tracks, file_size))
                 })
                 .await;
 
-                let (song, container_tracks) = match extraction {
+                let (song, container_tracks, file_size) = match extraction {
                     Ok(Ok(extracted)) => extracted,
                     Ok(Err(e)) => {
                         // The file may have vanished between the `is_file` check
@@ -344,8 +347,13 @@ async fn handle_fs_event(
                 let exists = tokio::task::spawn_blocking(move || -> Result<bool> {
                     let db_guard = db_for_task.blocking_lock();
                     let exists = db_guard.get_song_by_path(&path_for_db)?.is_some();
-                    db_guard.add_song(&song_for_db)?;
-                    db_guard.sync_container_tracks(&path_for_db, &container_tracks)?;
+                    // One transaction: a failure between the row upsert and the
+                    // container-track sync must not leave a half-updated container.
+                    db_guard.with_transaction(|db| {
+                        db.add_song_with_size(&song_for_db, file_size)?;
+                        db.sync_container_tracks(&path_for_db, &container_tracks)?;
+                        db.touch_db_update()
+                    })?;
                     Ok(exists)
                 })
                 .await

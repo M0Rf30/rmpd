@@ -40,12 +40,16 @@ pub struct CueTrack {
 
 /// Parse a CUE timecode of the form `MM:SS:FF` into seconds.
 /// Returns `None` for malformed input.
+/// Upper bound for the minutes field of a CUE timecode (100 hours). An
+/// unbounded value would overflow the later seconds/duration arithmetic.
+const MAX_CUE_MINUTES: u64 = 6_000;
+
 fn parse_timecode(s: &str) -> Option<f64> {
     let mut parts = s.split(':');
     let minutes: u64 = parts.next()?.trim().parse().ok()?;
     let seconds: u64 = parts.next()?.trim().parse().ok()?;
     let frames: u64 = parts.next()?.trim().parse().ok()?;
-    if parts.next().is_some() || seconds >= 60 || frames >= 75 {
+    if parts.next().is_some() || minutes > MAX_CUE_MINUTES || seconds >= 60 || frames >= 75 {
         return None;
     }
     Some(minutes as f64 * 60.0 + seconds as f64 + frames as f64 / CUE_FRAMES_PER_SECOND)
