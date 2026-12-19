@@ -19,8 +19,8 @@
 //! `api_url` pins one. Every station is a live stream ([`MusicSource::is_live`]).
 
 use crate::common::{
-    MAX_IMAGE, dir_segments, enc, fetch_public, http_client, is_http_url, known_ext, leaf_id,
-    make_song, normalize_base_url, require_http_url, send_bytes, setting_list, urlenc,
+    MAX_IMAGE, dir_segments, fetch_public, folder_seg, http_client, is_http_url, known_ext,
+    leaf_id, make_song, normalize_base_url, require_http_url, send_bytes, setting_list, urlenc,
 };
 use async_trait::async_trait;
 use rmpd_core::config::SourceConfig;
@@ -411,7 +411,7 @@ impl MusicSource for RadioSource {
                 )?;
                 Ok(names
                     .iter()
-                    .map(|n| SourceEntry::Dir(format!("{}/countries/{}", self.name, enc(n))))
+                    .map(|n| SourceEntry::Dir(format!("{}/countries/{}", self.name, folder_seg(n))))
                     .collect())
             }
             ["tags"] => {
@@ -424,19 +424,19 @@ impl MusicSource for RadioSource {
                 )?;
                 Ok(names
                     .iter()
-                    .map(|n| SourceEntry::Dir(format!("{}/tags/{}", self.name, enc(n))))
+                    .map(|n| SourceEntry::Dir(format!("{}/tags/{}", self.name, folder_seg(n))))
                     .collect())
             }
             ["countries", country] => {
                 let st = self
                     .stations_at(&path_by_country(country, limit, hb))
                     .await?;
-                let d = format!("countries/{}", enc(country));
+                let d = format!("countries/{}", folder_seg(country));
                 Ok(Self::songs_entries(map_stations(&self.name, &d, &st)))
             }
             ["tags", tag] => {
                 let st = self.stations_at(&path_by_tag(tag, limit, hb)).await?;
-                let d = format!("tags/{}", enc(tag));
+                let d = format!("tags/{}", folder_seg(tag));
                 Ok(Self::songs_entries(map_stations(&self.name, &d, &st)))
             }
             _ => Err(SourceError::NotFound(format!("radio directory: {dir}"))),

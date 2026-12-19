@@ -123,7 +123,7 @@ pub fn parse_config(cfg: &IntegrationConfig) -> Result<HttpConfig, PluginError> 
         bind,
         allowed_origins,
         static_dir: cfg.setting_str("static_dir").map(PathBuf::from),
-        token: cfg.setting_str("token"),
+        token: crate::optional_secret(cfg, "http", "token")?,
     })
 }
 

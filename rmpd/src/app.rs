@@ -762,7 +762,40 @@ async fn restore_queue(
         }
     };
 
-    let found = state.lookup_songs(db.as_ref(), &saved_state.playlist_paths);
+    let mut found = state.lookup_songs(db.as_ref(), &saved_state.playlist_paths);
+    // On-demand source songs are never in the database; resolve them through
+    // their source. Spawned so the non-Sync `async_trait` futures stay out of
+    // this future's bounds; bounded so a big queue does not flood the backend.
+    {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, (path, song)) in saved_state.playlist_paths.iter().zip(&found).enumerate() {
+            let on_demand = song.is_none()
+                && state
+                    .sources
+                    .owning_source(path)
+                    .is_some_and(|s| s.sync_policy() == rmpd_source::SyncPolicy::OnDemand);
+            if !on_demand {
+                continue;
+            }
+            let (sources, permits, path) = (state.sources.clone(), permits.clone(), path.clone());
+            set.spawn(async move {
+                let _permit = permits.acquire_owned().await.ok();
+                (idx, sources.lookup_on_demand(&path).await)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let Ok((idx, result)) = joined else { continue };
+            match result {
+                Some(Ok(Some(song))) => found[idx] = Some(song),
+                Some(Err(e)) => warn!(
+                    "cannot resolve {} from its source: {e}",
+                    saved_state.playlist_paths[idx]
+                ),
+                _ => {}
+            }
+        }
+    }
     let mut queue = state.queue.write().await;
     let mut missing = 0usize;
 
@@ -800,8 +833,14 @@ async fn restore_queue(
     }
 
     let playlist_len = queue.len() as u32;
+    let playlist_version = queue.version();
     drop(queue);
-    state.status.write().await.playlist_length = playlist_len;
+    {
+        let mut status = state.status.write().await;
+        status.playlist_length = playlist_len;
+        // Without this `status` would report `playlist: 0` for a restored queue.
+        status.playlist_version = playlist_version;
+    }
 
     resume_position
 }
@@ -903,21 +942,6 @@ async fn restore_state(
                     position, play_state
                 );
 
-                let playback_song = match rmpd_protocol::commands::utils::prepare_song_for_playback(
-                    &song,
-                    Some(music_dir),
-                    range,
-                    &state.sources,
-                )
-                .await
-                {
-                    Ok(ps) => ps,
-                    Err(e) => {
-                        warn!("failed to resolve song during state restore: {}", e);
-                        return;
-                    }
-                };
-
                 // Set current song immediately
                 let mut status = state.status.write().await;
                 status.current_song = Some(rmpd_core::state::QueuePosition {
@@ -939,12 +963,32 @@ async fn restore_state(
                 }
                 drop(status);
 
-                // Spawn background task to start playback (don't block server startup)
+                // Resolve and start playback in the background: resolving may
+                // hit the network (on-demand sources) and must not block
+                // server startup. On failure the restored position stays and
+                // the player stays stopped.
                 let state_clone = state.clone();
                 let elapsed = saved_state.elapsed_seconds;
+                let music_dir = music_dir.to_owned();
                 tokio::spawn(async move {
                     // Small delay to ensure server is listening
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+                    let playback_song =
+                        match rmpd_protocol::commands::utils::prepare_song_for_playback(
+                            &song,
+                            Some(&music_dir),
+                            range,
+                            &state_clone.sources,
+                        )
+                        .await
+                        {
+                            Ok(ps) => ps,
+                            Err(e) => {
+                                warn!("failed to resolve song during state restore: {}", e);
+                                return;
+                            }
+                        };
 
                     if let Err(e) =
                         resume_playback(&state_clone, playback_song, play_state, elapsed).await

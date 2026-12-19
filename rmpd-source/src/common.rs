@@ -35,6 +35,19 @@ pub fn enc(s: &str) -> String {
     out
 }
 
+/// Encode a server directory name as one virtual path segment: [`enc`], plus
+/// the segments the library cannot store verbatim — an empty name becomes
+/// `_`, and `.` / `..` are percent-escaped so they never act as path steps
+/// (`dec` restores the dots).
+pub fn folder_seg(name: &str) -> String {
+    match name {
+        "" => "_".to_owned(),
+        "." => "%2E".to_owned(),
+        ".." => "%2E%2E".to_owned(),
+        _ => enc(name),
+    }
+}
+
 /// Inverse of [`enc`] (decodes every valid `%XX` sequence; invalid sequences
 /// are kept verbatim).
 pub fn dec(s: &str) -> String {
@@ -284,7 +297,7 @@ pub fn require_http_url(url: String) -> SourceResult<String> {
 
 /// `true` for addresses that are not publicly routable: loopback,
 /// unspecified, private, link-local, carrier-grade NAT, multicast, broadcast,
-/// documentation and IPv6 unique-local ranges.
+/// documentation, reserved/benchmarking, IPv6 unique-local, NAT64 and 6to4 ranges.
 pub fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip.to_canonical() {
@@ -299,6 +312,12 @@ pub fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_documentation()
                 || o[0] == 0
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                // 192.0.0.0/24 IETF protocol assignments
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // 198.18.0.0/15 benchmarking
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                // 240.0.0.0/4 reserved
+                || o[0] >= 240
         }
         IpAddr::V6(v6) => {
             let seg = v6.segments();
@@ -307,6 +326,10 @@ pub fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
                 || v6.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
+                // 64:ff9b::/96 NAT64 and 2002::/16 6to4 embed an IPv4 address
+                // that would bypass the checks above.
+                || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6].iter().all(|&x| x == 0))
+                || seg[0] == 0x2002
         }
     }
 }

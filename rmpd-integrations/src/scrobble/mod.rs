@@ -39,6 +39,10 @@ pub enum SubmitError {
     Transient(String),
     /// The service rejected the payload for good; the listens are dropped.
     Permanent(String),
+    /// The service refused the credentials. Retrying cannot succeed until the
+    /// configuration is fixed, so the scrobbler stops submitting; the listens
+    /// stay queued for the next run.
+    Auth(String),
 }
 
 impl fmt::Display for SubmitError {
@@ -46,6 +50,7 @@ impl fmt::Display for SubmitError {
         match self {
             SubmitError::Transient(m) => write!(f, "temporary failure: {m}"),
             SubmitError::Permanent(m) => write!(f, "rejected: {m}"),
+            SubmitError::Auth(m) => write!(f, "credentials refused: {m}"),
         }
     }
 }
@@ -208,8 +213,19 @@ fn handle_event(tracker: &mut ListenTracker, ev: Event) -> Vec<Action> {
     }
 }
 
-/// Submit queued listens until the queue is empty. Returns the delay before
-/// the next attempt when one is needed.
+/// What the worker does after a [`flush`].
+#[derive(Debug, PartialEq, Eq)]
+enum Flush {
+    /// Nothing left to send (or the flush was stopped by shutdown).
+    Done,
+    /// Try again after this delay.
+    Retry(Duration),
+    /// The service refused the credentials: stop submitting until restart.
+    AuthFailed,
+}
+
+/// Submit queued listens until the queue is empty, reporting whether and when
+/// to try again.
 ///
 /// With `stop` set, the flush returns after the batch in flight once shutdown
 /// was requested; the remaining listens stay queued for the final bounded
@@ -220,13 +236,13 @@ async fn flush<B: ScrobbleBackend>(
     queue: &mut ListenQueue,
     backoff: &mut Backoff,
     stop: Option<&ShutdownSignal>,
-) -> Option<Duration> {
+) -> Flush {
     let max_batch = backend.max_batch().max(1);
     let mut batch_size = max_batch;
     let mut rejects = 0u32;
     while !queue.is_empty() {
         if stop.is_some_and(ShutdownSignal::is_shutdown) {
-            return None;
+            return Flush::Done;
         }
         if batch_size < max_batch {
             // Isolating a bad listen: keep the request rate low.
@@ -248,7 +264,15 @@ async fn flush<B: ScrobbleBackend>(
                     retry_in = ?delay,
                     "scrobble submission failed: {msg}"
                 );
-                return Some(delay);
+                return Flush::Retry(delay);
+            }
+            Err(SubmitError::Auth(msg)) => {
+                tracing::error!(
+                    %name,
+                    pending = queue.len(),
+                    "scrobbling disabled until restart, credentials refused: {msg}"
+                );
+                return Flush::AuthFailed;
             }
             Err(SubmitError::Permanent(msg)) => {
                 tracing::warn!(%name, count = batch.len(), "scrobble rejected, dropping: {msg}");
@@ -263,12 +287,12 @@ async fn flush<B: ScrobbleBackend>(
                 }
                 if rejects >= MAX_CONSECUTIVE_REJECTS && !queue.is_empty() {
                     // The service rejects everything: stop hammering it.
-                    return Some(backoff.next_delay());
+                    return Flush::Retry(backoff.next_delay());
                 }
             }
         }
     }
-    None
+    Flush::Done
 }
 
 async fn worker<B: ScrobbleBackend>(
@@ -279,6 +303,8 @@ async fn worker<B: ScrobbleBackend>(
     shutdown: ShutdownSignal,
 ) {
     let mut backoff = Backoff::new();
+    // Set once the service refused the credentials: no further requests.
+    let mut auth_failed = false;
     let mut retry_at: Option<tokio::time::Instant> =
         (!queue.is_empty()).then(tokio::time::Instant::now);
     loop {
@@ -293,7 +319,7 @@ async fn worker<B: ScrobbleBackend>(
             msg = rx.recv() => match msg {
                 None => {
                     // Shutting down: one last bounded attempt to drain.
-                    if !queue.is_empty() {
+                    if !queue.is_empty() && !auth_failed {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
                             flush(&name, &backend, &mut queue, &mut backoff, None),
@@ -305,6 +331,7 @@ async fn worker<B: ScrobbleBackend>(
                 Some(Action::NowPlaying(meta)) => {
                     // Skip while backing off: the service is unreachable.
                     if retry_at.is_none()
+                        && !auth_failed
                         && let Err(e) = backend.now_playing(&meta).await
                     {
                         tracing::debug!(%name, "now-playing update failed: {e}");
@@ -313,15 +340,20 @@ async fn worker<B: ScrobbleBackend>(
                 Some(Action::Listen(listen)) => {
                     tracing::debug!(%name, artist = %listen.meta.artist, title = %listen.meta.title, "listen due");
                     queue.push(listen);
-                    if retry_at.is_none() {
+                    if retry_at.is_none() && !auth_failed {
                         retry_at = Some(tokio::time::Instant::now());
                     }
                 }
             },
             () = wait => {
-                retry_at = flush(&name, &backend, &mut queue, &mut backoff, Some(&shutdown))
-                    .await
-                    .map(|d| tokio::time::Instant::now() + d);
+                retry_at = match flush(&name, &backend, &mut queue, &mut backoff, Some(&shutdown)).await {
+                    Flush::Done => None,
+                    Flush::Retry(d) => Some(tokio::time::Instant::now() + d),
+                    Flush::AuthFailed => {
+                        auth_failed = true;
+                        None
+                    }
+                };
             }
         }
     }
@@ -390,9 +422,9 @@ mod tests {
         }
         let mut b = Backoff::new();
         let delay = flush("t", &fake, &mut q, &mut b, None).await;
-        assert_eq!(delay, Some(Duration::from_secs(30)));
+        assert_eq!(delay, Flush::Retry(Duration::from_secs(30)));
         assert_eq!(q.len(), 5, "nothing lost on transient failure");
-        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, None);
+        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, Flush::Done);
         assert!(q.is_empty());
         assert_eq!(*fake.sent.lock().expect("lock"), ["1", "2", "3", "4", "5"]);
     }
@@ -410,7 +442,7 @@ mod tests {
             q.push(listen(t));
         }
         let mut b = Backoff::new();
-        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, None);
+        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, Flush::Done);
         assert!(q.is_empty());
         assert_eq!(*fake.sent.lock().expect("lock"), ["1", "3"]);
     }
@@ -428,7 +460,7 @@ mod tests {
             q.push(listen(t));
         }
         let mut b = Backoff::new();
-        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, None);
+        assert_eq!(flush("t", &fake, &mut q, &mut b, None).await, Flush::Done);
         assert_eq!(
             *fake.sent.lock().expect("lock"),
             ["1", "3", "4", "5", "6", "7"]
@@ -436,6 +468,36 @@ mod tests {
         // 3-batch rejected, singles "1" and "2" (rejected), then back to
         // batches of 3 for the rest.
         assert_eq!(*fake.batches.lock().expect("lock"), [3, 1, 1, 3, 2]);
+    }
+
+    #[tokio::test]
+    async fn auth_failure_halts_without_losing_listens() {
+        struct Denied(Mutex<usize>);
+        #[async_trait]
+        impl ScrobbleBackend for Denied {
+            fn max_batch(&self) -> usize {
+                3
+            }
+            async fn now_playing(&self, _meta: &TrackMeta) -> Result<(), SubmitError> {
+                Ok(())
+            }
+            async fn submit(&self, _listens: &[Listen]) -> Result<(), SubmitError> {
+                *self.0.lock().expect("lock") += 1;
+                Err(SubmitError::Auth("bad key".to_owned()))
+            }
+        }
+        let backend = Denied(Mutex::new(0));
+        let mut q = ListenQueue::in_memory(10);
+        for t in ["1", "2", "3", "4"] {
+            q.push(listen(t));
+        }
+        let mut b = Backoff::new();
+        assert_eq!(
+            flush("t", &backend, &mut q, &mut b, None).await,
+            Flush::AuthFailed
+        );
+        assert_eq!(q.len(), 4, "queue is kept for after the config is fixed");
+        assert_eq!(*backend.0.lock().expect("lock"), 1, "no retry loop");
     }
 
     #[tokio::test]
@@ -452,7 +514,7 @@ mod tests {
         }
         let mut b = Backoff::new();
         let delay = flush("t", &fake, &mut q, &mut b, None).await;
-        assert!(delay.is_some());
+        assert!(matches!(delay, Flush::Retry(_)));
         assert!(!q.is_empty(), "rest of the queue is kept for later");
         assert!(fake.batches.lock().expect("lock").len() <= 2 * MAX_CONSECUTIVE_REJECTS as usize);
     }
@@ -473,7 +535,10 @@ mod tests {
         let (trigger, signal) = shutdown_channel();
         trigger.trigger();
         let mut b = Backoff::new();
-        assert_eq!(flush("t", &fake, &mut q, &mut b, Some(&signal)).await, None);
+        assert_eq!(
+            flush("t", &fake, &mut q, &mut b, Some(&signal)).await,
+            Flush::Done
+        );
         assert_eq!(q.len(), 4, "queue is left for the final drain");
         assert!(fake.sent.lock().expect("lock").is_empty());
     }

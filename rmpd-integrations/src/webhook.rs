@@ -260,7 +260,7 @@ fn factory(cfg: &IntegrationConfig) -> Result<Box<dyn Integration>, PluginError>
         url,
         filter: parse_events(cfg)?,
         headers: parse_headers(cfg)?,
-        secret: cfg.setting_str("secret"),
+        secret: crate::optional_secret(cfg, "webhook", "secret")?,
         signature_header,
     }))
 }

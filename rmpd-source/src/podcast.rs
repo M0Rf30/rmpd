@@ -18,8 +18,8 @@
 //! Feed URLs (which may embed private tokens) are never logged.
 
 use crate::common::{
-    MAX_IMAGE, dir_segments, enc, fetch_public, http_client, is_http_url, known_ext, leaf_id,
-    make_song, mime_to_ext, require_http_url, send_bytes, setting_list,
+    MAX_IMAGE, dir_segments, fetch_public, folder_seg, http_client, is_http_url, known_ext,
+    leaf_id, make_song, mime_to_ext, require_http_url, send_bytes, setting_list,
 };
 use async_trait::async_trait;
 use rmpd_core::config::SourceConfig;
@@ -407,13 +407,13 @@ fn episode_ext(ep: &Episode) -> Option<String> {
         .and_then(|(_, ext)| known_ext(ext))
 }
 
-/// `<source>/<enc(dir_title)>/<id>[.ext]`.
+/// `<source>/<folder_seg(dir_title)>/<id>[.ext]`.
 fn map_episode(source: &str, dir_title: &str, feed: &Feed, ep: &Episode) -> Song {
     let leaf = match episode_ext(ep) {
         Some(e) => format!("{}.{}", ep.id, e),
         None => ep.id.clone(),
     };
-    let path = format!("{}/{}/{}", source, enc(dir_title), leaf);
+    let path = format!("{}/{}/{}", source, folder_seg(dir_title), leaf);
     let artist = ep
         .author
         .clone()
@@ -473,15 +473,17 @@ pub fn podcast_source_factory(cfg: &SourceConfig) -> Result<Box<dyn MusicSource>
 impl PodcastSource {
     /// Feed URLs after OPML expansion (cached for the TTL).
     async fn feed_urls(&self) -> Vec<String> {
-        {
+        let previous = {
             let guard = self.expanded.lock().await;
             if let Some((at, urls)) = guard.as_ref()
                 && at.elapsed() < self.ttl
             {
                 return urls.clone();
             }
-        }
+            guard.as_ref().map(|(_, urls)| urls.clone())
+        };
         let mut urls: Vec<String> = Vec::new();
+        let mut opml_failed = false;
         for entry in &self.entries {
             if !is_opml_ref(entry) {
                 if !urls.contains(entry) {
@@ -507,8 +509,16 @@ impl PodcastSource {
                         }
                     }
                 }
-                Err(e) => tracing::warn!("podcast source '{}': cannot read OPML ({e})", self.name),
+                Err(e) => {
+                    opml_failed = true;
+                    tracing::warn!("podcast source '{}': cannot read OPML ({e})", self.name);
+                }
             }
+        }
+        if opml_failed {
+            // Do not cache a partial expansion for a whole TTL: keep the last
+            // complete one (still expired, so the next call retries).
+            return previous.unwrap_or(urls);
         }
         *self.expanded.lock().await = Some((Instant::now(), urls.clone()));
         urls
@@ -618,7 +628,7 @@ impl MusicSource for PodcastSource {
         match segs.as_slice() {
             [] => Ok(titles
                 .iter()
-                .map(|t| SourceEntry::Dir(format!("{}/{}", self.name, enc(t))))
+                .map(|t| SourceEntry::Dir(format!("{}/{}", self.name, folder_seg(t))))
                 .collect()),
             [podcast] => {
                 let idx = titles

@@ -91,6 +91,7 @@ impl Integration for MprisIntegration {
                     Ok(event) => forward_event(&server, &player, &mut seek, event).await,
                     Err(RecvError::Lagged(n)) => {
                         debug!("MPRIS: event receiver lagged, skipped {n} events");
+                        resync(&server, &player, &mut seek).await;
                     }
                     Err(RecvError::Closed) => break,
                 },
@@ -162,6 +163,27 @@ impl SeekDetector {
 }
 
 /// Translate a player event into MPRIS property-change / signal emissions.
+/// After a lagged receiver the skipped events are lost: republish every
+/// property from the player's current state so the bus does not keep stale
+/// playback status, metadata, volume or capabilities.
+async fn resync(
+    server: &Server<MprisPlayer>,
+    player: &Arc<dyn PlayerHandle>,
+    seek: &mut SeekDetector,
+) {
+    let snap = player.status().await;
+    for event in [
+        Event::PlayerStateChanged(snap.state),
+        // The payload is unused: metadata is rebuilt from the player.
+        Event::SongChanged(None),
+        Event::VolumeChanged(snap.volume),
+        Event::QueueOptionsChanged,
+        Event::QueueChanged,
+    ] {
+        forward_event(server, player, seek, event).await;
+    }
+}
+
 async fn forward_event(
     server: &Server<MprisPlayer>,
     player: &Arc<dyn PlayerHandle>,
