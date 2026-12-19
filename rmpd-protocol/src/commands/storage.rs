@@ -36,6 +36,10 @@ pub async fn handle_mount_command(state: &AppState, path: &str, uri: &str) -> St
         return ResponseBuilder::error(ACK_ERROR_ARG, 0, "mount", "Bad mount point");
     }
 
+    // Held until the mount is registered, so two concurrent `mount`s of the
+    // same point or storage cannot both pass the checks below.
+    let _mount_guard = state.mount_lock.lock().await;
+
     // Any registered entry at this mount point (tracked or really mounted)
     // makes it busy (MPD: `composite.IsMountPoint`).
     if state.mount_registry.get(path).await.is_some() {
@@ -82,6 +86,20 @@ pub async fn handle_mount_command(state: &AppState, path: &str, uri: &str) -> St
             rmpd_core::path::redact_uri(uri),
             mountpoint.display()
         );
+
+        // Never mount through a symlink planted at the mount point: it would
+        // redirect the mount outside the music directory.
+        if tokio::fs::symlink_metadata(&mountpoint)
+            .await
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return ResponseBuilder::error(
+                ACK_ERROR_ARG,
+                0,
+                "mount",
+                "Mount point is a symbolic link",
+            );
+        }
 
         // Create mountpoint directory if it doesn't exist
         if let Err(e) = tokio::fs::create_dir_all(&mountpoint).await {

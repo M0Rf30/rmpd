@@ -459,8 +459,14 @@ pub async fn handle_addid_command(
 }
 
 pub async fn handle_deleteid_command(state: &AppState, id: u32) -> String {
-    let position = state.queue.read().await.get_by_id(id).map(|i| i.position);
-    if state.queue.write().await.delete_id(id).is_some() {
+    // Position lookup and removal under one guard: the position reported to
+    // `current_song_removed` must be the one the song was actually removed from.
+    let (position, deleted) = {
+        let mut queue = state.queue.write().await;
+        let position = queue.get_by_id(id).map(|i| i.position);
+        (position, queue.delete_id(id).is_some())
+    };
+    if deleted {
         helpers::update_playlist_version(state).await;
         // If it was the playing song, carry on with what took its place.
         playback::current_song_removed(state, position.unwrap_or(0)).await;
@@ -475,23 +481,35 @@ pub async fn handle_moveid_command(
     id: u32,
     to: crate::parser::InsertPosition,
 ) -> String {
-    let position = match state.queue.read().await.get_by_id(id) {
-        Some(item) => item.position,
-        None => {
-            return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "moveid", "No such song");
+    loop {
+        let position = match state.queue.read().await.get_by_id(id) {
+            Some(item) => item.position,
+            None => {
+                return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "moveid", "No such song");
+            }
+        };
+
+        let to_pos =
+            match resolve_move_destination(state, to, (position, position + 1), "moveid").await {
+                Ok(pos) => pos,
+                Err(resp) => return resp,
+            };
+
+        // The destination was resolved against `position` without holding the
+        // queue lock; apply it only if the song has not moved since, else
+        // resolve again.
+        let mut queue = state.queue.write().await;
+        if queue.get_by_id(id).map(|i| i.position) != Some(position) {
+            continue;
         }
-    };
-
-    let to = match resolve_move_destination(state, to, (position, position + 1), "moveid").await {
-        Ok(pos) => pos,
-        Err(resp) => return resp,
-    };
-
-    if state.queue.write().await.move_by_id(id, to) {
-        helpers::update_playlist_version(state).await;
-        ResponseBuilder::new().ok()
-    } else {
-        ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "moveid", "No such song")
+        let moved = queue.move_by_id(id, to_pos);
+        drop(queue);
+        return if moved {
+            helpers::update_playlist_version(state).await;
+            ResponseBuilder::new().ok()
+        } else {
+            ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "moveid", "No such song")
+        };
     }
 }
 

@@ -85,8 +85,8 @@ pub enum Event {
     // Client-to-client messaging events
     /// A client subscribed to or unsubscribed from a channel.
     SubscriptionChanged,
-    /// A message was delivered to at least one subscriber.
-    MessageReceived,
+    /// A message was delivered to at least one subscriber of the named channel.
+    MessageReceived(String),
 }
 
 /// Maps to MPD's idle subsystems
@@ -136,7 +136,7 @@ impl Event {
             Event::MountsChanged => &[Subsystem::Mount],
             Event::StickerChanged => &[Subsystem::Sticker],
             Event::SubscriptionChanged => &[Subsystem::Subscription],
-            Event::MessageReceived => &[Subsystem::Message],
+            Event::MessageReceived(_) => &[Subsystem::Message],
             _ => &[],
         }
     }

@@ -19,7 +19,7 @@ fn subscription_and_message_events_map_to_subsystems() {
         "Event::SubscriptionChanged must map to Subsystem::Subscription"
     );
     assert!(
-        Event::MessageReceived
+        Event::MessageReceived("c".into())
             .subsystems()
             .contains(&Subsystem::Message),
         "Event::MessageReceived must map to Subsystem::Message"
@@ -70,7 +70,7 @@ async fn sendmessage_emits_message_notification_only_when_delivered() {
     assert!(resp.contains("OK"), "got: {resp}");
     assert!(
         rx.try_recv()
-            .is_ok_and(|ev| matches!(ev, Event::MessageReceived)),
+            .is_ok_and(|ev| matches!(ev, Event::MessageReceived(_))),
         "sendmessage to a subscribed channel must emit Event::MessageReceived"
     );
 

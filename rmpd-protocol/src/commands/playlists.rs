@@ -293,9 +293,10 @@ fn read_cue_tracks(
             tags.push((Cow::Borrowed("albumartist"), v));
         }
         tags.push((Cow::Borrowed("track"), t.number.to_string()));
+        // A huge timecode would panic `from_secs_f64`; no duration then.
         let duration = t
             .end
-            .map(|e| std::time::Duration::from_secs_f64((e - t.start).max(0.0)));
+            .and_then(|e| std::time::Duration::try_from_secs_f64((e - t.start).max(0.0)).ok());
         let song = rmpd_core::song::Song {
             id: 0,
             path: camino::Utf8PathBuf::from(resolved.to_string_lossy().to_string()),

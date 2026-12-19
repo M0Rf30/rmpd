@@ -753,7 +753,25 @@ async fn handle_client_inner(
             )
             .await
             {
-                Ok(result) => result?,
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    // Not UTF-8 (read_line consumed the line): answer with an
+                    // ACK like any other unparseable line, abandoning a
+                    // half-collected command list.
+                    batch_mode = false;
+                    batch_ok_mode = false;
+                    batch_commands.clear();
+                    batch_bytes = 0;
+                    let response = Response::Text(ResponseBuilder::error(
+                        ACK_ERROR_ARG,
+                        0,
+                        "",
+                        "invalid UTF-8 in command line",
+                    ));
+                    write_response(&mut writer, response.as_bytes(), timeout).await?;
+                    continue;
+                }
+                Ok(Err(e)) => return Err(e.into()),
                 Err(_elapsed) => {
                     // Idle timeout: client connected but sent nothing for
                     // `timeout`. Disconnect as if it had closed the socket.
@@ -887,6 +905,7 @@ async fn handle_client_inner(
                             &mut reader,
                             &mut event_rx,
                             &mut idle_pending,
+                            conn_state.subscribed_channels(),
                             &subsystems,
                             timeout,
                         )
@@ -1009,24 +1028,44 @@ async fn write_response(
     }
 }
 
+fn push_text(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// Wrap a command list's accumulated output: only lists that contained a
+/// binary reply are sent as raw bytes; the rest stay valid UTF-8 text.
+fn finish_list(buf: Vec<u8>, binary: bool) -> Response {
+    if binary {
+        Response::Binary(buf)
+    } else {
+        Response::Text(String::from_utf8(buf).expect("text-only list output is UTF-8"))
+    }
+}
+
 async fn execute_command_list(
     commands: &[String],
     state: &AppState,
     conn_state: &mut crate::ConnectionState,
     ok_mode: bool,
 ) -> (Response, bool) {
-    let mut response = String::new();
+    let mut response: Vec<u8> = Vec::new();
+    // Set once an `albumart`/`readpicture` reply was appended: the output is
+    // then no longer guaranteed UTF-8.
+    let mut binary = false;
 
     for (index, cmd_str) in commands.iter().enumerate() {
         match parse_command(cmd_str) {
             Ok(Command::Idle { .. }) => {
-                response.push_str(&ResponseBuilder::error(
-                    5,
-                    index as i32,
-                    "idle",
-                    "cannot be used inside a command list",
-                ));
-                return (Response::Text(response), false);
+                push_text(
+                    &mut response,
+                    &ResponseBuilder::error(
+                        5,
+                        index as i32,
+                        "idle",
+                        "cannot be used inside a command list",
+                    ),
+                );
+                return (finish_list(response, binary), false);
             }
             Ok(Command::NoIdle) => {
                 // Silently ignore noidle inside command list
@@ -1038,7 +1077,7 @@ async fn execute_command_list(
                 // `ProcessCommandList`), emitting no further list output; the
                 // real `handle_command` dispatch for `Close` is unreachable by
                 // design, so it must never receive it here.
-                return (Response::Text(response), true);
+                return (finish_list(response, binary), true);
             }
             Ok(
                 Command::CommandListBegin | Command::CommandListOkBegin | Command::CommandListEnd,
@@ -1050,27 +1089,38 @@ async fn execute_command_list(
                 // check). Encountered here, they're looked up like any
                 // other name and reported as unknown, aborting the list.
                 let name = cmd_str.split_whitespace().next().unwrap_or(cmd_str);
-                response.push_str(&ResponseBuilder::error(
-                    5,
-                    index as i32,
-                    "",
-                    &format!("unknown command \"{name}\""),
-                ));
-                return (Response::Text(response), false);
+                push_text(
+                    &mut response,
+                    &ResponseBuilder::error(
+                        5,
+                        index as i32,
+                        "",
+                        &format!("unknown command \"{name}\""),
+                    ),
+                );
+                return (finish_list(response, binary), false);
             }
             Ok(cmd) => {
                 let cmd_response = handle_command(cmd, state, conn_state).await;
-                // Convert response to string for batching (binary commands not allowed in batch)
+                // Binary replies (`albumart`, `readpicture`) are allowed in a
+                // list, as in MPD: the body is spliced in like text output.
                 let cmd_response_str = match cmd_response {
                     Response::Text(s) => s,
-                    Response::Binary(_) => {
-                        response.push_str(&ResponseBuilder::error(
-                            5,
-                            index as i32,
-                            cmd_str,
-                            "binary commands not allowed in command list",
-                        ));
-                        return (Response::Text(response), false);
+                    Response::Binary(b) => {
+                        binary = true;
+                        let body = b.strip_suffix(b"OK\n").unwrap_or(&b);
+                        response.extend_from_slice(body);
+                        if ok_mode {
+                            push_text(&mut response, "list_OK\n");
+                        }
+                        if response.len() > state.max_output_buffer_size {
+                            warn!(
+                                "command list response exceeds max_output_buffer_size ({} bytes); closing connection",
+                                state.max_output_buffer_size
+                            );
+                            return (Response::Text(String::new()), true);
+                        }
+                        continue;
                     }
                 };
 
@@ -1096,19 +1146,19 @@ async fn execute_command_list(
                     } else {
                         cmd_response_str.clone()
                     };
-                    response.push_str(&fixed);
-                    return (Response::Text(response), false);
+                    push_text(&mut response, &fixed);
+                    return (finish_list(response, binary), false);
                 }
 
                 // Successful command: append response body (strip trailing "OK\n") to buffer
                 let body = cmd_response_str
                     .strip_suffix("OK\n")
                     .unwrap_or(&cmd_response_str);
-                response.push_str(body);
+                push_text(&mut response, body);
 
                 if ok_mode {
                     // In OK mode, append list_OK after each successful command
-                    response.push_str("list_OK\n");
+                    push_text(&mut response, "list_OK\n");
                 }
 
                 // Bound the accumulated output like MPD bounds a client's
@@ -1126,15 +1176,18 @@ async fn execute_command_list(
             Err(e) => {
                 // Unparseable line: report it at its own index, after the
                 // output of the commands that already ran.
-                response.push_str(&parse_error_to_ack(cmd_str, &e, index as i32, conn_state));
-                return (Response::Text(response), false);
+                push_text(
+                    &mut response,
+                    &parse_error_to_ack(cmd_str, &e, index as i32, conn_state),
+                );
+                return (finish_list(response, binary), false);
             }
         }
     }
 
     // All commands succeeded
-    response.push_str("OK\n");
-    (Response::Text(response), false)
+    push_text(&mut response, "OK\n");
+    (finish_list(response, binary), false)
 }
 
 /// How an `idle` ended.
@@ -1170,12 +1223,19 @@ const ALL_SUBSYSTEMS: [rmpd_core::event::Subsystem; 14] = {
 /// Returns `false` when the event channel is closed.
 fn note_event(
     pending: &mut Vec<rmpd_core::event::Subsystem>,
+    channels: &[String],
     received: std::result::Result<rmpd_core::event::Event, broadcast::error::RecvError>,
 ) -> bool {
     use broadcast::error::RecvError;
     match received {
         Ok(event) => {
             debug!("idle received event: {:?}", event);
+            // MPD only wakes `message` listeners subscribed to the channel.
+            if let rmpd_core::event::Event::MessageReceived(channel) = &event
+                && !channels.contains(channel)
+            {
+                return true;
+            }
             for s in event.subsystems() {
                 if !pending.contains(s) {
                     pending.push(*s);
@@ -1201,16 +1261,21 @@ fn note_event(
 /// Move everything already queued on the event channel into `pending`.
 fn drain_events(
     pending: &mut Vec<rmpd_core::event::Subsystem>,
+    channels: &[String],
     event_rx: &mut broadcast::Receiver<rmpd_core::event::Event>,
 ) {
     use broadcast::error::TryRecvError;
     loop {
         match event_rx.try_recv() {
             Ok(event) => {
-                note_event(pending, Ok(event));
+                note_event(pending, channels, Ok(event));
             }
             Err(TryRecvError::Lagged(n)) => {
-                note_event(pending, Err(broadcast::error::RecvError::Lagged(n)));
+                note_event(
+                    pending,
+                    channels,
+                    Err(broadcast::error::RecvError::Lagged(n)),
+                );
             }
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
         }
@@ -1254,6 +1319,7 @@ async fn handle_idle(
     reader: &mut tokio::io::BufReader<impl tokio::io::AsyncRead + Unpin>,
     event_rx: &mut broadcast::Receiver<rmpd_core::event::Event>,
     pending: &mut Vec<rmpd_core::event::Subsystem>,
+    channels: &[String],
     subsystems: &[String],
     timeout: std::time::Duration,
 ) -> IdleOutcome {
@@ -1264,7 +1330,7 @@ async fn handle_idle(
         .collect();
 
     // Changes since the last idle (or since the connection began).
-    drain_events(pending, event_rx);
+    drain_events(pending, channels, event_rx);
     if let Some(resp) = take_pending(pending, &filter) {
         return IdleOutcome::Reply(resp);
     }
@@ -1275,11 +1341,11 @@ async fn handle_idle(
                 // MPD accumulates every pending change and reports them all
                 // in one reply ("lists all changed systems in a line",
                 // protocol.rst command_idle), so also take what is queued.
-                if !note_event(pending, event_result) {
+                if !note_event(pending, channels, event_result) {
                     debug!("idle: event channel closed");
                     return IdleOutcome::Close;
                 }
-                drain_events(pending, event_rx);
+                drain_events(pending, channels, event_rx);
                 if let Some(resp) = take_pending(pending, &filter) {
                     debug!("idle returning: {:?}", resp);
                     return IdleOutcome::Reply(resp);
@@ -1368,9 +1434,18 @@ async fn handle_command(
     partition::sync_client_partition(state, conn_state).await;
 
     // Enforce permissions. PERMISSION_NONE commands always pass.
-    let required = cmd.command_required_permission();
+    // ArgError/UnknownSubcmd carry no permission of their own: look up the
+    // real command's, so an unprivileged client gets the permission error
+    // (as MPD) instead of an argument error revealing admin command shapes.
+    let (name, required) = match &cmd {
+        Command::ArgError(name, ..) | Command::UnknownSubcmd(name, _) => (
+            name.as_str(),
+            crate::parser::command_permission_by_name(name)
+                .unwrap_or_else(|| cmd.command_required_permission()),
+        ),
+        _ => (cmd.command_name(), cmd.command_required_permission()),
+    };
     if !conn_state.has_permission(required) {
-        let name = cmd.command_name();
         return Response::Text(ResponseBuilder::error(
             ACK_ERROR_PERMISSION,
             0,
@@ -1981,6 +2056,10 @@ mod tests {
     /// Drive one client session over an in-memory pipe: send `input`, then
     /// EOF, and return everything the server wrote before it closed.
     async fn run_session(state: AppState, input: &str) -> String {
+        run_session_bytes(state, input.as_bytes()).await
+    }
+
+    async fn run_session_bytes(state: AppState, input: &[u8]) -> String {
         let (mut client, server) = tokio::io::duplex(1 << 20);
         let (r, w) = tokio::io::split(server);
         let task = tokio::spawn(handle_client_inner(
@@ -1993,7 +2072,7 @@ mod tests {
         ));
         // The server may already have closed (that is what several tests
         // exercise), so a failed write/shutdown is not an error here.
-        let _ = client.write_all(input.as_bytes()).await;
+        let _ = client.write_all(input).await;
         let _ = client.shutdown().await;
         let mut out = Vec::new();
         client.read_to_end(&mut out).await.unwrap();
@@ -2053,5 +2132,38 @@ mod tests {
             "ACK [4@0] {setvol} you don't have permission for \"setvol\"\n\
              ACK [5@0] {} unknown command \"nosuchcommand\"\n"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_line_gets_an_ack_and_the_connection_survives() {
+        let out = run_session_bytes(AppState::new(), b"\x70\xff\xfe\nping\n").await;
+        assert_eq!(out, "ACK [2@0] {} invalid UTF-8 in command line\nOK\n");
+    }
+
+    #[test]
+    fn message_wakes_only_subscribed_channels() {
+        use rmpd_core::event::{Event, Subsystem};
+        let channels = vec!["mine".to_string()];
+        let mut pending = Vec::new();
+        note_event(
+            &mut pending,
+            &channels,
+            Ok(Event::MessageReceived("other".into())),
+        );
+        assert!(pending.is_empty());
+        note_event(
+            &mut pending,
+            &channels,
+            Ok(Event::MessageReceived("mine".into())),
+        );
+        assert_eq!(pending, vec![Subsystem::Message]);
+    }
+
+    #[tokio::test]
+    async fn permission_is_checked_before_subcommand_errors() {
+        let mut state = AppState::new();
+        state.password = Some("secret".to_string());
+        let out = run_session(state, "partition\n").await;
+        assert!(out.contains("you don't have permission"), "got: {out}");
     }
 }

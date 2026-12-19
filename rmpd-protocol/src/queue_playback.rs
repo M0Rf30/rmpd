@@ -9,6 +9,7 @@ use rmpd_core::queue::Queue;
 use rmpd_core::state::{ConsumeMode, PlayerState, QueuePosition};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
@@ -323,8 +324,17 @@ impl QueuePlaybackManager {
                         fed = Self::feed_next_song(&state, fed).await;
                     }
                     Ok(_) => {} // Ignore other events
-                    Err(e) => {
-                        error!("event receive error: {}", e);
+                    Err(RecvError::Lagged(skipped)) => {
+                        // Dropped events may include QueueChanged/SongChanged
+                        // (stale look-ahead) or player-state changes: resync
+                        // from the authoritative state instead of dying, which
+                        // would end auto-advance for the daemon's lifetime.
+                        warn!("playback event receiver lagged, skipped {skipped} events");
+                        Self::resync_after_lag(&state, &mut round_random).await;
+                        fed = Self::feed_next_song(&state, None).await;
+                    }
+                    Err(RecvError::Closed) => {
+                        error!("event bus closed, stopping playback manager");
                         break;
                     }
                 }
@@ -332,6 +342,20 @@ impl QueuePlaybackManager {
         });
 
         self.event_task = Some(task);
+    }
+
+    /// Re-derive status fields whose events may have been dropped by a lag.
+    async fn resync_after_lag(state: &AppState, round_random: &mut bool) {
+        {
+            let atomic = PlayerState::from_atomic(state.atomic_state.load(Ordering::Acquire));
+            let mut status = state.status.write().await;
+            if status.state != atomic {
+                status.state = atomic;
+                drop(status);
+                state.event_bus.emit(Event::PlayerStateChanged(atomic));
+            }
+        }
+        Self::sync_random_round(state, round_random).await;
     }
 
     /// Stop the playback manager
