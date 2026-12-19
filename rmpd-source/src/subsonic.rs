@@ -6,7 +6,7 @@
 //! Compiled only when `feature = "subsonic"` is active (declared in `lib.rs`).
 //! No network I/O occurs at construction time; the client is validated lazily on `ping`.
 
-use crate::common::{dir_segments, enc, mime_to_ext};
+use crate::common::{dir_segments, folder_seg, mime_to_ext};
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use futures::StreamExt;
@@ -477,19 +477,6 @@ impl SubsonicSource {
 
 // ─── Folder layout (getIndexes / getMusicDirectory) ──────────────────────────
 
-/// Encode a server directory name as one virtual path segment: [`enc`], plus
-/// the segments the library cannot store verbatim — an empty name becomes
-/// `_`, and `.` / `..` are percent-escaped so they never act as path steps
-/// (`dec` restores the dots).
-fn folder_seg(name: &str) -> String {
-    match name {
-        "" => "_".to_owned(),
-        "." => "%2E".to_owned(),
-        ".." => "%2E%2E".to_owned(),
-        _ => enc(name),
-    }
-}
-
 /// One server directory listing, split into its tracks (already mapped to
 /// virtual paths) and its sub-directories as `(virtual path, server id)`.
 #[derive(Default)]
@@ -874,7 +861,7 @@ impl MusicSource for SubsonicSource {
 #[cfg(all(test, feature = "subsonic"))]
 mod tests {
     use super::*;
-    use crate::common::dec;
+    use crate::common::{dec, enc};
     use rmpd_core::config::SourceConfig;
 
     /// Construct a minimal `SubsonicSource` for unit testing (no network).

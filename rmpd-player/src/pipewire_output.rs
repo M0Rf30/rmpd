@@ -310,7 +310,7 @@ impl PipeWireOutput {
         Ok(())
     }
 
-    pub fn write(&mut self, samples: &[f32]) -> Result<()> {
+    pub fn write(&mut self, samples: &[f32], generation: u64) -> Result<()> {
         // Pause is handled entirely in the process callback (it holds
         // position and does not drain the channel); writes must keep
         // flowing so post-seek/pre-fill audio decoded while paused is ready
@@ -318,7 +318,7 @@ impl PipeWireOutput {
         match &self.sample_sender {
             Some(sender) => {
                 let chunk = Chunk::new(
-                    self.control.generation(),
+                    generation,
                     self.pool
                         .as_ref()
                         .map_or_else(|| samples.to_vec(), |p| p.filled(samples)),
@@ -369,8 +369,8 @@ impl AudioOutput for PipeWireOutput {
     fn start(&mut self) -> Result<()> {
         PipeWireOutput::start(self)
     }
-    fn write(&mut self, samples: &[f32]) -> Result<()> {
-        PipeWireOutput::write(self, samples)
+    fn write(&mut self, samples: &[f32], generation: u64) -> Result<()> {
+        PipeWireOutput::write(self, samples, generation)
     }
     fn stop(&mut self) -> Result<()> {
         PipeWireOutput::stop(self)
@@ -401,7 +401,7 @@ mod tests {
         let mut out = PipeWireOutput::new(format, &cfg, 500, Arc::new(OutputControl::new()))
             .expect("construct");
         out.start().expect("start connects to the PipeWire daemon");
-        out.write(&[0.0_f32; 4096]).expect("write");
+        out.write(&[0.0_f32; 4096], 0).expect("write");
         out.stop().expect("stop");
     }
 }

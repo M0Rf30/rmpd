@@ -63,11 +63,12 @@ pub(crate) fn open_seekable(
     url: &str,
     client: reqwest::blocking::Client,
     progressive: bool,
+    stop: Arc<AtomicBool>,
 ) -> io::Result<(Box<dyn MediaSource>, Option<String>)> {
     let reader = RangeReader::open(
         url.to_owned(),
         Arc::new(ReqwestFetch(client)),
-        Arc::new(AtomicBool::new(false)),
+        stop,
         Options { progressive },
     )
     .map_err(io::Error::other)?;

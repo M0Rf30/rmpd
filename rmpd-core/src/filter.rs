@@ -256,6 +256,9 @@ impl FilterExpression {
     /// Build a filter from legacy `find`/`search` pairs (`TAG VALUE [TAG
     /// VALUE ...]`), AND-combined, mirroring `SongFilter::Parse(args, ...)`.
     pub fn from_pairs(pairs: &[(String, String)], fold_case: bool) -> Result<Self> {
+        if pairs.len() > MAX_FILTER_TERMS {
+            return Err(too_many_terms());
+        }
         let mut iter = pairs.iter();
         let Some((tag0, val0)) = iter.next() else {
             return Err(RmpdError::ParseError(
@@ -613,10 +616,24 @@ fn compare_sql(
 /// enough to overflow the worker thread's stack and abort the process.
 const MAX_FILTER_DEPTH: u32 = 64;
 
+/// Maximum number of terms in one filter. An AND chain of `(a)AND(b)AND...`
+/// builds a left-leaning tree whose depth grows with the term count, and
+/// `to_sql`/matching recurse over it, so an uncapped chain (a few thousand
+/// terms fit in the 64KiB line limit) overflows the stack. Bounding terms
+/// bounds tree depth for every recursive walker.
+pub const MAX_FILTER_TERMS: usize = 256;
+
+fn too_many_terms() -> RmpdError {
+    RmpdError::ParseError(format!(
+        "Filter has too many terms (max {MAX_FILTER_TERMS})"
+    ))
+}
+
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
     depth: u32,
+    terms: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -625,6 +642,7 @@ impl<'a> Parser<'a> {
             input,
             pos: 0,
             depth: 0,
+            terms: 0,
         }
     }
 
@@ -856,6 +874,10 @@ impl<'a> Parser<'a> {
             return Ok(FilterExpression::Not(Box::new(inner)));
         }
 
+        self.terms += 1;
+        if self.terms > MAX_FILTER_TERMS {
+            return Err(too_many_terms());
+        }
         let name = self.expect_word()?;
         let expr = self.parse_term_body(&name, fold_case)?;
         self.skip_ws();
@@ -959,6 +981,21 @@ mod tests {
         let input = "(".repeat(10_000);
         let result = FilterExpression::parse(&input, false);
         assert!(result.is_err(), "deeply nested filter should be rejected");
+    }
+
+    #[test]
+    fn test_and_chain_term_cap() {
+        let chain = |n: usize| {
+            let terms = vec!["(artist == \"a\")"; n].join(" AND ");
+            format!("({terms})")
+        };
+        let ok = FilterExpression::parse(&chain(MAX_FILTER_TERMS), false).unwrap();
+        let _ = ok.to_sql();
+        assert!(FilterExpression::parse(&chain(MAX_FILTER_TERMS + 44), false).is_err());
+
+        let pairs = |n: usize| vec![("artist".to_string(), "a".to_string()); n];
+        assert!(FilterExpression::from_pairs(&pairs(MAX_FILTER_TERMS), false).is_ok());
+        assert!(FilterExpression::from_pairs(&pairs(300), false).is_err());
     }
 
     #[test]

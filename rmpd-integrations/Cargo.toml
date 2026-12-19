@@ -22,7 +22,7 @@ default = ["mpris", "mdns"]
 # MPRIS D-Bus interface (Linux/BSD session bus; no-op on macOS).
 mpris = ["dep:mpris-server"]
 # mDNS/Zeroconf `_mpd._tcp` advertisement (pure Rust).
-mdns = ["dep:mdns-sd"]
+mdns = ["dep:mdns-sd", "dep:gethostname"]
 # Scrobblers. Pure Rust (reqwest with its default rustls TLS). Off by default.
 # ListenBrainz (or compatible) scrobbler with offline queue.
 listenbrainz = ["dep:reqwest", "dep:serde", "dep:serde_json"]
@@ -45,6 +45,7 @@ tracing.workspace = true
 async-trait.workspace = true
 toml.workspace = true
 mdns-sd = { workspace = true, optional = true }
+gethostname = { version = "1.1", optional = true }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

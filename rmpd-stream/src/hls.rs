@@ -42,7 +42,7 @@ use crate::ts::{AudioKind, TsDemuxer, looks_like_ts};
 use crate::{redact_url, to_io};
 
 /// Largest single segment (or init section) that will be buffered.
-const SEGMENT_CAP: u64 = 64 * 1024 * 1024;
+const SEGMENT_CAP: u64 = 16 * 1024 * 1024;
 /// Largest AES key response.
 const KEY_CAP: u64 = 4096;
 /// Segments downloaded ahead of the decoder.
@@ -499,7 +499,12 @@ impl Worker {
             self.current_map = Some(Arc::clone(map));
         }
         let data = self.fetch_decrypted(&seg.uri, seg.range, seg)?;
-        out.extend(self.proc.process(data, seg.map.is_some())?);
+        let media = self.proc.process(data, seg.map.is_some())?;
+        if out.is_empty() {
+            // No init section to prepend: hand the segment over without copying it.
+            return Ok(media);
+        }
+        out.extend(media);
         Ok(out)
     }
 
@@ -741,7 +746,11 @@ pub(crate) fn open_hls(
     body: &str,
     cfg: &StreamConfig,
     uri: &str,
+    open_stop: &Arc<AtomicBool>,
 ) -> io::Result<OpenedInput> {
+    if open_stop.load(Ordering::Acquire) {
+        return Err(stopped_error());
+    }
     let (media_url, media) = resolve_media(&client, playlist_url, body, cfg.hls_max_bandwidth)?;
     if media.segments.is_empty() && media.end_list {
         return Err(io::Error::new(
@@ -761,13 +770,15 @@ pub(crate) fn open_hls(
         live = !media.end_list,
         "opening HLS stream"
     );
+    // The synchronous first fetch answers to the caller's stop flag (a user stop must not wait
+    // out the retries); the streaming worker then gets its own, raised when the source drops.
     let stop = Arc::new(AtomicBool::new(false));
     let now = Instant::now();
     let mut worker = Worker {
         client,
         media_url,
         cursor: Cursor::new(media, start),
-        stop: Arc::clone(&stop),
+        stop: Arc::clone(open_stop),
         keys: HashMap::new(),
         current_map: None,
         proc: SegmentProcessor::default(),
@@ -782,6 +793,7 @@ pub(crate) fn open_hls(
             "HLS stream has no playable segments",
         )
     })?;
+    worker.stop = Arc::clone(&stop);
     let hint = worker.proc.extension_hint();
     let (tx, rx) = sync_channel(PREFETCH);
     std::thread::Builder::new()

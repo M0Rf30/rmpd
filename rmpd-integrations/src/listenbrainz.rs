@@ -118,7 +118,7 @@ impl Backend {
 fn classify_status(code: u16) -> SubmitError {
     match code {
         400 | 413 | 422 => SubmitError::Permanent(format!("HTTP {code}")),
-        401 | 403 => SubmitError::Transient(format!("HTTP {code} (check the `token` setting)")),
+        401 | 403 => SubmitError::Auth(format!("HTTP {code} (check the `token` setting)")),
         _ => SubmitError::Transient(format!("HTTP {code}")),
     }
 }
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn status_classification() {
         assert!(matches!(classify_status(400), SubmitError::Permanent(_)));
-        assert!(matches!(classify_status(401), SubmitError::Transient(_)));
+        assert!(matches!(classify_status(401), SubmitError::Auth(_)));
         assert!(matches!(classify_status(429), SubmitError::Transient(_)));
         assert!(matches!(classify_status(503), SubmitError::Transient(_)));
     }

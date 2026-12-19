@@ -156,6 +156,8 @@ impl Backend {
         }
         if status.is_success() {
             Ok(())
+        } else if matches!(status.as_u16(), 401 | 403) {
+            Err(SubmitError::Auth(format!("HTTP {}", status.as_u16())))
         } else {
             Err(SubmitError::Transient(format!("HTTP {}", status.as_u16())))
         }
@@ -221,7 +223,10 @@ fn classify_error(code: i64, message: &str) -> SubmitError {
     match code {
         // Invalid parameters: retrying the same payload cannot succeed.
         6 => SubmitError::Permanent(text),
-        // Everything else (auth, rate limit, outage) may recover.
+        // Invalid method signature / API key / session key / suspended key:
+        // the credentials are wrong until the operator fixes the config.
+        4 | 9 | 10 | 26 => SubmitError::Auth(text),
+        // Everything else (rate limit, outage) may recover.
         _ => SubmitError::Transient(text),
     }
 }
@@ -348,7 +353,9 @@ mod tests {
     #[test]
     fn error_classification() {
         assert!(matches!(classify_error(6, "x"), SubmitError::Permanent(_)));
-        assert!(matches!(classify_error(9, "x"), SubmitError::Transient(_)));
+        for code in [4, 9, 10, 26] {
+            assert!(matches!(classify_error(code, "x"), SubmitError::Auth(_)));
+        }
         assert!(matches!(classify_error(29, "x"), SubmitError::Transient(_)));
     }
 

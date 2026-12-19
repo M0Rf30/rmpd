@@ -312,7 +312,7 @@ impl CpalOutput {
         Ok(())
     }
 
-    pub fn write(&mut self, samples: &[f32]) -> Result<usize> {
+    pub fn write(&mut self, samples: &[f32], generation: u64) -> Result<usize> {
         // Pause is handled entirely in the real-time callback (it holds
         // position and does not drain the channel); writes must keep
         // flowing so post-seek/pre-fill audio decoded while paused is ready
@@ -352,7 +352,7 @@ impl CpalOutput {
         if n == 0 {
             return Ok(0);
         }
-        let chunk = Chunk::new(self.control.generation(), out);
+        let chunk = Chunk::new(generation, out);
         // Stop-aware: a device that stopped draining must fail the write, not
         // hang the output worker (and with it `stop`).
         let Err(failure) = self.send(chunk) else {
@@ -470,8 +470,8 @@ impl AudioOutput for CpalOutput {
     fn start(&mut self) -> rmpd_core::error::Result<()> {
         CpalOutput::start(self)
     }
-    fn write(&mut self, samples: &[f32]) -> rmpd_core::error::Result<()> {
-        CpalOutput::write(self, samples).map(|_| ())
+    fn write(&mut self, samples: &[f32], generation: u64) -> rmpd_core::error::Result<()> {
+        CpalOutput::write(self, samples, generation).map(|_| ())
     }
     fn stop(&mut self) -> rmpd_core::error::Result<()> {
         CpalOutput::stop(self)

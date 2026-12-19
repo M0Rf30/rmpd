@@ -15,8 +15,8 @@
 //! * Playlists: `/Items?IncludeItemTypes=Playlist` + `/Playlists/{id}/Items`.
 
 use crate::common::{
-    dir_segments, enc, http_client, known_ext, leaf_id, make_song, normalize_base_url, send_bytes,
-    setting_bool, urlenc,
+    dir_segments, folder_seg, http_client, known_ext, leaf_id, make_song, normalize_base_url,
+    send_bytes, setting_bool, urlenc,
 };
 use async_trait::async_trait;
 use rmpd_core::config::SourceConfig;
@@ -121,7 +121,7 @@ fn parse_items(body: &[u8]) -> SourceResult<Vec<BaseItem>> {
 // ─── Mapping ─────────────────────────────────────────────────────────────────
 
 /// Convert a Jellyfin audio item to a `Song` with a mount-style virtual path
-/// `<source>/<enc(artist)>/<enc(album)>/<id>[.<ext>]`.
+/// `<source>/<folder_seg(artist)>/<folder_seg(album)>/<id>[.<ext>]`.
 fn map_item(source: &str, it: &BaseItem) -> Song {
     let artist_ref = it
         .artists
@@ -140,7 +140,13 @@ fn map_item(source: &str, it: &BaseItem) -> Song {
         Some(e) => format!("{}.{}", it.id, e),
         None => it.id.clone(),
     };
-    let path = format!("{}/{}/{}/{}", source, enc(artist), enc(album), leaf);
+    let path = format!(
+        "{}/{}/{}/{}",
+        source,
+        folder_seg(artist),
+        folder_seg(album),
+        leaf
+    );
 
     let mut tags: Vec<(&str, String)> = vec![("title", it.name.clone().unwrap_or_default())];
     if it.artists.is_empty() {
@@ -546,13 +552,14 @@ impl MusicSource for JellyfinSource {
         Ok(items
             .iter()
             .filter_map(|a| a.name.as_deref())
-            .map(|n| SourceEntry::Dir(format!("{}/{}", self.name, enc(n))))
+            .map(|n| SourceEntry::Dir(format!("{}/{}", self.name, folder_seg(n))))
             .collect())
     }
 
     async fn list_all(&self) -> SourceResult<Vec<Song>> {
         let uid = self.user_id().await?;
         let mut songs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut start = 0usize;
         loop {
             let items = self
@@ -568,7 +575,21 @@ impl MusicSource for JellyfinSource {
                 break;
             }
             start += items.len();
-            songs.extend(self.songs(&items));
+            // The sort key is not unique, so a library edited mid-sync can
+            // shift items between pages and repeat them. Keep each id once,
+            // and stop when a page brings nothing new (a server ignoring
+            // `StartIndex` would otherwise loop forever).
+            let fresh: Vec<&BaseItem> =
+                items.iter().filter(|i| seen.insert(i.id.clone())).collect();
+            if fresh.is_empty() {
+                break;
+            }
+            songs.extend(
+                fresh
+                    .into_iter()
+                    .filter(|i| i.item_type.as_deref().is_none_or(|t| t == "Audio"))
+                    .map(|i| map_item(&self.name, i)),
+            );
         }
         Ok(songs)
     }
@@ -587,6 +608,12 @@ impl MusicSource for JellyfinSource {
     }
 
     async fn resolve_stream_uri(&self, song_id: &str) -> SourceResult<String> {
+        // The URL embeds the token and is played later by another component,
+        // so a cached but expired user token must be caught here: one cheap
+        // authenticated call re-logs in on a 401. An API key never expires.
+        if matches!(self.credentials, Credentials::Password { .. }) {
+            self.get("/Users/Me").await?;
+        }
         let session = self.session().await?;
         Ok(build_stream_url(
             &self.base,

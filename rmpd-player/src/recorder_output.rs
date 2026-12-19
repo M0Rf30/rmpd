@@ -126,7 +126,7 @@ impl AudioOutput for RecorderOutput {
         Ok(())
     }
 
-    fn write(&mut self, samples: &[f32]) -> Result<()> {
+    fn write(&mut self, samples: &[f32], _generation: u64) -> Result<()> {
         if self.is_paused() {
             return Ok(());
         }
@@ -189,7 +189,7 @@ mod tests {
         let path = dir.path().join("out.wav");
         let mut rec = RecorderOutput::new(path.to_string_lossy().into_owned(), fmt());
         rec.start().unwrap();
-        rec.write(&[0.0f32; 200]).unwrap();
+        rec.write(&[0.0f32; 200], 0).unwrap();
         rec.stop().unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..4], b"RIFF");
@@ -205,7 +205,7 @@ mod tests {
         let enc = Box::new(FlacEncoder::new(fmt(), 5).unwrap());
         let mut rec = RecorderOutput::with_encoder(path.to_string_lossy().into_owned(), fmt(), enc);
         rec.start().unwrap();
-        rec.write(&vec![0.0f32; 4096 * 2]).unwrap();
+        rec.write(&vec![0.0f32; 4096 * 2], 0).unwrap();
         rec.stop().unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..4], b"fLaC");
@@ -220,12 +220,12 @@ mod tests {
         let mut rec = RecorderOutput::with_encoder(path.to_string_lossy().into_owned(), fmt(), enc);
         // 4096 + 10 frames: the 10-frame tail is only written by finish().
         rec.start().unwrap();
-        rec.write(&vec![0.25f32; (4096 + 10) * 2]).unwrap();
+        rec.write(&vec![0.25f32; (4096 + 10) * 2], 0).unwrap();
         rec.stop().unwrap();
         let first = std::fs::read(&path).unwrap();
         // Restart with a short recording: no leftovers from the first run.
         rec.start().unwrap();
-        rec.write(&[0.25f32; 6]).unwrap();
+        rec.write(&[0.25f32; 6], 0).unwrap();
         rec.stop().unwrap();
         let second = std::fs::read(&path).unwrap();
         assert_eq!(&second[..4], b"fLaC");
@@ -244,7 +244,7 @@ mod tests {
         let enc = Box::new(OpusEncoder::new(fmt(), OpusSettings::default()).unwrap());
         let mut rec = RecorderOutput::with_encoder(path.to_string_lossy().into_owned(), fmt(), enc);
         rec.start().unwrap();
-        rec.write(&vec![0.1f32; 44100 * 2]).unwrap();
+        rec.write(&vec![0.1f32; 44100 * 2], 0).unwrap();
         rec.stop().unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..4], b"OggS");
@@ -264,7 +264,7 @@ mod tests {
         let enc = Box::new(WavEncoder::new(fmt()));
         let mut rec = RecorderOutput::with_encoder(path.to_string_lossy().into_owned(), fmt(), enc);
         rec.start().unwrap();
-        rec.write(&[0.0f32; 8]).unwrap();
+        rec.write(&[0.0f32; 8], 0).unwrap();
         rec.stop().unwrap();
         let bytes = std::fs::read(&path).unwrap();
         // Streaming sizes stay at 0xFFFFFFFF (not patched).

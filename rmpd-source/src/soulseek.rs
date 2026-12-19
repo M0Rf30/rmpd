@@ -31,7 +31,7 @@ use rmpd_core::song::Song;
 use rmpd_plugin::source::{MusicSource, SourceEntry, SourceError, SourceResult, SyncPolicy};
 use tokio::sync::Mutex;
 
-use crate::common::{dir_segments, enc, make_song, normalize_base_url};
+use crate::common::{dir_segments, folder_seg, make_song, normalize_base_url};
 
 /// Setting keys accepted in a `[[source]] type = "soulseek"` block.
 pub const SETTINGS: &[&str] = &["url", "api_key", "users", "search_secs"];
@@ -192,8 +192,8 @@ fn children(
     segments: &[String],
     listing: &SharedListing,
 ) -> Vec<SourceEntry> {
-    let dir = std::iter::once(enc(user))
-        .chain(segments.iter().map(|s| enc(s)))
+    let dir = std::iter::once(folder_seg(user))
+        .chain(segments.iter().map(|s| folder_seg(s)))
         .collect::<Vec<_>>()
         .join("/");
     let mut folders = BTreeSet::new();
@@ -222,7 +222,7 @@ fn children(
     files.dedup_by(|a, b| a.0 == b.0);
     folders
         .into_iter()
-        .map(|f| SourceEntry::Dir(format!("{source}/{dir}/{}", enc(f))))
+        .map(|f| SourceEntry::Dir(format!("{source}/{dir}/{}", folder_seg(f))))
         .chain(
             files
                 .into_iter()
@@ -303,7 +303,7 @@ impl MusicSource for SoulseekSource {
             return Ok(self
                 .users
                 .iter()
-                .map(|u| SourceEntry::Dir(format!("{}/{}", self.name, enc(u))))
+                .map(|u| SourceEntry::Dir(format!("{}/{}", self.name, folder_seg(u))))
                 .collect());
         };
         let listing = self.listing(user).await?;
@@ -316,7 +316,7 @@ impl MusicSource for SoulseekSource {
         for user in &self.users {
             let listing = self.listing(user).await?;
             for file in listing.files.iter().filter(|f| is_audio(&f.path)) {
-                songs.push(song_of(&self.name, user, &enc(user), file));
+                songs.push(song_of(&self.name, user, &folder_seg(user), file));
             }
         }
         Ok(songs)
@@ -364,7 +364,7 @@ impl MusicSource for SoulseekSource {
                 r.files
                     .iter()
                     .filter(|f| is_audio(&f.path))
-                    .map(|f| song_of(&self.name, &r.user, &enc(&r.user), f))
+                    .map(|f| song_of(&self.name, &r.user, &folder_seg(&r.user), f))
             })
             .collect())
     }
@@ -392,7 +392,7 @@ impl MusicSource for SoulseekSource {
             sample_rate: None,
             bit_depth: None,
         };
-        Ok(Some(song_of(&self.name, user, &enc(user), &file)))
+        Ok(Some(song_of(&self.name, user, &folder_seg(user), &file)))
     }
 
     fn sync_policy(&self) -> SyncPolicy {

@@ -265,19 +265,15 @@ impl MultiOutput {
                         }
                         match rx.recv() {
                             Ok(OutputMsg::Samples(generation, arc)) => {
-                                // Stale (pre-flush) audio must never reach
-                                // ANY backend, self-managed or not — a
-                                // self-managed backend's own write() re-tags
-                                // outgoing chunks with WHATEVER generation is
-                                // current AT WRITE TIME (it has no way to
-                                // know this chunk's original one), which
-                                // would otherwise "revive" a stale chunk
-                                // sitting in this worker's queue as if it
-                                // were fresh once forwarded after a flush —
-                                // silently leaking up to `depth` chunks of
-                                // pre-flush audio back in (this was
-                                // measurable as ~680ms of the seek latency:
-                                // exactly this channel's depth-16 backlog).
+                                // Stale (pre-flush) audio is dropped here, as
+                                // early as possible (this was measurable as
+                                // ~680ms of the seek latency: exactly this
+                                // channel's depth-16 backlog). A flush can
+                                // still land between this check and the
+                                // backend's write, so the chunk's own
+                                // generation travels into `write`: a
+                                // self-managed backend stamps it on the chunk
+                                // it queues, and its callback drops it if stale.
                                 if generation != worker_control.generation() {
                                     continue;
                                 }
@@ -310,7 +306,7 @@ impl MultiOutput {
                                 if !self_managed {
                                     vol.apply(&mut buf);
                                 }
-                                if let Err(e) = out.write(&buf) {
+                                if let Err(e) = out.write(&buf, generation) {
                                     // A persistent write failure (device
                                     // disconnected) must stop the worker so
                                     // the channel disconnects and `write`
@@ -600,7 +596,7 @@ mod tests {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
             Ok(())
         }
-        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             self.count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -630,7 +626,7 @@ mod tests {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
             Ok(())
         }
-        fn write(&mut self, samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             if let Some(gate) = self.gate.take() {
                 let _ = gate.recv();
             }
@@ -659,7 +655,7 @@ mod tests {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
             Ok(())
         }
-        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             std::thread::sleep(Duration::from_secs(3600));
             Ok(())
         }
@@ -687,7 +683,7 @@ mod tests {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
             Ok(())
         }
-        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             std::thread::sleep(self.delay);
             self.count.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -713,7 +709,7 @@ mod tests {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
             Ok(())
         }
-        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             Err(RmpdError::Player("device disconnected".into()))
         }
         fn stop(&mut self) -> rmpd_core::error::Result<()> {
@@ -845,7 +841,7 @@ mod tests {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
             Ok(())
         }
-        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             if let Some(gate) = self.gate.take() {
                 let _ = gate.recv();
             }
@@ -1037,7 +1033,7 @@ mod tests {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
             Ok(())
         }
-        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             std::thread::sleep(Duration::from_millis(50));
             Ok(())
         }
@@ -1102,7 +1098,7 @@ mod tests {
             }
             Ok(())
         }
-        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             self.count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1263,7 +1259,7 @@ mod tests {
         fn start(&mut self) -> rmpd_core::error::Result<()> {
             Err(RmpdError::Player("cannot open the device".into()))
         }
-        fn write(&mut self, _samples: &[f32]) -> rmpd_core::error::Result<()> {
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> rmpd_core::error::Result<()> {
             Ok(())
         }
         fn stop(&mut self) -> rmpd_core::error::Result<()> {

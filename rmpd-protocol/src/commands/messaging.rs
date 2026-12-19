@@ -21,14 +21,10 @@ fn notify_subscription_changed(state: &AppState) {
         .emit(rmpd_core::event::Event::SubscriptionChanged);
 }
 
-/// Derives a stable per-connection subscriber identity from the address of
-/// this connection's `ConnectionState`. Each connection owns exactly one
-/// `ConnectionState` for its whole lifetime (see `server.rs`), and all of
-/// its subscriptions are torn down via `unregister_subscriber` before the
-/// connection's state is dropped, so the address cannot collide with a
-/// still-live subscriber even if later reused by a new connection.
+/// The per-connection subscriber identity: the connection's unique id, which
+/// (unlike its address) is never reused by a later connection.
 pub(crate) fn subscriber_id(conn_state: &ConnectionState) -> rmpd_core::messaging::SubscriberId {
-    conn_state as *const ConnectionState as u64
+    conn_state.id
 }
 
 /// Subscribe to a message channel
@@ -162,7 +158,9 @@ pub async fn handle_sendmessage_command(state: &AppState, channel: &str, message
     if ok {
         state
             .event_bus
-            .emit(rmpd_core::event::Event::MessageReceived);
+            .emit(rmpd_core::event::Event::MessageReceived(
+                channel.to_string(),
+            ));
         ResponseBuilder::new().ok()
     } else {
         ResponseBuilder::error(

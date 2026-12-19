@@ -6,6 +6,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use rmpd_core::config::NetworkConfig;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::time::Duration;
+
+/// Bound on connecting to and talking with the daemon in `--kill`: a wedged
+/// or firewalled daemon must not hang the command forever.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Cargo features this binary was built with.
 fn enabled_features() -> Vec<&'static str> {
@@ -135,6 +140,8 @@ pub fn kill_running(net: &NetworkConfig) -> Result<()> {
         if let Some(path) = socket
             && let Ok(stream) = std::os::unix::net::UnixStream::connect(&path)
         {
+            stream.set_read_timeout(Some(KILL_TIMEOUT))?;
+            stream.set_write_timeout(Some(KILL_TIMEOUT))?;
             return send_kill(stream, password.as_deref());
         }
     }
@@ -148,9 +155,26 @@ pub fn kill_running(net: &NetworkConfig) -> Result<()> {
         h => h,
     };
     let addr = rmpd_protocol::server::resolve_bind_address(host, net.port);
-    let stream = std::net::TcpStream::connect(&addr)
+    let stream = connect_tcp(&addr)
         .with_context(|| format!("cannot connect to rmpd at {addr} (is it running?)"))?;
+    stream.set_read_timeout(Some(KILL_TIMEOUT))?;
+    stream.set_write_timeout(Some(KILL_TIMEOUT))?;
     send_kill(stream, password.as_deref())
+}
+
+/// Connect to the first resolved address that answers within [`KILL_TIMEOUT`].
+fn connect_tcp(addr: &str) -> std::io::Result<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last = None;
+    for a in addr.to_socket_addrs()? {
+        match std::net::TcpStream::connect_timeout(&a, KILL_TIMEOUT) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "address did not resolve")
+    }))
 }
 
 fn send_kill<S: Read + Write>(stream: S, password: Option<&str>) -> Result<()> {

@@ -5,6 +5,7 @@
 //! proxy), unwraps radio playlists, and streams audio with ICY de-interleaving.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmpd_core::config::StreamConfig;
@@ -63,6 +64,7 @@ fn build_client(cfg: &StreamConfig) -> io::Result<reqwest::blocking::Client> {
 fn open_http(uri: &str, ctx: &OpenContext, cfg: &StreamConfig) -> io::Result<OpenedInput> {
     let blacklisted =
         ctx.metadata_blacklisted || settings::is_metadata_blacklisted(&cfg.metadata_blacklist, uri);
+    ctx.check_stop()?;
     let client = build_client(cfg)?;
     let resp = client
         .get(uri)
@@ -71,6 +73,7 @@ fn open_http(uri: &str, ctx: &OpenContext, cfg: &StreamConfig) -> io::Result<Ope
         .map_err(to_io)?
         .error_for_status()
         .map_err(to_io)?;
+    ctx.check_stop()?;
 
     let content_type = resp
         .headers()
@@ -89,7 +92,7 @@ fn open_http(uri: &str, ctx: &OpenContext, cfg: &StreamConfig) -> io::Result<Ope
         let body = read_capped(resp, MAX_PLAYLIST_BYTES)?;
         if is_hls_playlist(&body) {
             tracing::debug!(url = %redact_url(uri), "opening HLS playlist");
-            return crate::hls::open_hls(client, &final_url, &body, cfg, uri);
+            return crate::hls::open_hls(client, &final_url, &body, cfg, uri, &ctx.stop);
         }
         let entries = parser.parse(uri, &body);
         tracing::debug!(
@@ -101,8 +104,9 @@ fn open_http(uri: &str, ctx: &OpenContext, cfg: &StreamConfig) -> io::Result<Ope
         let child = OpenContext {
             depth: ctx.depth + 1,
             metadata_blacklisted: blacklisted,
+            stop: Arc::clone(&ctx.stop),
         };
-        return try_entries(uri, &entries, |target| open_with(target, child));
+        return try_entries(uri, &entries, &ctx.stop, |target| open_with(target, &child));
     }
 
     let metaint = resp
@@ -121,7 +125,7 @@ fn open_http(uri: &str, ctx: &OpenContext, cfg: &StreamConfig) -> io::Result<Ope
     // response is dropped and the reader makes its own request. Everything else (radio) is a
     // live byte stream.
     if metaint.is_none() && is_ranged_file(&resp) {
-        let (source, _) = crate::range::open_seekable(uri, client, false)?;
+        let (source, _) = crate::range::open_seekable(uri, client, false, Arc::clone(&ctx.stop))?;
         let suffix_hint =
             url_suffix(uri).filter(|ext| rmpd_plugin::playlist::parser_for_suffix(ext).is_none());
         return Ok(OpenedInput {

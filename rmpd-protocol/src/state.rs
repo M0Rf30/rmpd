@@ -44,6 +44,9 @@ pub struct AppState {
     pub message_broker: MessageBroker,
     pub discovery: Option<Arc<DiscoveryService>>,
     pub mount_registry: Arc<MountRegistry>,
+    /// Serialises `mount` so its busy/already-mounted checks and the
+    /// registration form one atomic step.
+    pub mount_lock: Arc<tokio::sync::Mutex<()>>,
     pub partition_manager: Option<Arc<PartitionManager>>,
     pub shutdown_tx: Option<broadcast::Sender<()>>,
     pub disable_actual_mount: bool,
@@ -196,6 +199,7 @@ impl AppState {
             message_broker: MessageBroker::new(),
             discovery: None,
             mount_registry,
+            mount_lock: Arc::new(tokio::sync::Mutex::new(())),
             partition_manager: Some(partition_manager),
             shutdown_tx: None,
             disable_actual_mount: std::env::var("RMPD_DISABLE_ACTUAL_MOUNT")

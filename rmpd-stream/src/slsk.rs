@@ -9,6 +9,7 @@
 //! it is still being fetched from the peer, and plays that URL as a seekable input.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use orf_api::v1::{API_PREFIX, StreamInfo, StreamRequest};
@@ -33,7 +34,7 @@ impl InputPlugin for SlskInput {
         &["slsk"]
     }
 
-    fn open(&self, uri: &str, _ctx: &OpenContext) -> io::Result<OpenedInput> {
+    fn open(&self, uri: &str, ctx: &OpenContext) -> io::Result<OpenedInput> {
         let cfg = settings::current();
         let daemon = cfg.soulseek.as_ref().ok_or_else(|| {
             io::Error::new(
@@ -77,8 +78,12 @@ impl InputPlugin for SlskInput {
         let info: StreamInfo = serde_json::from_slice(&response.bytes().map_err(crate::to_io)?)
             .map_err(io::Error::other)?;
 
-        let (source, content_type) =
-            open_seekable(&format!("{base}{}", info.url), client, info.progressive)?;
+        let (source, content_type) = open_seekable(
+            &format!("{base}{}", info.url),
+            client,
+            info.progressive,
+            Arc::clone(&ctx.stop),
+        )?;
         Ok(OpenedInput {
             source,
             title: None,

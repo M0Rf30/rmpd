@@ -67,9 +67,12 @@ fn instance_name(template: &str, hostname: &str) -> String {
     template.replace("%h", hostname)
 }
 
-/// Normalise the raw hostname file contents (fall back to `rmpd`).
+/// The short host name (the label before the first `.`) of the kernel's
+/// hostname, falling back to `rmpd`. `/etc/hostname` is not authoritative
+/// (absent on some distros, may hold an FQDN), and a dotted name would
+/// produce a bogus `a.b.local.` mDNS host.
 fn clean_hostname(raw: &str) -> String {
-    let h = raw.trim();
+    let h = raw.trim().split('.').next().unwrap_or_default();
     if h.is_empty() {
         "rmpd".to_owned()
     } else {
@@ -86,8 +89,7 @@ impl Integration for MdnsIntegration {
     async fn run(self: Box<Self>, ctx: IntegrationContext) -> Result<(), PluginError> {
         let mut shutdown = ctx.shutdown;
 
-        let hostname =
-            clean_hostname(&std::fs::read_to_string("/etc/hostname").unwrap_or_default());
+        let hostname = clean_hostname(&gethostname::gethostname().to_string_lossy());
         let instance = instance_name(&self.template, &hostname);
         let host_name = format!("{hostname}.local.");
 
@@ -137,6 +139,7 @@ mod tests {
     fn hostname_fallback() {
         assert_eq!(clean_hostname("  \n"), "rmpd");
         assert_eq!(clean_hostname("host\n"), "host");
+        assert_eq!(clean_hostname("host.example.org"), "host");
     }
 
     #[test]

@@ -6,19 +6,47 @@
 //! [`open`] for any `scheme://` URI instead of hardcoding transports.
 
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use symphonia::core::io::MediaSource;
 
 use crate::TitleHandle;
 
 /// Per-call state threaded through recursive opens (playlist unwrapping).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct OpenContext {
     /// Playlist nesting depth of this open (0 = the URI the user asked for).
     pub depth: u32,
     /// Ignore ICY titles: the URI, or a playlist it was unwrapped from,
     /// matched `[stream].metadata_blacklist`.
     pub metadata_blacklisted: bool,
+    /// The playback thread's stop flag: raised when the user stops or skips while
+    /// the open is still connecting, so a slow server cannot hold up the command.
+    /// Seekable sources keep it for their whole lifetime.
+    pub stop: Arc<AtomicBool>,
+}
+
+impl OpenContext {
+    /// A fresh context (depth 0) that aborts once `stop` is raised.
+    #[must_use]
+    pub fn with_stop(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop,
+            ..Self::default()
+        }
+    }
+
+    /// `Interrupted` once the stop flag is raised; checked between the blocking steps of an open.
+    ///
+    /// # Errors
+    /// The stop flag is raised.
+    pub fn check_stop(&self) -> io::Result<()> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "open cancelled"));
+        }
+        Ok(())
+    }
 }
 
 /// An opened input, ready to hand to the decoder.
@@ -93,13 +121,13 @@ pub fn url_handlers() -> Vec<String> {
         .collect()
 }
 
-/// Open `uri` through the registry with a fresh context.
+/// Open `uri` through the registry with a fresh context that is never cancelled.
 ///
 /// # Errors
 /// `Unsupported` when no plugin handles the scheme; otherwise whatever the
 /// plugin reports.
 pub fn open(uri: &str) -> io::Result<OpenedInput> {
-    open_with(uri, OpenContext::default())
+    open_with(uri, &OpenContext::default())
 }
 
 /// Open `uri` through the registry with an explicit context (used for
@@ -107,7 +135,8 @@ pub fn open(uri: &str) -> io::Result<OpenedInput> {
 ///
 /// # Errors
 /// See [`open`].
-pub fn open_with(uri: &str, ctx: OpenContext) -> io::Result<OpenedInput> {
+pub fn open_with(uri: &str, ctx: &OpenContext) -> io::Result<OpenedInput> {
+    ctx.check_stop()?;
     let Some(plugin) = input_for_uri(uri) else {
         let scheme = uri_scheme(uri).unwrap_or_else(|| "(none)".to_owned());
         return Err(io::Error::new(
@@ -115,7 +144,7 @@ pub fn open_with(uri: &str, ctx: OpenContext) -> io::Result<OpenedInput> {
             format!("unsupported URI scheme `{scheme}`"),
         ));
     };
-    plugin.open(uri, &ctx)
+    plugin.open(uri, ctx)
 }
 
 #[cfg(test)]
@@ -160,6 +189,15 @@ mod tests {
         assert!(h.contains(&"http://".to_owned()));
         assert!(h.contains(&"https://".to_owned()));
         assert!(h.contains(&"slsk://".to_owned()));
+    }
+
+    #[test]
+    fn raised_stop_flag_aborts_open_before_connecting() {
+        let ctx = OpenContext::with_stop(Arc::new(AtomicBool::new(true)));
+        let err = open_with("http://127.0.0.1:9/x", &ctx)
+            .err()
+            .expect("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

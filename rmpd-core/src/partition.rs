@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
@@ -52,13 +51,6 @@ impl PartitionState {
     pub async fn get_outputs(&self) -> Vec<u32> {
         self.assigned_outputs.read().await.clone()
     }
-}
-
-/// Information about a partition for serialization
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PartitionInfo {
-    pub name: String,
-    pub output_ids: Vec<u32>,
 }
 
 /// Manager for multiple partitions
@@ -236,32 +228,6 @@ impl PartitionManager {
         to.assign_output(output_id).await;
 
         Ok(())
-    }
-
-    /// Get all partition info for serialization
-    pub async fn get_all_info(&self) -> Vec<PartitionInfo> {
-        let partitions = self.partitions.read().await;
-        let mut infos = Vec::new();
-
-        for (name, partition) in partitions.iter() {
-            infos.push(PartitionInfo {
-                name: name.clone(),
-                output_ids: partition.get_outputs().await,
-            });
-        }
-
-        infos
-    }
-
-    /// Load partitions from saved info
-    pub async fn load_partitions(&self, infos: Vec<PartitionInfo>) {
-        for info in infos {
-            if let Ok(partition) = self.create_partition(info.name).await {
-                for output_id in info.output_ids {
-                    partition.assign_output(output_id).await;
-                }
-            }
-        }
     }
 }
 

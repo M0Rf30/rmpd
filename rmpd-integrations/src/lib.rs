@@ -80,6 +80,24 @@ pub fn create_integration(cfg: &IntegrationConfig) -> Result<Box<dyn Integration
     (plugin.factory)(cfg)
 }
 
+/// An optional secret setting (`token`, `secret`). Absent is `None`; present
+/// but empty is a config error, because silently running without it would
+/// leave the endpoint unauthenticated / the payloads unsigned.
+#[cfg(any(feature = "http-api", feature = "webhook"))]
+pub(crate) fn optional_secret(
+    cfg: &IntegrationConfig,
+    plugin: &str,
+    key: &str,
+) -> Result<Option<String>, PluginError> {
+    let value = cfg.setting_str(key);
+    if value.is_none() && cfg.settings.contains_key(key) {
+        return Err(PluginError::Config(format!(
+            "{plugin}: `{key}` is set but empty; remove it or give it a value"
+        )));
+    }
+    Ok(value)
+}
+
 /// Build and spawn every enabled integration. Bad blocks are logged and
 /// skipped. Each integration gets its own event subscription, a clone of
 /// `player`, a per-instance directory under `state_dir`, and `shutdown`.

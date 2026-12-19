@@ -947,7 +947,7 @@ impl PlaybackEngine {
         // Shadow as mutable so per-song gain can be updated on in-thread advance.
         let mut gain_scale = gain_scale;
         // Open decoder (pass-through mode by default)
-        let mut decoder = crate::decoder::open(path)?;
+        let mut decoder = crate::decoder::open_cancellable(path, &stop_flag)?;
 
         // Overrides the cpal stream rate for DSD-to-PCM: drives the device at
         // its native rate and lets rmpd's own StreamResampler bridge the gap,
@@ -1345,18 +1345,21 @@ impl PlaybackEngine {
                             if next_ok { slot.take() } else { None }
                         };
                         let cf_next = cf_claimed.and_then(|ps| {
-                            crate::decoder::open(ps.resolved_path.as_std_path())
-                                .ok()
-                                .filter(|dec| {
-                                    !dec.is_dsd()
-                                        && dec.format().sample_rate == format.sample_rate
-                                        && dec.format().channels == format.channels
-                                })
-                                .map(|mut dec| {
-                                    // The incoming track may be a range of its file.
-                                    Self::seek_to_range_start(&mut dec, ps.range);
-                                    (dec, ps)
-                                })
+                            crate::decoder::open_cancellable(
+                                ps.resolved_path.as_std_path(),
+                                &stop_flag,
+                            )
+                            .ok()
+                            .filter(|dec| {
+                                !dec.is_dsd()
+                                    && dec.format().sample_rate == format.sample_rate
+                                    && dec.format().channels == format.channels
+                            })
+                            .map(|mut dec| {
+                                // The incoming track may be a range of its file.
+                                Self::seek_to_range_start(&mut dec, ps.range);
+                                (dec, ps)
+                            })
                         });
 
                         if let Some((mut next_dec, ps)) = cf_next {
@@ -1407,6 +1410,9 @@ impl PlaybackEngine {
                             // the transition).
                             let mut next_pos: u64 = 0;
                             let mut transitioned = false;
+                            // A seek abandons the blend: the claimed song goes back
+                            // into the look-ahead slot afterwards (see below).
+                            let mut abandoned_by_seek = false;
 
                             'cf: loop {
                                 if stop_flag.load(Ordering::Acquire) {
@@ -1446,9 +1452,7 @@ impl PlaybackEngine {
                                                 &event_bus,
                                                 reply,
                                             );
-                                            // next_dec is dropped here; next_song
-                                            // slot is already empty so the
-                                            // protocol must re-feed.
+                                            abandoned_by_seek = true;
                                             break 'cf;
                                         }
                                         Ok(PlaybackCommand::Wake) | Err(_) => {}
@@ -1482,8 +1486,7 @@ impl PlaybackEngine {
                                         &event_bus,
                                         reply,
                                     );
-                                    // next_dec is dropped here; next_song slot is
-                                    // already empty so the protocol must re-feed.
+                                    abandoned_by_seek = true;
                                     break 'cf;
                                 }
 
@@ -1636,10 +1639,23 @@ impl PlaybackEngine {
                                 // Break inner loop; 'song iterates with new decoder.
                                 break 'buf;
                             }
-                            // Crossfade was abandoned (seek or next-eof).
-                            // Continue the inner loop with the current decoder;
-                            // next_song is already empty so subsequent iterations
-                            // find nothing and fall through to normal decode.
+                            // Crossfade was abandoned (seek or next-eof); `next_dec`
+                            // is dropped. After a seek the claimed song is handed
+                            // back, so the blend (or the gapless advance) still
+                            // happens once playback reaches the end again: the
+                            // protocol fed the slot once and would not refill it. A
+                            // song that ended inside the window (`next-eof`) is not
+                            // restored: it would only abandon the blend again.
+                            if abandoned_by_seek {
+                                let mut slot = next_song.lock();
+                                if slot.is_none() {
+                                    *slot = Some(rmpd_core::playback::PlaybackSong {
+                                        song: Arc::clone(&ps.song),
+                                        resolved_path: ps.resolved_path.clone(),
+                                        range: ps.range,
+                                    });
+                                }
+                            }
                             continue 'buf;
                         }
                         // cf_next was None (no valid next available yet) → fall through
@@ -1647,7 +1663,25 @@ impl PlaybackEngine {
                 }
 
                 // ── Normal decode ─────────────────────────────────────────────
-                let samples_read = decoder.read(&mut buffer)?;
+                let format_gen = decoder.format_generation();
+                let mut samples_read = decoder.read(&mut buffer)?;
+                if decoder.format_generation() != format_gen {
+                    // The stream switched sample rate / channel count (a chained
+                    // Ogg link, a radio stream changing encoder). The outputs, the
+                    // resampler and every rate-derived counter above are fixed to
+                    // the format the song opened with, and this chunk is already in
+                    // the new one: playing it would be wrong-speed or channel-swapped
+                    // noise. End the song cleanly; the next song opens its own output.
+                    let now = decoder.format();
+                    warn!(
+                        "stream format changed mid-song ({} Hz/{} ch -> {} Hz/{} ch); \
+                         ending the song",
+                        format.sample_rate, format.channels, now.sample_rate, now.channels
+                    );
+                    samples_read = 0;
+                } else if samples_read == 0 && decoder.truncated() {
+                    warn!("song ended early: the source was cut off before its end");
+                }
 
                 if samples_read == 0 {
                     debug!(
@@ -1662,7 +1696,7 @@ impl PlaybackEngine {
                     // pre-fed a format-compatible next song does the gapless path
                     // activate.
                     let gapless_next = next_song.lock().take().and_then(|ps| {
-                        crate::decoder::open(ps.resolved_path.as_std_path())
+                        crate::decoder::open_cancellable(ps.resolved_path.as_std_path(), &stop_flag)
                             .ok()
                             .filter(|dec| {
                                 !dec.is_dsd()
@@ -1757,7 +1791,6 @@ impl PlaybackEngine {
 
                 // Range cutoff (CUE virtual track / rangeid): truncate the final
                 // chunk at the end boundary, then finish the song below.
-                let mut samples_read = samples_read;
                 let mut reached_range_end = false;
                 if let Some(limit) = range_limit_samples
                     && total_samples_played + samples_read as u64 >= limit
@@ -2311,6 +2344,10 @@ impl PlaybackEngine {
                 dsd_paused = false;
             }
 
+            // Flush generation this chunk belongs to, sampled before it is read: a
+            // flush while it is in flight makes it stale instead of restamped.
+            let chunk_gen = control.generation();
+
             // Read raw DSD data
             let bytes_read = decoder.read_dsd_raw(&mut dsd_buffer)?;
 
@@ -2360,7 +2397,7 @@ impl PlaybackEngine {
 
             // Write DoP samples (i32 to preserve marker precision)
             output
-                .write(&dop_i32_buffer)
+                .write(&dop_i32_buffer, chunk_gen)
                 .map_err(PlaybackFailure::Output)?;
             last_chunk_frames = dop_i32_buffer.len() as u64 / u64::from(channels).max(1);
             frames_written += last_chunk_frames;

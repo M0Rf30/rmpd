@@ -48,7 +48,12 @@ pub trait AudioOutput: Send {
     fn start(&mut self) -> Result<()>;
 
     /// Write interleaved f32 PCM samples (range −1.0 … +1.0).
-    fn write(&mut self, samples: &[f32]) -> Result<()>;
+    ///
+    /// `generation` is the flush generation the chunk was decoded under. A backend that queues
+    /// audio for a real-time callback must stamp the chunk with it, not with the current
+    /// generation: a flush landing between the caller's staleness check and this call would
+    /// otherwise revive pre-flush audio.
+    fn write(&mut self, samples: &[f32], generation: u64) -> Result<()>;
 
     /// Stop playback and close the underlying resource.
     fn stop(&mut self) -> Result<()>;
