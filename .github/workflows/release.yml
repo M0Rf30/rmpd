@@ -48,7 +48,13 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          features=()
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            features=(--features pipewire)
+          fi
+          cargo build --release --target ${{ matrix.target }} "${features[@]}"
 
       - name: Package binary
         shell: bash
