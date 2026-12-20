@@ -16,8 +16,8 @@ ignored = ["thiserror"]
 [features]
 asio = ["cpal/asio"]
 jack = ["cpal/jack"]
-# Enable the native PipeWire audio backend. Requires bindgen at build time
-# (slow): the pipewire-sys crate generates libpipewire/libspa bindings via clang.
+# Enable the native PipeWire audio backend. Requires libclang at build time:
+# the pipewire-sys crate generates libpipewire/libspa bindings via bindgen.
 pipewire = ["dep:pipewire"]
 # Hardware (ALSA simple-mixer) volume for `mixer_type = "hardware"` outputs.
 # Linux only; reuses the `alsa` crate cpal already links (needs libasound).
