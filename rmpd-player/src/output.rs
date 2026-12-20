@@ -391,20 +391,15 @@ impl CpalOutput {
     }
 
     pub fn pause(&mut self) -> Result<()> {
-        // Best-effort hardware-level pause; correctness never depends on
-        // this succeeding (PipeWire's ALSA emulation often ignores it) — the
-        // audible pause is `control.paused`, read by the real-time callback.
-        if let Some(stream) = &self.stream {
-            let _ = stream.pause();
-        }
+        // The stream keeps running: the real-time callback plays silence
+        // while `control.paused` is set. No hardware pause (`stream.pause()`):
+        // on PipeWire's ALSA plugin the stream never runs again after
+        // `start()`, stalling playback on resume (issue #52).
         self.pause_state.set_paused(true);
         Ok(())
     }
 
     pub fn resume(&mut self) -> Result<()> {
-        if let Some(stream) = &self.stream {
-            let _ = stream.start();
-        }
         self.pause_state.set_paused(false);
         Ok(())
     }

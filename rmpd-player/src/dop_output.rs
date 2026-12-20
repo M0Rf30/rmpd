@@ -274,19 +274,13 @@ impl DopOutput {
     }
 
     pub fn pause(&mut self) -> Result<()> {
-        // Best-effort hardware-level pause; the audible pause is
-        // `control.paused`, read by the real-time callback.
-        if let Some(stream) = &self.stream {
-            let _ = stream.pause();
-        }
+        // No hardware pause: the callback plays silence while
+        // `control.paused` is set (see `CpalOutput::pause`, issue #52).
         self.is_paused = true;
         Ok(())
     }
 
     pub fn resume(&mut self) -> Result<()> {
-        if let Some(stream) = &self.stream {
-            let _ = stream.start();
-        }
         self.is_paused = false;
         Ok(())
     }
