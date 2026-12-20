@@ -27,8 +27,8 @@ Runs on push to `main`, on pull requests, and via `workflow_dispatch`.
 
 2. **Test Suite** - Comprehensive testing
    - Matrix: Ubuntu + macOS × stable + nightly Rust
-   - `cargo test --workspace --all-features -- --test-threads=1`
-   - `cargo test --workspace --doc --all-features`
+   - `cargo nextest run --workspace --all-features --profile ci` (parallel, one process per test)
+   - `cargo test --workspace --doc --all-features` (nextest does not run doctests)
 
 3. **Compatibility Tests** - Regression suites that guard cross-cutting behavior
    - State persistence: `cargo test --package rmpd-protocol --lib statefile` plus the
