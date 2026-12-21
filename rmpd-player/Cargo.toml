@@ -18,7 +18,8 @@ asio = ["cpal/asio"]
 jack = ["cpal/jack"]
 # Enable the native PipeWire audio backend. Requires libclang at build time:
 # the pipewire-sys crate generates libpipewire/libspa bindings via bindgen.
-pipewire = ["dep:pipewire"]
+# `pipewire/v0_3_33` (for `node.rate`) needs libpipewire >= 0.3.33.
+pipewire = ["dep:pipewire", "pipewire/v0_3_33"]
 # Hardware (ALSA simple-mixer) volume for `mixer_type = "hardware"` outputs.
 # Linux only; reuses the `alsa` crate cpal already links (needs libasound).
 alsa-mixer = ["dep:alsa"]

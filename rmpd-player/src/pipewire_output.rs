@@ -47,6 +47,11 @@ use std::thread::JoinHandle;
 /// Bytes per interleaved F32LE sample.
 const SIZE_F32: usize = std::mem::size_of::<f32>();
 
+/// `node.rate` value asking PipeWire to run the graph at `sample_rate`.
+fn node_rate(sample_rate: u32) -> String {
+    format!("1/{sample_rate}")
+}
+
 /// A native PipeWire playback client.
 ///
 /// Construct with [`PipeWireOutput::new`]; the stream is created lazily by
@@ -125,6 +130,7 @@ impl PipeWireOutput {
             std::sync::mpsc::channel::<std::result::Result<(), String>>();
 
         let node_name = self.node_name.clone();
+        let node_rate = node_rate(sample_rate);
 
         let handle = std::thread::Builder::new()
             .name("rmpd-pipewire".to_owned())
@@ -163,6 +169,7 @@ impl PipeWireOutput {
                             *pw::keys::MEDIA_CATEGORY => "Playback",
                             *pw::keys::MEDIA_ROLE => "Music",
                             *pw::keys::NODE_NAME => node_name.as_str(),
+                            *pw::keys::NODE_RATE => node_rate.as_str(),
                         },
                     ),
                     "create pipewire stream"
@@ -392,6 +399,13 @@ impl AudioOutput for PipeWireOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_rate_uses_the_source_sample_rate() {
+        assert_eq!(node_rate(44_100), "1/44100");
+        assert_eq!(node_rate(96_000), "1/96000");
+        assert_eq!(node_rate(705_600), "1/705600");
+    }
 
     #[test]
     #[ignore = "requires a running PipeWire server"]
