@@ -46,7 +46,7 @@ symphonia = { git = "https://github.com/M0Rf30/Symphonia", branch = "rmpd-next",
 symphonia-codec-opus = { git = "https://github.com/M0Rf30/Symphonia", branch = "rmpd-next", features = ["encoder", "ogg"] }
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "7e5f262ac0fd531dd0dadc6fcd53a92d155e0ed7", default-features = false }
 # Shared playback core (decoder, DoP, conversion, crossfade, DSP, resampler)
-playcore = { git = "https://github.com/M0Rf30/playcore", tag = "v0.3.1" }
+playcore = { git = "https://github.com/M0Rf30/playcore", tag = "v0.3.2" }
 # The orfd API types (Soulseek streams).
 orf-api = "0.6"
 
