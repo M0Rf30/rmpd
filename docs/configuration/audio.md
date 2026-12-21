@@ -10,7 +10,7 @@ configured, rmpd plays on the system default device, as with
 | `type` | Plays through |
 |---|---|
 | `default`, `cpal`, `alsa` | the platform audio API: ALSA on Linux, CoreAudio on macOS, WASAPI on Windows. On Linux this is the ALSA PCM set by `device` (or `[audio].device`), else ALSA's `default` |
-| `pipewire` | a native PipeWire stream; needs a build with `--features pipewire`, otherwise it plays like `default` |
+| `pipewire` | a native PipeWire stream; needs a build with `--features pipewire` (the Linux release binaries have it, so they need libpipewire-0.3 installed), otherwise it plays like `default` |
 | `jack`, `asio` | JACK / ASIO, in builds with those features |
 | `httpd`, `shout`, `recorder`, `fifo`, `pipe`, `null` | network, file and pipe outputs (see [multi-room](../integrations/multi-room.md)) |
 
