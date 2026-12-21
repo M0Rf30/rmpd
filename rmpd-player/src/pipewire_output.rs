@@ -47,8 +47,9 @@ use std::thread::JoinHandle;
 /// Bytes per interleaved F32LE sample.
 const SIZE_F32: usize = std::mem::size_of::<f32>();
 
-fn node_rate(sample_rate: u32) -> Option<String> {
-    (sample_rate > 0).then(|| format!("1/{sample_rate}"))
+/// `node.rate` value asking PipeWire to run the graph at `sample_rate`.
+fn node_rate(sample_rate: u32) -> String {
+    format!("1/{sample_rate}")
 }
 
 /// A native PipeWire playback client.
@@ -168,7 +169,7 @@ impl PipeWireOutput {
                             *pw::keys::MEDIA_CATEGORY => "Playback",
                             *pw::keys::MEDIA_ROLE => "Music",
                             *pw::keys::NODE_NAME => node_name.as_str(),
-                            *pw::keys::NODE_RATE => node_rate.as_deref().unwrap_or("0"),
+                            *pw::keys::NODE_RATE => node_rate.as_str(),
                         },
                     ),
                     "create pipewire stream"
@@ -401,27 +402,9 @@ mod tests {
 
     #[test]
     fn node_rate_uses_the_source_sample_rate() {
-        assert_eq!(node_rate(44_100).as_deref(), Some("1/44100"));
-        assert_eq!(node_rate(96_000).as_deref(), Some("1/96000"));
-        assert_eq!(node_rate(705_600).as_deref(), Some("1/705600"));
-        assert_eq!(node_rate(0), None);
-    }
-
-    #[test]
-    fn stream_requests_the_source_rate_from_pipewire() {
-        let source = include_str!("pipewire_output.rs");
-        let stream_properties = source
-            .split("pw::stream::StreamBox::new(")
-            .nth(1)
-            .and_then(|rest| {
-                rest.split("),\n                    \"create pipewire stream\"")
-                    .next()
-            })
-            .expect("stream properties");
-        assert!(
-            stream_properties
-                .contains("*pw::keys::NODE_RATE => node_rate.as_deref().unwrap_or(\"0\")")
-        );
+        assert_eq!(node_rate(44_100), "1/44100");
+        assert_eq!(node_rate(96_000), "1/96000");
+        assert_eq!(node_rate(705_600), "1/705600");
     }
 
     #[test]

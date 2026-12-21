@@ -10,7 +10,7 @@ configured, rmpd plays on the system default device, as with
 | `type` | Plays through |
 |---|---|
 | `default`, `cpal`, `alsa` | the platform audio API: ALSA on Linux, CoreAudio on macOS, WASAPI on Windows. On Linux this is the ALSA PCM set by `device` (or `[audio].device`), else ALSA's `default` |
-| `pipewire` | a native PipeWire stream; needs a build with `--features pipewire` (the Linux release binaries have it, so they need libpipewire-0.3 installed), otherwise it plays like `default` |
+| `pipewire` | a native PipeWire stream; needs a build with `--features pipewire` (the Linux release binaries have it, so they need libpipewire 0.3.33 or later installed), otherwise it plays like `default` |
 | `jack`, `asio` | JACK / ASIO, in builds with those features |
 | `httpd`, `shout`, `recorder`, `fifo`, `pipe`, `null` | network, file and pipe outputs (see [multi-room](../integrations/multi-room.md)) |
 
@@ -31,6 +31,20 @@ sound server through an ALSA plugin, like any other ALSA program:
 name = "PipeWire"
 type = "alsa"
 device = "pipewire"   # or "pulse"
+```
+
+The native `type = "pipewire"` output asks PipeWire to run at the song's
+sample rate (`node.rate`). This is only a request: PipeWire switches the
+device clock only when the rate is listed in `default.clock.allowed-rates`
+and no other stream is using the device; otherwise it resamples to the
+current graph rate. The default is `allowed-rates = [ 48000 ]`, so for
+bit-perfect playback list the rates your DAC supports, e.g. in
+`~/.config/pipewire/pipewire.conf.d/rates.conf`:
+
+```
+context.properties = {
+    default.clock.allowed-rates = [ 44100 48000 88200 96000 176400 192000 ]
+}
 ```
 
 `aplay -L` lists the ALSA device names. Starting rmpd with
