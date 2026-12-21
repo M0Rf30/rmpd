@@ -7,9 +7,19 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# A new push to a PR supersedes the run in flight; main keeps every run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # File:line backtraces without full debuginfo: faster compiles and links,
+  # smaller caches.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
 
 jobs:
   check:
@@ -21,7 +31,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev libjack-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev libjack-dev
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -32,6 +42,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -47,6 +58,7 @@ jobs:
   test:
     name: Test Suite
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         rust: [stable, nightly]
@@ -58,26 +70,46 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev libjack-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev libjack-dev
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install jack berkeley-db@5
 
+      # Nightly is pinned to the Sunday before today: a daily-changing rustc
+      # invalidates the whole dependency cache, a weekly one hits it all week.
+      - name: Resolve toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          if [[ "${{ matrix.rust }}" == nightly ]]; then
+            echo "name=nightly-$(python3 -c 'import datetime as d; t = d.date.today(); print(t - d.timedelta(days=t.weekday() + 1))')" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${{ matrix.rust }}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ matrix.rust }}
+          toolchain: ${{ steps.toolchain.outputs.name }}
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
           key: ${{ matrix.rust }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      # nextest runs every test in its own process, in parallel.
       - name: Run tests
-        run: cargo test --workspace --all-features -- --test-threads=1
+        run: cargo nextest run --workspace --all-features --profile ci
 
+      # nextest does not run doctests.
       - name: Run doc tests
         run: cargo test --workspace --doc --all-features
 
@@ -90,28 +122,30 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Run state persistence tests
-        run: |
-          cargo test --package rmpd-protocol --lib statefile
-          cargo test --package rmpd-protocol --test statefile_integration
-          cargo test --package rmpd-protocol --test state_resume_behavior
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
 
-      - name: Run database compatibility tests
-        run: cargo test --package rmpd-library --test compatibility_suite
-
-      - name: Run decoder validation tests
-        run: |
-          cargo test --package rmpd-player --test decoder_tests
-          cargo test --package rmpd-player --test edge_cases
-          cargo test --package rmpd-player --test format_specific_tests
+      # The default-feature build of the regression suites, in one build and run.
+      - name: Run state persistence, database and decoder compatibility tests
+        run: >-
+          cargo nextest run --profile ci
+          -p rmpd-protocol -p rmpd-library -p rmpd-player
+          -E '(package(rmpd-protocol) & kind(lib) & test(statefile))
+          | (package(rmpd-protocol) & (binary(statefile_integration) | binary(state_resume_behavior)))
+          | (package(rmpd-library) & binary(compatibility_suite))
+          | (package(rmpd-player) & (binary(decoder_tests) | binary(edge_cases) | binary(format_specific_tests)))'
 
       - name: Test summary
         if: always()
@@ -139,21 +173,25 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev libjack-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev libjack-dev
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install cargo-llvm-cov
+      - name: Install cargo-llvm-cov and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov,cargo-nextest
 
       - name: Generate code coverage
-        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
+        run: cargo llvm-cov nextest --workspace --all-features --profile ci --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
@@ -169,12 +207,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
-
+      # cargo-machete only reads manifests and sources: no toolchain or cache needed.
       - name: Install cargo-machete
         uses: taiki-e/install-action@v2
         with:
@@ -206,7 +239,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -217,9 +250,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Same features as the Release workflow.
       - name: Build release
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          features=()
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            features=(--features pipewire)
+          fi
+          cargo build --release --target ${{ matrix.target }} "${features[@]}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

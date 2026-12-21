@@ -1,0 +1,7 @@
+[profile.ci]
+# Report every failure in one run instead of stopping at the first.
+fail-fast = false
+# Print failures as they happen and again in the final summary.
+failure-output = "immediate-final"
+# Flag hung tests instead of waiting for the job timeout.
+slow-timeout = { period = "60s", terminate-after = 5 }

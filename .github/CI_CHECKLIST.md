@@ -85,7 +85,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Run tests (matches the Test Suite job)
-cargo test --workspace --all-features -- --test-threads=1
+cargo nextest run --workspace --all-features --profile ci
+cargo test --workspace --doc --all-features
 
 # Check docs (matches the Check job, RUSTDOCFLAGS="-D warnings")
 cargo doc --workspace --no-deps --all-features
