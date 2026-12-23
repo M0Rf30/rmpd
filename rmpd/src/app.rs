@@ -404,31 +404,38 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
     };
 
     // Start the filesystem watcher so the database stays in sync with on-disk
-    // changes. Kept alive (`_watcher`) for the lifetime of the server; dropping
-    // it would stop watching.
-    let _watcher =
-        if config.database.filesystem_watch && music_dir_exists && state.live_library.is_none() {
-            match start_filesystem_watch(
-                &state,
-                &db_path,
-                &music_dir,
-                config.database.auto_update_depth,
-                (
-                    config.general.follow_inside_symlinks,
-                    config.general.follow_outside_symlinks,
-                ),
-            )
-            .await
-            {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    warn!("filesystem watch disabled: {}", e);
-                    None
+    // changes. Its setup visits every music directory, so it runs beside the
+    // server: neither startup nor shutdown waits for it. The task owns the
+    // watcher (dropping it stops watching) until shutdown.
+    if config.database.filesystem_watch && music_dir_exists && state.live_library.is_none() {
+        let watch_state = state.clone();
+        let auto_update_depth = config.database.auto_update_depth;
+        let symlink_policy = (
+            config.general.follow_inside_symlinks,
+            config.general.follow_outside_symlinks,
+        );
+        let mut watch_shutdown_rx = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let watch = async {
+                match start_filesystem_watch(
+                    &watch_state,
+                    &db_path,
+                    &music_dir,
+                    auto_update_depth,
+                    symlink_policy,
+                )
+                .await
+                {
+                    Ok(_watcher) => std::future::pending::<()>().await,
+                    Err(e) => warn!("filesystem watch disabled: {}", e),
                 }
+            };
+            tokio::select! {
+                () = watch => {}
+                _ = watch_shutdown_rx.recv() => {}
             }
-        } else {
-            None
-        };
+        });
+    }
 
     // Track volume moved outside rmpd (hardware mixers) for `idle mixer`.
     state.spawn_mixer_watch();

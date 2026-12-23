@@ -99,7 +99,11 @@ impl FilesystemWatcher {
         self.policy.max_depth = depth;
     }
 
-    /// Start watching the music directory
+    /// Start watching the music directory.
+    ///
+    /// Registering the watches visits every directory below it, which takes
+    /// minutes on a slow network mount, so that part runs on a blocking
+    /// thread. Dropping the returned future abandons the setup.
     pub async fn start(&mut self) -> Result<()> {
         info!("starting filesystem watcher for {:?}", self.music_dir);
 
@@ -109,27 +113,30 @@ impl FilesystemWatcher {
         let music_dir = self.music_dir.clone();
         let policy = self.policy;
 
-        // Create debouncer
-        let debouncer = new_debouncer(
-            DEBOUNCE_DURATION,
-            None,
-            move |result: DebounceEventResult| {
-                // This callback runs on notify's own dedicated thread, which has
-                // no Tokio runtime — so we must NOT `tokio::spawn` here (that
-                // panics with "no reactor running"). `blocking_send` bridges the
-                // event into the async handler task below.
-                if let Err(e) = tx.blocking_send(result) {
-                    error!("failed to send watch event: {}", e);
-                }
-            },
-        )
-        .map_err(|e| RmpdError::Library(format!("Failed to create watcher: {e}")))?;
+        let watch_root = self.music_dir.clone();
+        let watcher = tokio::task::spawn_blocking(move || {
+            let mut watcher = new_debouncer(
+                DEBOUNCE_DURATION,
+                None,
+                move |result: DebounceEventResult| {
+                    // This callback runs on notify's own dedicated thread, which has
+                    // no Tokio runtime — so we must NOT `tokio::spawn` here (that
+                    // panics with "no reactor running"). `blocking_send` bridges the
+                    // event into the async handler task below.
+                    if let Err(e) = tx.blocking_send(result) {
+                        error!("failed to send watch event: {}", e);
+                    }
+                },
+            )
+            .map_err(|e| RmpdError::Library(format!("Failed to create watcher: {e}")))?;
 
-        // Watch the music directory recursively
-        let mut watcher = debouncer;
-        watcher
-            .watch(&self.music_dir, RecursiveMode::Recursive)
-            .map_err(|e| RmpdError::Library(format!("Failed to watch directory: {e}")))?;
+            watcher
+                .watch(&watch_root, RecursiveMode::Recursive)
+                .map_err(|e| RmpdError::Library(format!("Failed to watch directory: {e}")))?;
+            Ok::<_, RmpdError>(watcher)
+        })
+        .await
+        .map_err(|e| RmpdError::Library(format!("Watcher setup task failed: {e}")))??;
 
         self.debouncer = Some(watcher);
 

@@ -12,6 +12,12 @@ mod cli;
 mod logfile;
 mod systemd;
 
+/// How long exit waits for blocking tasks still running after the server
+/// stopped. Enough for a database or playlist write to finish; a library scan
+/// is cut short (its transactions roll back and the next scan catches up)
+/// rather than holding the process past the supervisor's stop timeout.
+const BLOCKING_TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Daemonize the process using double-fork + setsid.
 #[cfg(unix)]
 #[allow(clippy::disallowed_methods)] // process::exit is required by the double-fork daemonize pattern
@@ -464,6 +470,7 @@ fn main() -> Result<()> {
             })?;
 
         media_controls_macos::run_blocking(state_rx, exit_rx, runtime.handle().clone());
+        runtime.shutdown_timeout(BLOCKING_TASK_GRACE);
         return Ok(());
     }
 
@@ -473,6 +480,7 @@ fn main() -> Result<()> {
         tcp: prebound_tcp,
         log: reopenable_log,
     };
-    runtime.block_on(app::run(full_address, config, launch))?;
-    Ok(())
+    let result = runtime.block_on(app::run(full_address, config, launch));
+    runtime.shutdown_timeout(BLOCKING_TASK_GRACE);
+    Ok(result?)
 }
