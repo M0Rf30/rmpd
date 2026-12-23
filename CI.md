@@ -26,7 +26,8 @@ Runs on push to `main`, on pull requests, and via `workflow_dispatch`.
    - `cargo doc --workspace --no-deps --all-features` (with `RUSTDOCFLAGS: -D warnings`)
 
 2. **Test Suite** - Comprehensive testing
-   - Matrix: Ubuntu + macOS × stable + nightly Rust
+   - Matrix: Ubuntu × stable + nightly Rust (macOS is disabled: GitHub's Apple silicon runners
+     are often unavailable, which failed CI and blocked releases)
    - `cargo nextest run --workspace --all-features --profile ci` (parallel, one process per test)
    - `cargo test --workspace --doc --all-features` (nextest does not run doctests)
 
@@ -45,8 +46,8 @@ Runs on push to `main`, on pull requests, and via `workflow_dispatch`.
    - Uses `cargo-machete` to find unused dependencies
 
 6. **Build** - Multi-platform release builds
-   - Targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`
-     (3 targets - no x86_64 macOS build)
+   - Targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
+     (`aarch64-apple-darwin` is disabled, as above)
    - ARM64 Linux is cross-compiled from an Ubuntu runner
    - Artifacts uploaded per target
 
@@ -265,7 +266,7 @@ Install required system dependencies (matches what the CI jobs install):
 sudo apt-get install libasound2-dev pkg-config libpipewire-0.3-dev libspa-0.2-dev libjack-dev
 ```
 
-**macOS** (only needed by the `test` job's matrix leg):
+**macOS** (not built in CI at the moment):
 ```bash
 brew install jack berkeley-db@5
 ```

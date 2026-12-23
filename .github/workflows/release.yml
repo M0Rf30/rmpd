@@ -19,14 +19,17 @@ jobs:
         target:
           - x86_64-unknown-linux-gnu
           - aarch64-unknown-linux-gnu
-          - aarch64-apple-darwin
+          # macos-latest (Apple silicon) is disabled: GitHub often has no free runner and cancels the job,
+          # which blocks the release. To enable it again, uncomment it here, in `include` and in the
+          # Downloads table below.
+          # - aarch64-apple-darwin
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-latest
+          # - target: aarch64-apple-darwin
+          #   os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -106,6 +109,8 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           fi
 
+      # macOS row, disabled with its build:
+      # | macOS | aarch64 | `rmpd-<tag>-aarch64-apple-darwin.tar.gz` |
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -121,6 +126,5 @@ jobs:
             |----------|-------------|------|
             | Linux | x86_64 | `rmpd-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz` |
             | Linux | aarch64 | `rmpd-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz` |
-            | macOS | aarch64 | `rmpd-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz` |
           files: artifacts/*.tar.gz
           generate_release_notes: false
