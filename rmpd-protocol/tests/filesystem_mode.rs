@@ -11,7 +11,7 @@ use rmpd_protocol::AppState;
 use rmpd_protocol::commands::database::{
     handle_listall_command, handle_lsinfo_command, handle_update_command,
 };
-use rmpd_protocol::commands::playlists::handle_load_command;
+use rmpd_protocol::commands::playlists::{handle_load_command, handle_playlistadd_command};
 use rmpd_protocol::commands::queue::{handle_add_command, handle_addid_command};
 use tempfile::TempDir;
 
@@ -168,6 +168,32 @@ async fn load_reads_local_playlist_entries_from_disk() {
     assert_eq!(
         queued(&state).await,
         [("Share/Sub/c.flac".to_owned(), Some("Test Song".to_owned()))]
+    );
+}
+
+#[tokio::test]
+async fn playlistadd_writes_extinf() {
+    let tmp = TempDir::new().unwrap();
+    let state = filesystem_state(&tmp);
+    let broken = tmp.path().join("music/Share/broken.flac");
+    std::fs::write(broken, b"not a flac").unwrap();
+    let resp = handle_playlistadd_command(&state, "new", "Share", None).await;
+    assert_eq!(resp, "OK\n");
+
+    let written = std::fs::read_to_string(tmp.path().join("playlists/new.m3u")).unwrap();
+    let extinf = "#EXTINF:1,Test Artist - Test Song";
+    assert_eq!(
+        written.lines().collect::<Vec<_>>(),
+        [
+            "#EXTM3U",
+            extinf,
+            "Share/a.flac",
+            extinf,
+            "Share/b.flac",
+            "Share/broken.flac",
+            extinf,
+            "Share/Sub/c.flac",
+        ]
     );
 }
 
