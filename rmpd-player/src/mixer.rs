@@ -9,14 +9,16 @@
 //! |-------------------|------------|---------------------------------------------------|
 //! | `software` (default) | `software` | gain applied by rmpd's own gain stage          |
 //! | `hardware`        | `alsa`     | the output's native mixer (ALSA `Selem` volume)   |
+//! | `hardware`        | `pipewire` | the volume of PipeWire's default sink             |
 //! | `none` / `null`   | `none`     | no volume control (`setvol` fails like MPD)       |
 //!
 //! `hardware` maps to the output's native mixer: ALSA for `cpal`/`default`/
 //! `alsa` outputs on Linux, compiled in with the `alsa-mixer` feature (which
-//! reuses the `alsa` crate cpal already links). Any other combination is a
-//! configuration warning and falls back to the software mixer.
+//! reuses the `alsa` crate cpal already links), and PipeWire's default sink for
+//! `pipewire` outputs, compiled in with the `pipewire` feature. Any other
+//! combination is a configuration warning and falls back to the software mixer.
 //!
-//! Additional keys accepted next to `mixer_type` (see [`OUTPUT_MIXER_SETTINGS`]):
+//! Additional keys of the ALSA mixer (see [`OUTPUT_MIXER_SETTINGS`]):
 //! `mixer_device` (default `default`, or the card of the output's `hw:` device),
 //! `mixer_control` (default: `PCM`, then `Master`), `mixer_index` (default 0)
 //! and `mixer_range_db` (default unset). Unset, the volume is spread linearly
@@ -128,6 +130,11 @@ fn alsa_factory(p: &MixerParams) -> Result<Box<dyn Mixer>, MixerError> {
     )?))
 }
 
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+fn pipewire_factory(_p: &MixerParams) -> Result<Box<dyn Mixer>, MixerError> {
+    Ok(Box::new(crate::pipewire_mixer::PipeWireMixer::default()))
+}
+
 /// Compile-time mixer registry, selected by name.
 pub static MIXER_PLUGINS: &[MixerPlugin] = &[
     MixerPlugin {
@@ -151,6 +158,12 @@ pub static MIXER_PLUGINS: &[MixerPlugin] = &[
         ],
         factory: alsa_factory,
     },
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    MixerPlugin {
+        name: "pipewire",
+        settings: &[],
+        factory: pipewire_factory,
+    },
 ];
 
 /// Look a mixer plugin up by registry name.
@@ -168,11 +181,14 @@ fn is_alsa_output_type(output_type: &str) -> bool {
 
 /// The registry name of the native hardware mixer of an output type, if any.
 fn native_hardware_plugin(output_type: &str) -> Option<&'static str> {
-    if is_alsa_output_type(output_type) {
-        plugin_by_name("alsa").map(|p| p.name)
+    let name = if is_alsa_output_type(output_type) {
+        "alsa"
+    } else if output_type.trim().eq_ignore_ascii_case("pipewire") {
+        "pipewire"
     } else {
-        None
-    }
+        return None;
+    };
+    plugin_by_name(name).map(|p| p.name)
 }
 
 /// Pure plugin selection for one output: `mixer_type` (`None` = unset =
@@ -758,7 +774,7 @@ mod tests {
 
     #[test]
     fn hardware_rejected_for_outputs_without_native_mixer() {
-        for ty in ["null", "fifo", "pipe", "httpd", "recorder", "pipewire"] {
+        for ty in ["null", "fifo", "pipe", "httpd", "recorder"] {
             assert!(
                 matches!(
                     select_plugin(Some("hardware"), ty),
@@ -784,6 +800,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hardware_maps_to_pipewire_when_compiled_in() {
+        let expected = if cfg!(all(feature = "pipewire", target_os = "linux")) {
+            Ok("pipewire")
+        } else {
+            Err(MixerError::NoHardwareMixer("pipewire".into()))
+        };
+        assert_eq!(
+            select_plugin(Some("hardware"), "pipewire").map(|p| p.name),
+            expected
+        );
     }
 
     #[test]

@@ -2959,6 +2959,7 @@ dependencies = [
  "playcore",
  "rmpd-core",
  "rmpd-stream",
+ "serde_json",
  "symphonia",
  "symphonia-codec-opus",
  "tempfile",

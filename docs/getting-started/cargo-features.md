@@ -4,8 +4,8 @@ All off by default; on by default: `mpris` and `mdns` (`rmpd-integrations`) and 
 
 | Feature | Enables |
 |---|---|
-| `pipewire` | native PipeWire backend (needs clang/bindgen and libpipewire >= 0.3.33) |
-| `alsa-mixer` | hardware volume (`mixer_type = "hardware"`) |
+| `pipewire` | native PipeWire backend, including hardware volume (needs clang/bindgen and libpipewire >= 0.3.33) |
+| `alsa-mixer` | hardware volume (`mixer_type = "hardware"`) for ALSA outputs |
 | `subsonic`, `jellyfin`, `podcast`, `radio` | music sources |
 | `listenbrainz`, `lastfm`, `webhook` | scrobbling / webhooks |
 | `http-api` | Mopidy-compatible JSON-RPC/WebSocket API |

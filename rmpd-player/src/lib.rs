@@ -22,6 +22,8 @@ pub mod output_registry;
 pub mod output_slot;
 pub mod pipe_output;
 #[cfg(all(feature = "pipewire", target_os = "linux"))]
+pub mod pipewire_mixer;
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
 pub mod pipewire_output;
 pub mod recorder_output;
 pub mod shout_output;
