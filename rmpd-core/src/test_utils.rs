@@ -171,11 +171,13 @@ impl AudioFormat {
 
 /// Sanitize a string for safe use in filenames.
 ///
-/// Replaces filesystem-unsafe characters and spaces with underscores.
+/// Replaces filesystem-unsafe characters, control characters and spaces with
+/// underscores.
 pub fn sanitize_for_filename(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | ' ' => '_',
+            c if c.is_control() => '_',
             c => c,
         })
         .collect()
@@ -258,6 +260,7 @@ mod tests {
         assert_eq!(sanitize_for_filename("sine/440hz:test"), "sine_440hz_test");
         assert_eq!(sanitize_for_filename("hello world"), "hello_world");
         assert_eq!(sanitize_for_filename("a*b?c"), "a_b_c");
+        assert_eq!(sanitize_for_filename("a\tb\nc"), "a_b_c");
     }
 
     #[test]
