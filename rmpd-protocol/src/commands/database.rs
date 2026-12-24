@@ -1322,25 +1322,8 @@ pub async fn handle_lsinfo_command(state: &AppState, path: Option<&str>) -> Stri
                 if (path_str.is_empty() || path_str == "/")
                     && let Some(playlist_dir) = &state.playlist_dir
                 {
-                    let mut entries: Vec<(String, i64)> = Vec::new();
-                    if let Ok(dir) = std::fs::read_dir(playlist_dir) {
-                        for entry in dir.flatten() {
-                            let fpath = entry.path();
-                            if fpath.extension().and_then(|e| e.to_str()) == Some("m3u")
-                                && let Some(stem) = fpath.file_stem().and_then(|s| s.to_str())
-                            {
-                                let mtime = entry
-                                    .metadata()
-                                    .ok()
-                                    .and_then(|m| m.modified().ok())
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs() as i64)
-                                    .unwrap_or(0);
-                                entries.push((stem.to_string(), mtime));
-                            }
-                        }
-                    }
-                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    let entries =
+                        super::playlists::list_stored_playlists(playlist_dir).unwrap_or_default();
                     for (name, mtime) in &entries {
                         resp.field("playlist", name);
                         let timestamp_str = format_iso8601_timestamp(*mtime);

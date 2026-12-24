@@ -591,6 +591,17 @@ async fn test_sticker_filter_domain_errors() {
 }
 
 #[tokio::test]
+async fn test_sticker_on_m3u8_playlist() {
+    let (_server, mut client, tmp) = setup_with_db(1).await;
+    std::fs::write(tmp.path().join("playlists/mix.m3u8"), "").unwrap();
+    assert_ok(
+        &client
+            .command("sticker set playlist \"mix\" rating 5")
+            .await,
+    );
+}
+
+#[tokio::test]
 async fn test_stickernamestypes_across_domains() {
     let (_server, mut client, tmp) = setup_with_db(1).await;
     std::fs::write(tmp.path().join("playlists/mix.m3u"), "").unwrap();

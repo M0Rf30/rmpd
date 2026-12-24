@@ -22,7 +22,9 @@ pub struct PlaylistEntry {
 }
 
 impl PlaylistEntry {
-    fn bare(uri: String) -> Self {
+    /// Entry with a location only.
+    #[must_use]
+    pub fn bare(uri: String) -> Self {
         Self {
             uri,
             title: None,
@@ -96,7 +98,8 @@ fn strip_file_uri_prefix(value: &str) -> String {
 // ─── M3U / extended M3U ──────────────────────────────────────────────────────
 
 /// Plain and extended M3U. `#EXTINF` metadata is attached only when the first
-/// line is exactly `#EXTM3U` (mirrors MPD's `ExtM3uPlaylistPlugin`).
+/// line is exactly `#EXTM3U` (mirrors MPD's `ExtM3uPlaylistPlugin`). A
+/// leading byte order mark is skipped.
 pub struct M3uParser;
 
 /// Parse the payload of an `#EXTINF:` line: `<duration>,<title>` split on the
@@ -133,6 +136,7 @@ impl PlaylistParser for M3uParser {
     }
 
     fn parse(&self, _base_uri: &str, content: &str) -> Vec<PlaylistEntry> {
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let mut lines = content.lines().peekable();
         let extended = lines.peek().is_some_and(|l| l.trim_end() == "#EXTM3U");
         let mut out = Vec::new();
@@ -375,6 +379,18 @@ mod tests {
         assert_eq!(e[1].title.as_deref(), Some("Live"));
         assert_eq!(e[2].title, None);
         assert_eq!(e[2].duration, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn m3u_byte_order_mark_is_skipped() {
+        let e = M3uParser.parse("", "\u{feff}#EXTM3U\n#EXTINF:5,Title\na.mp3\n");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].uri, "a.mp3");
+        assert_eq!(e[0].title.as_deref(), Some("Title"));
+        assert_eq!(e[0].duration, Some(Duration::from_secs(5)));
+
+        let plain = M3uParser.parse("", "\u{feff}a.mp3\n");
+        assert_eq!(plain[0].uri, "a.mp3");
     }
 
     #[test]
