@@ -769,6 +769,53 @@ async fn test_save_writes_only_the_uri_of_a_partial_song() {
     assert_eq!(read_playlist_file(&state, "part.m3u"), "a.mp3\n");
 }
 
+/// A length in the playlist wins over the one in the database, as in MPD.
+#[tokio::test]
+async fn test_playlistlength_uses_extinf() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3", "b.mp3"]);
+    write_playlist_file(
+        &state,
+        "mix.m3u",
+        "#EXTM3U\n#EXTINF:30,\nhttp://files.example/x.mp3\n#EXTINF:200,Title\na.mp3\nb.mp3\ngone.mp3\n",
+    );
+    assert_eq!(
+        playlists::handle_playlistlength_command(&state, "mix").await,
+        "songs: 4\nplaytime: 410\nOK\n"
+    );
+}
+
+#[tokio::test]
+async fn test_minus_one_stops_the_length_lookup() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3"]);
+    write_playlist_file(
+        &state,
+        "mix.m3u",
+        "#EXTM3U\n#EXTINF:-1,Station\nhttp://radio.example/a\n#EXTINF:-1,Title\na.mp3\n",
+    );
+    assert_eq!(
+        playlists::handle_playlistlength_command(&state, "mix").await,
+        "songs: 2\nplaytime: 0\nOK\n"
+    );
+}
+
+/// Loading and saving a playlist keeps the names of its streams.
+#[tokio::test]
+async fn test_load_keeps_stream_titles() {
+    let (_tmp, state) = new_test_state();
+    let content = "#EXTM3U\n#EXTINF:-1,Station\nhttp://radio.example/a\n#EXTINF:30,File\nhttp://files.example/x.mp3\n";
+    write_playlist_file(&state, "radio.m3u", content);
+
+    playlists::handle_load_command(&state, "radio", None, None).await;
+    {
+        let queue = state.queue.read().await;
+        assert_eq!(queue.get(0).unwrap().song.tag("title"), Some("Station"));
+    }
+    playlists::handle_save_command(&state, "copy", None).await;
+    assert_eq!(read_playlist_file(&state, "copy.m3u"), content);
+}
+
 /// A cue sheet does not shadow an `.m3u8` playlist of the same name.
 #[tokio::test]
 async fn test_load_prefers_m3u8_over_cue() {

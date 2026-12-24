@@ -11,7 +11,9 @@ use rmpd_protocol::AppState;
 use rmpd_protocol::commands::database::{
     handle_listall_command, handle_lsinfo_command, handle_update_command,
 };
-use rmpd_protocol::commands::playlists::{handle_load_command, handle_playlistadd_command};
+use rmpd_protocol::commands::playlists::{
+    handle_load_command, handle_playlistadd_command, handle_playlistlength_command,
+};
 use rmpd_protocol::commands::queue::{handle_add_command, handle_addid_command};
 use tempfile::TempDir;
 
@@ -194,6 +196,23 @@ async fn playlistadd_writes_extinf() {
             extinf,
             "Share/Sub/c.flac",
         ]
+    );
+}
+
+/// Only entries without `#EXTINF` are opened: a missing file still counts with
+/// the length in the playlist.
+#[tokio::test]
+async fn playlistlength_opens_no_song_with_a_known_length() {
+    let tmp = TempDir::new().unwrap();
+    let state = filesystem_state(&tmp);
+    std::fs::write(
+        tmp.path().join("playlists/known.m3u"),
+        "#EXTM3U\n#EXTINF:100,Title\ngone.flac\ntop.flac\n",
+    )
+    .unwrap();
+    assert_eq!(
+        handle_playlistlength_command(&state, "known").await,
+        "songs: 2\nplaytime: 101\nOK\n"
     );
 }
 

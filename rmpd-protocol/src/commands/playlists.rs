@@ -164,6 +164,17 @@ fn playlist_entry(song: &rmpd_core::song::Song) -> PlaylistEntry {
     }
 }
 
+/// Song for an entry that only the playlist describes.
+fn entry_song(entry: &PlaylistEntry) -> rmpd_core::song::Song {
+    let mut song = crate::helpers::create_stream_song(&entry.uri);
+    song.duration = entry.duration;
+    if let Some(title) = &entry.title {
+        song.tags
+            .push((std::borrow::Cow::Borrowed("title"), title.clone()));
+    }
+    song
+}
+
 /// Serialize `entries` as an `.m3u` body. Titles and lengths go into `#EXTINF`
 /// lines, with -1 for an unknown length. Without any, the body is a plain list
 /// of URIs.
@@ -573,17 +584,11 @@ pub async fn handle_load_command(
         let entries = read_playlist(&playlist_dir_clone, &name_owned).map_err(|_| {
             ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "load", "No such playlist")
         })?;
-        let mut paths = entry_uris(entries);
 
-        // Apply the optional range, clamping like MPD's playlist enumerator:
-        // a start beyond the playlist's length simply yields nothing, not an
-        // error (`playlist_load_into_queue` never validates the range).
-        if let Some((start, end)) = range {
-            let total = paths.len();
-            let start = (start as usize).min(total);
-            let end = (end as usize).min(total).max(start);
-            paths = paths[start..end].to_vec();
-        }
+        // Clamped like MPD's playlist enumerator: a start beyond the playlist's
+        // length yields nothing, not an error.
+        let entries = apply_range(&entries, range);
+        let paths: Vec<String> = entries.iter().map(|e| e.uri.clone()).collect();
 
         // Look up songs (from the DB, or from disk in filesystem mode); fall
         // back to stub Song if not found
@@ -596,20 +601,19 @@ pub async fn handle_load_command(
             .map(|(p, _)| p.clone())
             .collect();
         // Entries of on-demand sources are resolved through the source; if
-        // that fails the bare path is still queued (playback resolves it
-        // through the owning source by path).
+        // that fails the playlist's own entry is still queued (playback
+        // resolves it through the owning source by path).
         let on_demand = handle.block_on(lookup_on_demand_entries(&state_clone.sources, &missing));
-        let songs: Vec<rmpd_core::song::Song> = paths
+        let songs: Vec<rmpd_core::song::Song> = entries
             .iter()
             .zip(found)
-            .filter_map(|(path, found)| {
-                found
-                    .or_else(|| on_demand.get(path.as_str()).cloned())
-                    .or_else(|| {
-                        (is_on_demand_path(&state_clone.sources, path)
-                            || crate::helpers::is_stream_uri(path))
-                        .then(|| crate::helpers::create_stream_song(path))
-                    })
+            .filter_map(|(entry, found)| {
+                let path = entry.uri.as_str();
+                found.or_else(|| on_demand.get(path).cloned()).or_else(|| {
+                    (is_on_demand_path(&state_clone.sources, path)
+                        || crate::helpers::is_stream_uri(path))
+                    .then(|| entry_song(entry))
+                })
             })
             .collect();
         Ok(songs)
@@ -998,13 +1002,7 @@ pub async fn handle_listplaylistinfo_command(
             Err(e) => return e,
         };
 
-        let total = entries.len();
-        let (start, end) = if let Some((s, e)) = range {
-            (s as usize, (e as usize).min(total))
-        } else {
-            (0, total)
-        };
-        let entries = &entries[start.min(total)..end.min(total)];
+        let entries = apply_range(&entries, range);
         let paths: Vec<String> = entries.iter().map(|e| e.uri.clone()).collect();
 
         let on_demand = handle.block_on(lookup_on_demand_entries(&state.sources, &paths));
@@ -1029,18 +1027,8 @@ pub async fn handle_listplaylistinfo_command(
                 // No database record (e.g. a remote URL): fall back to the
                 // playlist's own #EXTINF title/duration, mirroring MPD's
                 // ExtM3uPlaylistPlugin.
-                _ if entry.title.is_some() || entry.duration.is_some() => {
-                    let mut song = crate::helpers::create_stream_song(path);
-                    song.duration = entry.duration;
-                    if let Some(title) = &entry.title {
-                        song.tags
-                            .push((std::borrow::Cow::Borrowed("title"), title.clone()));
-                    }
-                    resp.song(&song, None, None, None);
-                }
-                // Song not in DB — emit just the file path like MPD does for unknown tracks
                 _ => {
-                    resp.field("file", path);
+                    resp.song(&entry_song(entry), None, None, None);
                 }
             }
         }
@@ -1584,8 +1572,8 @@ pub async fn handle_playlistlength_command(state: &AppState, name: &str) -> Stri
                 );
             }
         };
-        let paths = match read_playlist(&playlist_dir, &name) {
-            Ok(p) => entry_uris(p),
+        let entries = match read_playlist(&playlist_dir, &name) {
+            Ok(e) => e,
             Err(_) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_NO_EXIST,
@@ -1600,17 +1588,24 @@ pub async fn handle_playlistlength_command(state: &AppState, name: &str) -> Stri
             Err(e) => return e,
         };
 
-        // Every entry counts, known or not; only known songs add playtime.
-        let total_duration: f64 = state
-            .lookup_songs(Some(&db), &paths)
+        // Every entry counts, known or not; only known lengths add playtime.
+        // As in MPD, `#EXTINF` wins over the song's own length, even when it
+        // says "unknown"; only local songs without it are looked up.
+        let unknown: Vec<&str> = entries
             .iter()
-            .flatten()
-            .filter_map(|song| song.duration)
+            .filter(|e| !has_extinf(e))
+            .map(|e| e.uri.as_str())
+            .collect();
+        let songs = state.lookup_songs(Some(&db), &unknown);
+        let total_duration: f64 = entries
+            .iter()
+            .filter_map(|e| e.duration)
+            .chain(songs.iter().flatten().filter_map(|song| song.duration))
             .map(|d| d.as_secs_f64())
             .sum();
 
         let mut resp = ResponseBuilder::new();
-        resp.field("songs", paths.len().to_string());
+        resp.field("songs", entries.len().to_string());
         resp.field("playtime", round_playtime_secs(total_duration));
         resp.ok()
     })
