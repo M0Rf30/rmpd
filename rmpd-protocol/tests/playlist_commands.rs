@@ -6,7 +6,7 @@
 mod common;
 
 use common::TestClient;
-use rmpd_protocol::commands::playlists;
+use rmpd_protocol::commands::{database, playlists};
 use rmpd_protocol::state::AppState;
 
 #[test]
@@ -220,13 +220,8 @@ fn add_songs_to_db(state: &AppState, paths: &[&str]) {
 }
 
 fn write_playlist(state: &AppState, name: &str, paths: &[&str]) {
-    let dir = state.playlist_dir.as_ref().unwrap();
     let content: String = paths.iter().map(|p| format!("{p}\n")).collect();
-    std::fs::write(
-        std::path::Path::new(dir).join(format!("{name}.m3u")),
-        content,
-    )
-    .unwrap();
+    write_playlist_file(state, &format!("{name}.m3u"), &content);
 }
 
 #[tokio::test]
@@ -571,13 +566,272 @@ async fn test_load_embedded_cue_flac_expands_into_ranged_tracks() {
     assert_eq!(item1.song.tag("title"), Some("Two"));
 }
 
-fn stored_playlist_lines(state: &AppState, name: &str) -> Vec<String> {
+fn write_playlist_file(state: &AppState, file_name: &str, content: &str) {
     let dir = state.playlist_dir.as_ref().unwrap();
-    std::fs::read_to_string(std::path::Path::new(dir).join(format!("{name}.m3u")))
+    std::fs::write(std::path::Path::new(dir).join(file_name), content).unwrap();
+}
+
+fn read_playlist_file(state: &AppState, file_name: &str) -> String {
+    let dir = state.playlist_dir.as_ref().unwrap();
+    std::fs::read_to_string(std::path::Path::new(dir).join(file_name)).unwrap()
+}
+
+/// Names of the files in the playlist directory, sorted.
+fn playlist_files(state: &AppState) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(state.playlist_dir.as_ref().unwrap())
         .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// URIs in a stored playlist, without its comment lines.
+fn stored_playlist_uris(state: &AppState, name: &str) -> Vec<String> {
+    read_playlist_file(state, &format!("{name}.m3u"))
         .lines()
+        .filter(|l| !l.starts_with('#'))
         .map(str::to_string)
         .collect()
+}
+
+/// Values of every `field` line in `resp`.
+fn values<'a>(resp: &'a str, field: &str) -> Vec<&'a str> {
+    let prefix = format!("{field}: ");
+    resp.lines()
+        .filter_map(|l| l.strip_prefix(prefix.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_m3u8_playlists_are_listed_and_opened() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3"]);
+    write_playlist_file(
+        &state,
+        "mix.m3u8",
+        "#EXTM3U\n#EXTINF:-1,Café\nhttp://radio.example/live\na.mp3\n",
+    );
+
+    let listed = playlists::handle_listplaylists_command(&state).await;
+    assert_eq!(values(&listed, "playlist"), ["mix"]);
+    let root = database::handle_lsinfo_command(&state, None).await;
+    assert_eq!(values(&root, "playlist"), ["mix"]);
+
+    let uris = playlists::handle_listplaylist_command(&state, "mix", None).await;
+    assert_eq!(
+        values(&uris, "file"),
+        ["http://radio.example/live", "a.mp3"]
+    );
+    let info = playlists::handle_listplaylistinfo_command(&state, "mix", None).await;
+    assert_eq!(values(&info, "Title"), ["Café", "Track 1"]);
+
+    let resp = playlists::handle_load_command(&state, "mix", None, None).await;
+    assert!(TestClient::is_ok(&resp), "got: {resp}");
+    assert_eq!(state.queue.read().await.len(), 2);
+}
+
+#[tokio::test]
+async fn test_m3u_wins_over_m3u8_of_the_same_name() {
+    let (_tmp, state) = new_test_state();
+    write_playlist_file(&state, "mix.m3u", "from-m3u.mp3\n");
+    write_playlist_file(&state, "mix.m3u8", "from-m3u8.mp3\n");
+
+    let listed = playlists::handle_listplaylists_command(&state).await;
+    assert_eq!(values(&listed, "playlist"), ["mix"]);
+    let uris = playlists::handle_listplaylist_command(&state, "mix", None).await;
+    assert_eq!(values(&uris, "file"), ["from-m3u.mp3"]);
+}
+
+/// Every editing command changes an `.m3u8` playlist in place, and `rename`
+/// keeps the suffix.
+#[tokio::test]
+async fn test_edits_stay_in_the_m3u8_file() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3", "b.mp3", "c.mp3"]);
+    write_playlist_file(&state, "mix.m3u8", "a.mp3\n");
+    let ok = |resp: String| assert!(TestClient::is_ok(&resp), "got: {resp}");
+    let uris = async || {
+        let resp = playlists::handle_listplaylist_command(&state, "mix", None).await;
+        values(&resp, "file").join(" ")
+    };
+
+    ok(playlists::handle_playlistadd_command(&state, "mix", "b.mp3", None).await);
+    assert_eq!(uris().await, "a.mp3 b.mp3");
+    ok(playlists::handle_playlistmove_command(&state, "mix", (0, 1), 1).await);
+    assert_eq!(uris().await, "b.mp3 a.mp3");
+    ok(playlists::handle_playlistdelete_command(&state, "mix", (0, 1)).await);
+    assert_eq!(uris().await, "a.mp3");
+    let title = [("title".to_string(), "Track 2".to_string())];
+    ok(playlists::handle_searchaddpl_command(&state, "mix", &title, None, None, None).await);
+    assert_eq!(uris().await, "a.mp3 b.mp3");
+
+    state
+        .queue
+        .write()
+        .await
+        .add(rmpd_core::test_utils::make_test_song("c.mp3", 3));
+    let resp = playlists::handle_save_command(&state, "mix", None).await;
+    assert!(resp.contains("Playlist already exists"), "got: {resp}");
+    ok(playlists::handle_save_command(&state, "mix", Some("append".to_string())).await);
+    assert_eq!(uris().await, "a.mp3 b.mp3 c.mp3");
+    ok(playlists::handle_save_command(&state, "mix", Some("replace".to_string())).await);
+    assert_eq!(uris().await, "c.mp3");
+    assert_eq!(playlist_files(&state), ["mix.m3u8"]);
+
+    write_playlist_file(&state, "taken.m3u8", "");
+    let resp = playlists::handle_rename_command(&state, "mix", "taken").await;
+    assert!(resp.contains("Playlist exists already"), "got: {resp}");
+    ok(playlists::handle_rename_command(&state, "mix", "v1.5").await);
+    assert_eq!(playlist_files(&state), ["taken.m3u8", "v1.5.m3u8"]);
+
+    ok(playlists::handle_playlistclear_command(&state, "v1.5").await);
+    assert_eq!(read_playlist_file(&state, "v1.5.m3u8"), "");
+    ok(playlists::handle_rm_command(&state, "v1.5").await);
+    assert_eq!(playlist_files(&state), ["taken.m3u8"]);
+}
+
+#[tokio::test]
+async fn test_save_playlistadd_and_searchaddpl_write_extinf() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3", "b.mp3"]);
+    state
+        .queue
+        .write()
+        .await
+        .add(rmpd_core::test_utils::make_test_song("q.mp3", 7));
+
+    playlists::handle_save_command(&state, "saved", None).await;
+    assert_eq!(
+        read_playlist_file(&state, "saved.m3u"),
+        "#EXTM3U\n#EXTINF:180,Test Artist - Track 7\nq.mp3\n"
+    );
+    playlists::handle_playlistadd_command(&state, "added", "a.mp3", None).await;
+    assert_eq!(
+        read_playlist_file(&state, "added.m3u"),
+        "#EXTM3U\n#EXTINF:180,Test Artist - Track 1\na.mp3\n"
+    );
+    let title = [("title".to_string(), "Track 2".to_string())];
+    playlists::handle_searchaddpl_command(&state, "found", &title, None, None, None).await;
+    assert_eq!(
+        read_playlist_file(&state, "found.m3u"),
+        "#EXTM3U\n#EXTINF:180,Test Artist - Track 2\nb.mp3\n"
+    );
+}
+
+#[tokio::test]
+async fn test_streams_are_written_with_length_minus_one() {
+    let (_tmp, state) = new_test_state();
+    let mut station = rmpd_core::test_utils::make_test_song("http://radio.example/b", 1);
+    station.duration = None;
+    station.tags = vec![("title".into(), "Station".to_string())];
+    state.queue.write().await.add(station);
+
+    playlists::handle_playlistadd_command(&state, "radio", "http://radio.example/a", None).await;
+    playlists::handle_save_command(&state, "radio", Some("append".to_string())).await;
+    assert_eq!(
+        read_playlist_file(&state, "radio.m3u"),
+        "#EXTM3U\n#EXTINF:-1,\nhttp://radio.example/a\n#EXTINF:-1,Station\nhttp://radio.example/b\n"
+    );
+}
+
+#[tokio::test]
+async fn test_edits_keep_existing_extinf() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["new.mp3"]);
+    write_playlist_file(
+        &state,
+        "mix.m3u",
+        "#EXTM3U\n#EXTINF:-1,Chapel\nhttp://radio.example/a\ngone.mp3\n#EXTINF:215,Artist - Song\nb.mp3\n",
+    );
+
+    playlists::handle_playlistmove_command(&state, "mix", (0, 1), 2).await;
+    playlists::handle_playlistdelete_command(&state, "mix", (0, 1)).await;
+    playlists::handle_playlistadd_command(&state, "mix", "new.mp3", Some(1)).await;
+    playlists::handle_save_command(&state, "mix", Some("append".to_string())).await;
+    assert_eq!(
+        read_playlist_file(&state, "mix.m3u"),
+        "#EXTM3U\n#EXTINF:215,Artist - Song\nb.mp3\n#EXTINF:180,Test Artist - Track 1\nnew.mp3\n#EXTINF:-1,Chapel\nhttp://radio.example/a\n"
+    );
+}
+
+/// The playlist cannot hold the range, so the length of the part is left out.
+#[tokio::test]
+async fn test_save_writes_only_the_uri_of_a_partial_song() {
+    let (_tmp, state) = new_test_state();
+    {
+        let mut queue = state.queue.write().await;
+        let id = queue.add(rmpd_core::test_utils::make_test_song("a.mp3", 1));
+        queue.set_range_by_id(id, Some((1.0, 2.0)));
+    }
+
+    playlists::handle_save_command(&state, "part", None).await;
+    assert_eq!(read_playlist_file(&state, "part.m3u"), "a.mp3\n");
+}
+
+/// A length in the playlist wins over the one in the database, as in MPD.
+#[tokio::test]
+async fn test_playlistlength_uses_extinf() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3", "b.mp3"]);
+    write_playlist_file(
+        &state,
+        "mix.m3u",
+        "#EXTM3U\n#EXTINF:30,\nhttp://files.example/x.mp3\n#EXTINF:200,Title\na.mp3\nb.mp3\ngone.mp3\n",
+    );
+    assert_eq!(
+        playlists::handle_playlistlength_command(&state, "mix").await,
+        "songs: 4\nplaytime: 410\nOK\n"
+    );
+}
+
+#[tokio::test]
+async fn test_minus_one_stops_the_length_lookup() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3"]);
+    write_playlist_file(
+        &state,
+        "mix.m3u",
+        "#EXTM3U\n#EXTINF:-1,Station\nhttp://radio.example/a\n#EXTINF:-1,Title\na.mp3\n",
+    );
+    assert_eq!(
+        playlists::handle_playlistlength_command(&state, "mix").await,
+        "songs: 2\nplaytime: 0\nOK\n"
+    );
+}
+
+/// Loading and saving a playlist keeps the names of its streams.
+#[tokio::test]
+async fn test_load_keeps_stream_titles() {
+    let (_tmp, state) = new_test_state();
+    let content = "#EXTM3U\n#EXTINF:-1,Station\nhttp://radio.example/a\n#EXTINF:30,File\nhttp://files.example/x.mp3\n";
+    write_playlist_file(&state, "radio.m3u", content);
+
+    playlists::handle_load_command(&state, "radio", None, None).await;
+    {
+        let queue = state.queue.read().await;
+        assert_eq!(queue.get(0).unwrap().song.tag("title"), Some("Station"));
+    }
+    playlists::handle_save_command(&state, "copy", None).await;
+    assert_eq!(read_playlist_file(&state, "copy.m3u"), content);
+}
+
+/// A cue sheet does not shadow an `.m3u8` playlist of the same name.
+#[tokio::test]
+async fn test_load_prefers_m3u8_over_cue() {
+    let (_tmp, state) = new_test_state();
+    add_songs_to_db(&state, &["a.mp3"]);
+    write_playlist_file(&state, "mix.m3u8", "a.mp3\n");
+    write_playlist_file(
+        &state,
+        "mix.cue",
+        "FILE \"b.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+    );
+
+    let resp = playlists::handle_load_command(&state, "mix", None, None).await;
+    assert!(TestClient::is_ok(&resp), "got: {resp}");
+    let queue = state.queue.read().await;
+    assert_eq!(queue.get(0).unwrap().song.path, "a.mp3");
 }
 
 /// Concurrent edits of one stored playlist must not lose updates (each
@@ -603,11 +857,11 @@ async fn test_concurrent_playlistadd_loses_no_updates() {
         assert!(TestClient::is_ok(&resp), "got: {resp}");
     }
 
-    let mut lines = stored_playlist_lines(&state, "shared");
-    lines.sort();
+    let mut uris = stored_playlist_uris(&state, "shared");
+    uris.sort();
     let mut expected = names.clone();
     expected.sort();
-    assert_eq!(lines, expected);
+    assert_eq!(uris, expected);
 }
 
 /// Two simultaneous `save`s of a new name: exactly one wins, the other gets
@@ -649,7 +903,7 @@ async fn test_playlistadd_empty_uri_adds_whole_database() {
     let resp = playlists::handle_playlistadd_command(&state, "all", "", None).await;
     assert!(TestClient::is_ok(&resp), "got: {resp}");
     assert_eq!(
-        stored_playlist_lines(&state, "all"),
+        stored_playlist_uris(&state, "all"),
         ["a.mp3", "dir/b.mp3", "dir/sub/c.mp3"]
     );
 }

@@ -11,8 +11,9 @@ use super::utils::{
     apply_range, format_iso8601_timestamp, internal_error, open_db, sort_songs, sys_error,
 };
 use crate::parser::InsertPosition;
+use rmpd_plugin::playlist::PlaylistEntry;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Most distinct on-demand entries resolved per playlist command.
@@ -86,85 +87,114 @@ pub(crate) fn validate_playlist_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Per-entry metadata parsed from an extended M3U's `#EXTINF` lines.
-/// Mirrors the `Tag` MPD attaches in `ExtM3uPlaylistPlugin.cxx`. Only used
-/// as a fallback for entries the database has no record of (typically
-/// remote URLs) — a database hit always has better tags and wins.
-struct ExtM3uMeta {
-    title: Option<String>,
-    duration_secs: Option<u32>,
-}
-
-/// Parse `#EXTINF` metadata out of an extended M3U playlist, mirroring
-/// MPD's `ExtM3uPlaylist::NextSong()`. Returns `None` when the file's very
-/// first line isn't exactly `#EXTM3U` — MPD then falls back to the plain
-/// `M3uPlaylistPlugin`, which carries no metadata at all.
-///
-/// The returned vec is index-aligned with the `m3u` parser's entries:
-/// element `i` is the metadata (if any) for the `i`th returned path. An
-/// `#EXTINF` with no following URI (e.g. at end of file) contributes no
-/// element, matching `NextSong()` returning end-of-stream without ever
-/// producing a song for it.
-fn parse_extm3u_metadata(playlist_dir: &str, name: &str) -> Option<Vec<Option<ExtM3uMeta>>> {
-    let path = std::path::Path::new(playlist_dir).join(format!("{name}.m3u"));
-    let content = std::fs::read_to_string(&path).ok()?;
-    if content.lines().next()?.trim_end() != "#EXTM3U" {
-        return None;
+/// File of the stored playlist `name`: its existing `.m3u`, else its existing
+/// `.m3u8`, else the `.m3u` a new playlist is written to.
+pub(crate) fn stored_playlist_path(playlist_dir: &str, name: &str) -> PathBuf {
+    let m3u = Path::new(playlist_dir).join(format!("{name}.m3u"));
+    let m3u8 = Path::new(playlist_dir).join(format!("{name}.m3u8"));
+    if !m3u.exists() && m3u8.exists() {
+        m3u8
+    } else {
+        m3u
     }
-    let entries = read_parsed_entries(playlist_dir, name, "m3u").ok()?;
-    Some(
-        entries
-            .into_iter()
-            .map(|e| {
-                if e.title.is_none() && e.duration.is_none() {
-                    None
-                } else {
-                    Some(ExtM3uMeta {
-                        title: e.title,
-                        duration_secs: e.duration.map(|d| d.as_secs() as u32),
-                    })
-                }
-            })
-            .collect(),
-    )
 }
 
-/// Read `<playlist_dir>/<name>.<suffix>` and parse it with the playlist
-/// parser registered for `suffix` (see `rmpd_plugin::playlist`).
-fn read_parsed_entries(
-    playlist_dir: &str,
-    name: &str,
-    suffix: &str,
-) -> Result<Vec<rmpd_plugin::playlist::PlaylistEntry>, String> {
-    let path = std::path::Path::new(playlist_dir).join(format!("{name}.{suffix}"));
-    let content = std::fs::read_to_string(&path).map_err(|_| "No such playlist".to_string())?;
-    let parser = rmpd_plugin::playlist::parser_for_suffix(suffix)
+/// Name and modification time (Unix seconds) of every stored playlist, sorted
+/// by name. A name with both an `.m3u` and an `.m3u8` file is listed once, for
+/// the `.m3u`. Playlist plugin files (.pls/.xspf/.cue/.asx) are readable via
+/// `listplaylist`/`load` but are not stored playlists.
+pub(crate) fn list_stored_playlists(playlist_dir: &str) -> std::io::Result<Vec<(String, i64)>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(playlist_dir)?.flatten() {
+        let path = entry.path();
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("m3u" | "m3u8")
+        ) {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if path != stored_playlist_path(playlist_dir, name) {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_or(0, rmpd_core::time::system_time_to_unix_secs);
+        found.push((name.to_string(), mtime));
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Read `path` and parse it with the playlist parser registered for its
+/// suffix (see `rmpd_plugin::playlist`).
+fn read_parsed_playlist(path: &Path) -> Result<Vec<PlaylistEntry>, String> {
+    let content = std::fs::read_to_string(path).map_err(|_| "No such playlist".to_string())?;
+    let parser = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(rmpd_plugin::playlist::parser_for_suffix)
         .ok_or_else(|| "No such playlist".to_string())?;
     Ok(parser.parse(&path.to_string_lossy(), &content))
 }
 
-/// Like [`read_parsed_entries`], keeping only the entry URIs.
-fn read_parsed_playlist(
-    playlist_dir: &str,
-    name: &str,
-    suffix: &str,
-) -> Result<Vec<String>, String> {
-    Ok(read_parsed_entries(playlist_dir, name, suffix)?
-        .into_iter()
-        .map(|e| e.uri)
-        .collect())
+fn entry_uris(entries: Vec<PlaylistEntry>) -> Vec<String> {
+    entries.into_iter().map(|e| e.uri).collect()
 }
 
-/// Parse an .m3u playlist file and return the list of relative paths.
-/// Comment lines (`#...`) are skipped.
-fn read_m3u_playlist(playlist_dir: &str, name: &str) -> Result<Vec<String>, String> {
-    read_parsed_playlist(playlist_dir, name, "m3u")
+/// Whether `entry` has an `#EXTINF` line. Streams always get one.
+fn has_extinf(entry: &PlaylistEntry) -> bool {
+    entry.title.is_some() || entry.duration.is_some() || crate::helpers::is_stream_uri(&entry.uri)
 }
 
-/// Serialize `paths` as a plain `.m3u` body (one entry per line).
-fn m3u_content(paths: &[String]) -> String {
-    let mut content = paths.join("\n");
-    if !content.is_empty() {
+/// Playlist entry for `song`, titled `Artist - Title`, or just the title
+/// without an artist.
+fn playlist_entry(song: &rmpd_core::song::Song) -> PlaylistEntry {
+    let title = song.tag("title").map(|title| match song.tag("artist") {
+        Some(artist) => format!("{artist} - {title}"),
+        None => title.to_string(),
+    });
+    PlaylistEntry {
+        uri: song.path.to_string(),
+        title,
+        duration: song.duration,
+    }
+}
+
+/// Song for an entry that only the playlist describes.
+fn entry_song(entry: &PlaylistEntry) -> rmpd_core::song::Song {
+    let mut song = crate::helpers::create_stream_song(&entry.uri);
+    song.duration = entry.duration;
+    if let Some(title) = &entry.title {
+        song.tags
+            .push((std::borrow::Cow::Borrowed("title"), title.clone()));
+    }
+    song
+}
+
+/// Serialize `entries` as an `.m3u` body. Titles and lengths go into `#EXTINF`
+/// lines, with -1 for an unknown length. Without any, the body is a plain list
+/// of URIs.
+fn m3u_content(entries: &[PlaylistEntry]) -> String {
+    let mut content = String::new();
+    if entries.iter().any(has_extinf) {
+        content.push_str("#EXTM3U\n");
+    }
+    for entry in entries {
+        if has_extinf(entry) {
+            let secs = entry
+                .duration
+                .map(|d| d.as_secs_f64().round() as i64)
+                .filter(|secs| *secs > 0)
+                .unwrap_or(-1);
+            let title = entry.title.as_deref().unwrap_or_default();
+            let title = title.replace(['\r', '\n'], " ");
+            content.push_str(&format!("#EXTINF:{secs},{title}\n"));
+        }
+        content.push_str(&entry.uri);
         content.push('\n');
     }
     content
@@ -185,11 +215,11 @@ fn lock_playlist_edits() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Replace `pl_path` with `paths` atomically: write a uniquely named sibling
+/// Replace `pl_path` with `entries` atomically: write a uniquely named sibling
 /// temp file, then rename it over the target, so a crash never leaves a
 /// truncated playlist and overlapping writers (even from another process)
 /// never share a temp file.
-fn write_m3u_atomic(pl_path: &Path, paths: &[String]) -> std::io::Result<()> {
+fn write_m3u_atomic(pl_path: &Path, entries: &[PlaylistEntry]) -> std::io::Result<()> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file_name = pl_path
         .file_name()
@@ -201,23 +231,19 @@ fn write_m3u_atomic(pl_path: &Path, paths: &[String]) -> std::io::Result<()> {
         TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let result =
-        std::fs::write(&tmp, m3u_content(paths)).and_then(|()| std::fs::rename(&tmp, pl_path));
+        std::fs::write(&tmp, m3u_content(entries)).and_then(|()| std::fs::rename(&tmp, pl_path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
-/// Existing entries of the `.m3u` stored playlist at `pl_path` (empty when it
-/// does not exist yet). A playlist that exists but cannot be read is an error
-/// rather than "empty", so an edit never overwrites it with only the new entries.
-fn read_m3u_for_edit(
-    playlist_dir: &str,
-    name: &str,
-    pl_path: &Path,
-) -> Result<Vec<String>, String> {
+/// Existing entries of the stored playlist at `pl_path` (empty when it does not
+/// exist yet). A playlist that exists but cannot be read is an error rather than
+/// "empty", so an edit never overwrites it with only the new entries.
+fn read_m3u_for_edit(pl_path: &Path) -> Result<Vec<PlaylistEntry>, String> {
     if pl_path.exists() {
-        read_m3u_playlist(playlist_dir, name)
+        read_parsed_playlist(pl_path)
     } else {
         Ok(Vec::new())
     }
@@ -319,25 +345,28 @@ fn read_cue_tracks(
     Ok(out)
 }
 
-fn read_playlist(playlist_dir: &str, name: &str) -> Result<Vec<String>, String> {
-    let exists = |suffix: &str| {
-        std::path::Path::new(playlist_dir)
-            .join(format!("{name}.{suffix}"))
-            .exists()
-    };
+/// File of the playlist `name`: the first that exists among the supported
+/// formats.
+fn find_playlist(playlist_dir: &str, name: &str) -> Option<PathBuf> {
+    ["m3u", "m3u8", "pls", "xspf", "cue", "asx"]
+        .iter()
+        .map(|suffix| Path::new(playlist_dir).join(format!("{name}.{suffix}")))
+        .find(|path| path.exists())
+}
 
-    if exists("m3u") {
-        read_parsed_playlist(playlist_dir, name, "m3u")
-    } else if exists("pls") {
-        read_parsed_playlist(playlist_dir, name, "pls")
-    } else if exists("xspf") {
-        read_parsed_playlist(playlist_dir, name, "xspf")
-    } else if exists("cue") {
-        read_cue_playlist(playlist_dir, name)
-    } else if exists("asx") {
-        read_parsed_playlist(playlist_dir, name, "asx")
+fn is_cue(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "cue")
+}
+
+/// Entries of the playlist `name`.
+fn read_playlist(playlist_dir: &str, name: &str) -> Result<Vec<PlaylistEntry>, String> {
+    let path =
+        find_playlist(playlist_dir, name).ok_or_else(|| format!("No such playlist: {name}"))?;
+    if is_cue(&path) {
+        let uris = read_cue_playlist(playlist_dir, name)?;
+        Ok(uris.into_iter().map(PlaylistEntry::bare).collect())
     } else {
-        Err(format!("No such playlist: {name}"))
+        read_parsed_playlist(&path)
     }
 }
 
@@ -357,9 +386,8 @@ pub async fn handle_listplaylists_command(state: &AppState) -> String {
     match tokio::task::spawn_blocking(move || {
         let mut resp = ResponseBuilder::new();
 
-        // Read playlist files from playlist directory, matching MPD's filesystem-based approach
-        let dir = match std::fs::read_dir(&playlist_dir) {
-            Ok(d) => d,
+        let entries = match list_stored_playlists(&playlist_dir) {
+            Ok(entries) => entries,
             Err(e) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_SYS,
@@ -369,32 +397,6 @@ pub async fn handle_listplaylists_command(state: &AppState) -> String {
                 );
             }
         };
-
-        let mut entries: Vec<(String, i64)> = Vec::new();
-        for entry in dir.flatten() {
-            let path = entry.path();
-            let ext = path.extension().and_then(|e| e.to_str());
-            // MPD's `listplaylists` enumerates only the stored-playlist
-            // directory's `.m3u` files (`ListPlaylistFiles()` in
-            // PlaylistFile.cxx filters on `PLAYLIST_FILE_SUFFIX`); playlist
-            // plugin files (.pls/.xspf/.cue/.asx) are readable via
-            // `listplaylist`/`load` but are not "stored playlists".
-            if ext == Some("m3u")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            {
-                let mtime = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                entries.push((stem.to_string(), mtime));
-            }
-        }
-
-        // Sort alphabetically to match MPD ordering
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (name, mtime) in &entries {
             resp.field("playlist", name);
@@ -445,15 +447,18 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
             );
         }
     };
-    let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
 
-    // Collect current queue paths
-    let new_paths: Vec<String> = {
+    // Collect the current queue. A playlist cannot hold an item's playback
+    // range, so such an item is stored without the length of its part.
+    let new_entries: Vec<PlaylistEntry> = {
         let queue = state.queue.read().await;
         queue
             .items()
             .iter()
-            .map(|item| item.song.path.to_string())
+            .map(|item| match item.range {
+                Some(_) => PlaylistEntry::bare(item.song.path.to_string()),
+                None => playlist_entry(&item.song),
+            })
             .collect()
     };
 
@@ -463,6 +468,7 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
         // two concurrent `save`s of the same new name cannot both pass the
         // "does not exist" check and clobber each other.
         let _guard = lock_playlist_edits();
+        let pl_path = stored_playlist_path(&playlist_dir, &name_owned);
 
         // Enforce mode preconditions (matching MPD's PlaylistSave.cxx
         // spl_save_queue: CREATE fails if the playlist exists; APPEND and
@@ -481,17 +487,17 @@ pub async fn handle_save_command(state: &AppState, name: &str, mode: Option<Stri
             }
         }
 
-        // For append mode, prepend existing paths
-        let paths_to_write: Vec<String> = if matches!(mode, SaveMode::Append) {
-            let mut existing = read_m3u_for_edit(&playlist_dir, &name_owned, &pl_path)
+        // For append mode, prepend existing entries
+        let entries_to_write = if matches!(mode, SaveMode::Append) {
+            let mut existing = read_m3u_for_edit(&pl_path)
                 .map_err(|e| (ACK_ERROR_SYS, format!("Error reading playlist: {e}")))?;
-            existing.extend(new_paths);
+            existing.extend(new_entries);
             existing
         } else {
-            new_paths
+            new_entries
         };
 
-        write_m3u_atomic(&pl_path, &paths_to_write)
+        write_m3u_atomic(&pl_path, &entries_to_write)
             .map_err(|e| (ACK_ERROR_SYS, format!("Error writing playlist: {e}")))
     })
     .await;
@@ -566,15 +572,7 @@ pub async fn handle_load_command(
 
     // A `.cue` sheet (when no higher-priority playlist of the same name exists)
     // expands into virtual tracks with playback ranges instead of plain paths.
-    let cue_only = {
-        let p = |ext: &str| Path::new(&playlist_dir).join(format!("{name}.{ext}"));
-        p("cue").exists()
-            && !p("m3u").exists()
-            && !p("pls").exists()
-            && !p("xspf").exists()
-            && !p("asx").exists()
-    };
-    if cue_only {
+    if find_playlist(&playlist_dir, name).is_some_and(|path| is_cue(&path)) {
         return load_cue_virtual_tracks(state, &playlist_dir, name, range, resolved_position).await;
     }
 
@@ -583,19 +581,14 @@ pub async fn handle_load_command(
     let name_owned = name.to_string();
     let handle = tokio::runtime::Handle::current();
     let songs = match tokio::task::spawn_blocking(move || {
-        let mut paths = read_playlist(&playlist_dir_clone, &name_owned).map_err(|_| {
+        let entries = read_playlist(&playlist_dir_clone, &name_owned).map_err(|_| {
             ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "load", "No such playlist")
         })?;
 
-        // Apply the optional range, clamping like MPD's playlist enumerator:
-        // a start beyond the playlist's length simply yields nothing, not an
-        // error (`playlist_load_into_queue` never validates the range).
-        if let Some((start, end)) = range {
-            let total = paths.len();
-            let start = (start as usize).min(total);
-            let end = (end as usize).min(total).max(start);
-            paths = paths[start..end].to_vec();
-        }
+        // Clamped like MPD's playlist enumerator: a start beyond the playlist's
+        // length yields nothing, not an error.
+        let entries = apply_range(&entries, range);
+        let paths: Vec<String> = entries.iter().map(|e| e.uri.clone()).collect();
 
         // Look up songs (from the DB, or from disk in filesystem mode); fall
         // back to stub Song if not found
@@ -608,20 +601,19 @@ pub async fn handle_load_command(
             .map(|(p, _)| p.clone())
             .collect();
         // Entries of on-demand sources are resolved through the source; if
-        // that fails the bare path is still queued (playback resolves it
-        // through the owning source by path).
+        // that fails the playlist's own entry is still queued (playback
+        // resolves it through the owning source by path).
         let on_demand = handle.block_on(lookup_on_demand_entries(&state_clone.sources, &missing));
-        let songs: Vec<rmpd_core::song::Song> = paths
+        let songs: Vec<rmpd_core::song::Song> = entries
             .iter()
             .zip(found)
-            .filter_map(|(path, found)| {
-                found
-                    .or_else(|| on_demand.get(path.as_str()).cloned())
-                    .or_else(|| {
-                        (is_on_demand_path(&state_clone.sources, path)
-                            || crate::helpers::is_stream_uri(path))
-                        .then(|| crate::helpers::create_stream_song(path))
-                    })
+            .filter_map(|(entry, found)| {
+                let path = entry.uri.as_str();
+                found.or_else(|| on_demand.get(path).cloned()).or_else(|| {
+                    (is_on_demand_path(&state_clone.sources, path)
+                        || crate::helpers::is_stream_uri(path))
+                    .then(|| entry_song(entry))
+                })
             })
             .collect();
         Ok(songs)
@@ -827,9 +819,9 @@ pub async fn handle_searchaddpl_command(
         if let Some((key, descending)) = &sort {
             sort_songs(&mut songs, key, *descending);
         }
-        let new_paths: Vec<String> = apply_range(&songs, window)
+        let new_entries: Vec<PlaylistEntry> = apply_range(&songs, window)
             .iter()
-            .map(|s| s.path.to_string())
+            .map(playlist_entry)
             .collect();
         let playlist_dir = match &state.playlist_dir {
             Some(d) => d.clone(),
@@ -843,9 +835,9 @@ pub async fn handle_searchaddpl_command(
             }
         };
         let _guard = lock_playlist_edits();
-        let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
-        let mut paths = match read_m3u_for_edit(&playlist_dir, &name, &pl_path) {
-            Ok(p) => p,
+        let pl_path = stored_playlist_path(&playlist_dir, &name);
+        let mut entries = match read_m3u_for_edit(&pl_path) {
+            Ok(e) => e,
             Err(e) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_SYS,
@@ -856,21 +848,13 @@ pub async fn handle_searchaddpl_command(
             }
         };
 
-        if let Some(pos) = position
-            && pos as usize > paths.len()
-        {
+        let pos = position.map_or(entries.len(), |p| p as usize);
+        if pos > entries.len() {
             return ResponseBuilder::error(ACK_ERROR_ARG, 0, "searchaddpl", "Bad position");
         }
+        entries.splice(pos..pos, new_entries);
 
-        if let Some(pos) = position {
-            for (i, p) in new_paths.into_iter().enumerate() {
-                paths.insert(pos as usize + i, p);
-            }
-        } else {
-            paths.extend(new_paths);
-        }
-
-        match write_m3u_atomic(&pl_path, &paths) {
+        match write_m3u_atomic(&pl_path, &entries) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()
@@ -928,7 +912,7 @@ pub async fn handle_listplaylist_command(
             );
         };
         let paths = match read_playlist(&playlist_dir, &name) {
-            Ok(p) => p,
+            Ok(p) => entry_uris(p),
             Err(_) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_NO_EXIST,
@@ -1002,8 +986,8 @@ pub async fn handle_listplaylistinfo_command(
                 );
             }
         };
-        let paths = match read_playlist(&playlist_dir, &name) {
-            Ok(p) => p,
+        let entries = match read_playlist(&playlist_dir, &name) {
+            Ok(e) => e,
             Err(_) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_NO_EXIST,
@@ -1013,34 +997,25 @@ pub async fn handle_listplaylistinfo_command(
                 );
             }
         };
-        // Extended M3U (#EXTINF) metadata, used only as a fallback below for
-        // entries the database doesn't know about (typically remote URLs).
-        let ext_meta = parse_extm3u_metadata(&playlist_dir, &name);
         let db = match open_db(&state, "listplaylistinfo") {
             Ok(d) => d,
             Err(e) => return e,
         };
 
-        let total = paths.len();
-        let (start, end) = if let Some((s, e)) = range {
-            (s as usize, (e as usize).min(total))
-        } else {
-            (0, total)
-        };
-        let start = start.min(total);
-        let end = end.min(total);
+        let entries = apply_range(&entries, range);
+        let paths: Vec<String> = entries.iter().map(|e| e.uri.clone()).collect();
 
-        let on_demand =
-            handle.block_on(lookup_on_demand_entries(&state.sources, &paths[start..end]));
+        let on_demand = handle.block_on(lookup_on_demand_entries(&state.sources, &paths));
         // Filesystem mode: local entries are read from disk (`None` for every
         // other path, which the database lookup below answers).
-        let live = state.lookup_songs(None, &paths[start..end]);
+        let live = state.lookup_songs(None, &paths);
         let mut resp = ResponseBuilder::new();
-        for (i, path) in paths.iter().enumerate().take(end).skip(start) {
+        for (entry, live) in entries.iter().zip(&live) {
+            let path = &entry.uri;
             // On-demand source entries are never in the database: use what
             // the source's `lookup` returned (absent on failure -> falls
             // through to the #EXTINF / bare `file:` fallbacks below).
-            if let Some(song) = on_demand.get(path.as_str()).or(live[i - start].as_ref()) {
+            if let Some(song) = on_demand.get(path.as_str()).or(live.as_ref()) {
                 resp.song(song, None, None, None);
                 continue;
             }
@@ -1049,31 +1024,11 @@ pub async fn handle_listplaylistinfo_command(
                     // Database entry always wins over playlist-provided metadata.
                     resp.song(&songs[0], None, None, None);
                 }
+                // No database record (e.g. a remote URL): fall back to the
+                // playlist's own #EXTINF title/duration, mirroring MPD's
+                // ExtM3uPlaylistPlugin.
                 _ => {
-                    match ext_meta
-                        .as_ref()
-                        .and_then(|m| m.get(i))
-                        .and_then(|e| e.as_ref())
-                    {
-                        Some(meta) => {
-                            // No database record (e.g. a remote URL): fall back to
-                            // the playlist's own #EXTINF title/duration, mirroring
-                            // MPD's ExtM3uPlaylistPlugin.
-                            let mut song = crate::helpers::create_stream_song(path);
-                            if let Some(secs) = meta.duration_secs {
-                                song.duration = Some(std::time::Duration::from_secs(secs as u64));
-                            }
-                            if let Some(title) = &meta.title {
-                                song.tags
-                                    .push((std::borrow::Cow::Borrowed("title"), title.clone()));
-                            }
-                            resp.song(&song, None, None, None);
-                        }
-                        None => {
-                            // Song not in DB — emit just the file path like MPD does for unknown tracks
-                            resp.field("file", path);
-                        }
-                    }
+                    resp.song(&entry_song(entry), None, None, None);
                 }
             }
         }
@@ -1084,6 +1039,56 @@ pub async fn handle_listplaylistinfo_command(
         Ok(resp) => resp,
         Err(_) => internal_error("listplaylistinfo"),
     }
+}
+
+/// Entries `playlistadd` stores for `uri`: a stream, a song, or every song
+/// below a directory.
+fn entries_for_uri(state: &AppState, uri: &str) -> Result<Vec<PlaylistEntry>, String> {
+    if crate::helpers::is_stream_uri(uri) {
+        // A network stream (radio) is not in the database: store the URL
+        // itself, as `add` queues it.
+        return Ok(vec![PlaylistEntry::bare(uri.to_string())]);
+    }
+    let db = open_db(state, "playlistadd")?;
+    let live = state.live_for(uri);
+    let mut entries = Vec::new();
+    if let Some(live) = &live {
+        // Filesystem mode: the file, or every file below the directory. A file
+        // whose tags cannot be read is stored by its path alone.
+        let files = if live.file(uri).is_some() {
+            vec![uri.to_string()]
+        } else {
+            live.files_under(uri)
+                .map_err(|e| super::database::directory_lookup_ack("playlistadd", &e))?
+        };
+        let songs = state.lookup_songs(None, &files);
+        entries.extend(
+            files
+                .into_iter()
+                .zip(&songs)
+                .map(|(file, song)| match song {
+                    Some(song) => playlist_entry(song),
+                    None => PlaylistEntry::bare(file),
+                }),
+        );
+    }
+    // The database: a song or directory prefix, or the remote catalog at the
+    // root in filesystem mode.
+    if live.is_none() || uri.is_empty() {
+        let songs = db
+            .find_songs_by_prefix(uri)
+            .map_err(|e| sys_error("playlistadd", e))?;
+        entries.extend(songs.iter().map(playlist_entry));
+    }
+    if entries.is_empty() {
+        return Err(ResponseBuilder::error(
+            ACK_ERROR_NO_EXIST,
+            0,
+            "playlistadd",
+            "No such directory",
+        ));
+    }
+    Ok(entries)
 }
 
 pub async fn handle_playlistadd_command(
@@ -1129,10 +1134,17 @@ pub async fn handle_playlistadd_command(
             }
         };
 
+        // Collected before the lock is taken: in filesystem mode this reads every
+        // added file.
+        let new_entries = match on_demand_songs {
+            Some(songs) => Ok(songs.iter().map(playlist_entry).collect()),
+            None => entries_for_uri(&state, &uri),
+        };
+
         let _guard = lock_playlist_edits();
-        let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
-        let mut paths = match read_m3u_for_edit(&playlist_dir, &name, &pl_path) {
-            Ok(p) => p,
+        let pl_path = stored_playlist_path(&playlist_dir, &name);
+        let mut entries = match read_m3u_for_edit(&pl_path) {
+            Ok(e) => e,
             Err(e) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_SYS,
@@ -1143,71 +1155,20 @@ pub async fn handle_playlistadd_command(
             }
         };
 
-        // Bound-check POSITION against the playlist's current size ahead of
-        // any lookup, matching MPD's `handle_playlistadd_position` (checked
-        // once, before either the scheme-URI or database-search path runs).
-        if let Some(pos) = position
-            && pos as usize > paths.len()
-        {
+        // A bad POSITION is reported before a failed lookup, matching MPD's
+        // `handle_playlistadd_position`.
+        let pos = position.map_or(entries.len(), |p| p as usize);
+        if pos > entries.len() {
             return ResponseBuilder::error(ACK_ERROR_ARG, 0, "playlistadd", "Bad position");
         }
 
-        let db = match open_db(&state, "playlistadd") {
-            Ok(d) => d,
-            Err(e) => return e,
+        let new_entries = match new_entries {
+            Ok(e) => e,
+            Err(resp) => return resp,
         };
+        entries.splice(pos..pos, new_entries);
 
-        let no_such_directory =
-            || ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "playlistadd", "No such directory");
-        // Collect new paths to insert/append (matching MPD behavior)
-        let new_paths: Vec<String> = if let Some(songs) = on_demand_songs {
-            songs.iter().map(|s| s.path.to_string()).collect()
-        } else if crate::helpers::is_stream_uri(&uri) {
-            // A network stream (radio) is not in the database: store the URL
-            // itself, as `add` queues it.
-            vec![crate::helpers::create_stream_song(&uri).path.to_string()]
-        } else if let Some(live) = state.live_for(&uri) {
-            // Filesystem mode: the file, or every file below the directory
-            // (the root also takes the remote catalog, as from the database).
-            // Only paths are stored, so no file is read.
-            let mut found = if live.file(&uri).is_some() {
-                vec![uri.clone()]
-            } else {
-                match live.files_under(&uri) {
-                    Ok(files) => files,
-                    Err(e) => return super::database::directory_lookup_ack("playlistadd", &e),
-                }
-            };
-            if uri.is_empty() {
-                match db.find_songs_by_prefix("") {
-                    Ok(songs) => found.extend(songs.iter().map(|s| s.path.to_string())),
-                    Err(e) => return sys_error("playlistadd", e),
-                }
-            }
-            if found.is_empty() {
-                return no_such_directory();
-            }
-            found
-        } else {
-            // Song or directory prefix in the database.
-            match db.find_songs_by_prefix(&uri) {
-                Ok(s) if !s.is_empty() => s.iter().map(|s| s.path.to_string()).collect(),
-                Ok(_) => return no_such_directory(),
-                Err(e) => {
-                    return sys_error("playlistadd", e);
-                }
-            }
-        };
-        if let Some(pos) = position {
-            let pos = pos as usize;
-            for (i, p) in new_paths.into_iter().enumerate() {
-                paths.insert(pos + i, p);
-            }
-        } else {
-            paths.extend(new_paths);
-        }
-
-        match write_m3u_atomic(&pl_path, &paths) {
+        match write_m3u_atomic(&pl_path, &entries) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()
@@ -1242,7 +1203,7 @@ pub async fn handle_playlistclear_command(state: &AppState, name: &str) -> Strin
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
         let _guard = lock_playlist_edits();
-        let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
+        let pl_path = stored_playlist_path(&playlist_dir, &name);
         if !pl_path.exists() {
             return ResponseBuilder::error(
                 ACK_ERROR_NO_EXIST,
@@ -1290,8 +1251,9 @@ pub async fn handle_playlistdelete_command(
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
         let _guard = lock_playlist_edits();
-        let mut paths = match read_m3u_playlist(&playlist_dir, &name) {
-            Ok(p) => p,
+        let pl_path = stored_playlist_path(&playlist_dir, &name);
+        let mut entries = match read_parsed_playlist(&pl_path) {
+            Ok(e) => e,
             Err(_) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_NO_EXIST,
@@ -1306,13 +1268,12 @@ pub async fn handle_playlistdelete_command(
         // single index one past the end is accepted as a no-op removal).
         let (start, end) = range;
         let start = start as usize;
-        if start > paths.len() {
+        if start > entries.len() {
             return ResponseBuilder::error(ACK_ERROR_ARG, 0, "playlistdelete", "Bad song index");
         }
-        let end = (end as usize).min(paths.len());
-        paths.drain(start..end);
-        let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
-        match write_m3u_atomic(&pl_path, &paths) {
+        let end = (end as usize).min(entries.len());
+        entries.drain(start..end);
+        match write_m3u_atomic(&pl_path, &entries) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()
@@ -1371,8 +1332,9 @@ pub async fn handle_playlistmove_command(
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
         let _guard = lock_playlist_edits();
-        let mut paths = match read_m3u_playlist(&playlist_dir, &name) {
-            Ok(p) => p,
+        let pl_path = stored_playlist_path(&playlist_dir, &name);
+        let mut entries = match read_parsed_playlist(&pl_path) {
+            Ok(e) => e,
             Err(_) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_NO_EXIST,
@@ -1388,15 +1350,14 @@ pub async fn handle_playlistmove_command(
         let (start, end) = from;
         let (start, end) = (start as usize, end as usize);
         let to = to as usize;
-        let total = paths.len();
+        let total = entries.len();
         let count = end - start;
         if end > total || to > total - count {
             return ResponseBuilder::error(ACK_ERROR_ARG, 0, "playlistmove", "Bad range");
         }
-        let moved: Vec<String> = paths.drain(start..end).collect();
-        paths.splice(to..to, moved);
-        let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
-        match write_m3u_atomic(&pl_path, &paths) {
+        let moved: Vec<PlaylistEntry> = entries.drain(start..end).collect();
+        entries.splice(to..to, moved);
+        match write_m3u_atomic(&pl_path, &entries) {
             Ok(_) => {
                 notify_stored_playlist(&state);
                 ResponseBuilder::new().ok()
@@ -1431,7 +1392,7 @@ pub async fn handle_rm_command(state: &AppState, name: &str) -> String {
     let name = name.to_string();
     match tokio::task::spawn_blocking(move || {
         let _guard = lock_playlist_edits();
-        let pl_path = Path::new(&playlist_dir).join(format!("{name}.m3u"));
+        let pl_path = stored_playlist_path(&playlist_dir, &name);
         if !pl_path.exists() {
             return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "rm", "No such playlist");
         }
@@ -1475,14 +1436,15 @@ pub async fn handle_rename_command(state: &AppState, from: &str, to: &str) -> St
     let to = to.to_string();
     match tokio::task::spawn_blocking(move || {
         let _guard = lock_playlist_edits();
-        let from_path = Path::new(&playlist_dir).join(format!("{from}.m3u"));
-        let to_path = Path::new(&playlist_dir).join(format!("{to}.m3u"));
+        let from_path = stored_playlist_path(&playlist_dir, &from);
         if !from_path.exists() {
             return ResponseBuilder::error(ACK_ERROR_NO_EXIST, 0, "rename", "No such playlist");
         }
-        if to_path.exists() {
+        if stored_playlist_path(&playlist_dir, &to).exists() {
             return ResponseBuilder::error(ACK_ERROR_EXIST, 0, "rename", "Playlist exists already");
         }
+        let suffix = from_path.extension().unwrap_or_default().to_string_lossy();
+        let to_path = from_path.with_file_name(format!("{to}.{suffix}"));
         match std::fs::rename(&from_path, &to_path) {
             Ok(_) => {
                 notify_stored_playlist(&state);
@@ -1528,7 +1490,7 @@ pub async fn handle_searchplaylist_command(
             }
         };
         let paths = match read_playlist(&playlist_dir, &name) {
-            Ok(p) => p,
+            Ok(p) => entry_uris(p),
             Err(_) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_NO_EXIST,
@@ -1610,8 +1572,8 @@ pub async fn handle_playlistlength_command(state: &AppState, name: &str) -> Stri
                 );
             }
         };
-        let paths = match read_playlist(&playlist_dir, &name) {
-            Ok(p) => p,
+        let entries = match read_playlist(&playlist_dir, &name) {
+            Ok(e) => e,
             Err(_) => {
                 return ResponseBuilder::error(
                     ACK_ERROR_NO_EXIST,
@@ -1626,17 +1588,24 @@ pub async fn handle_playlistlength_command(state: &AppState, name: &str) -> Stri
             Err(e) => return e,
         };
 
-        // Every entry counts, known or not; only known songs add playtime.
-        let total_duration: f64 = state
-            .lookup_songs(Some(&db), &paths)
+        // Every entry counts, known or not; only known lengths add playtime.
+        // As in MPD, `#EXTINF` wins over the song's own length, even when it
+        // says "unknown"; only local songs without it are looked up.
+        let unknown: Vec<&str> = entries
             .iter()
-            .flatten()
-            .filter_map(|song| song.duration)
+            .filter(|e| !has_extinf(e))
+            .map(|e| e.uri.as_str())
+            .collect();
+        let songs = state.lookup_songs(Some(&db), &unknown);
+        let total_duration: f64 = entries
+            .iter()
+            .filter_map(|e| e.duration)
+            .chain(songs.iter().flatten().filter_map(|song| song.duration))
             .map(|d| d.as_secs_f64())
             .sum();
 
         let mut resp = ResponseBuilder::new();
-        resp.field("songs", paths.len().to_string());
+        resp.field("songs", entries.len().to_string());
         resp.field("playtime", round_playtime_secs(total_duration));
         resp.ok()
     })
@@ -1650,6 +1619,7 @@ pub async fn handle_playlistlength_command(state: &AppState, name: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn playlistlength_playtime_is_whole_seconds() {
@@ -1676,14 +1646,14 @@ mod tests {
         );
         let dir = tmp.path().to_str().unwrap();
 
-        let paths = read_m3u_playlist(dir, "radio").unwrap();
-        assert_eq!(paths, vec!["http://example.com/stream.mp3".to_string()]);
-
-        let meta = parse_extm3u_metadata(dir, "radio").unwrap();
-        assert_eq!(meta.len(), 1);
-        let entry = meta[0].as_ref().unwrap();
-        assert_eq!(entry.title.as_deref(), Some("Artist - Title"));
-        assert_eq!(entry.duration_secs, Some(123));
+        assert_eq!(
+            read_playlist(dir, "radio").unwrap(),
+            [PlaylistEntry {
+                uri: "http://example.com/stream.mp3".to_string(),
+                title: Some("Artist - Title".to_string()),
+                duration: Some(Duration::from_secs(123)),
+            }]
+        );
     }
 
     #[test]
@@ -1696,14 +1666,12 @@ mod tests {
         );
         let dir = tmp.path().to_str().unwrap();
 
-        let meta = parse_extm3u_metadata(dir, "radio").unwrap();
-        assert_eq!(meta.len(), 2);
-        let first = meta[0].as_ref().unwrap();
-        assert_eq!(first.duration_secs, None);
-        assert_eq!(first.title.as_deref(), Some("Live Stream"));
-        let second = meta[1].as_ref().unwrap();
-        assert_eq!(second.duration_secs, None);
-        assert_eq!(second.title.as_deref(), Some("Zero Duration"));
+        let entries = read_playlist(dir, "radio").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].duration, None);
+        assert_eq!(entries[0].title.as_deref(), Some("Live Stream"));
+        assert_eq!(entries[1].duration, None);
+        assert_eq!(entries[1].title.as_deref(), Some("Zero Duration"));
     }
 
     #[test]
@@ -1712,10 +1680,32 @@ mod tests {
         write_playlist(tmp.path(), "radio", "#EXTM3U\n#EXTINF:120,Dangling Entry\n");
         let dir = tmp.path().to_str().unwrap();
 
-        let paths = read_m3u_playlist(dir, "radio").unwrap();
-        assert!(paths.is_empty());
-        let meta = parse_extm3u_metadata(dir, "radio").unwrap();
-        assert!(meta.is_empty());
+        assert!(read_playlist(dir, "radio").unwrap().is_empty());
+    }
+
+    #[test]
+    fn written_m3u_parses_back_unchanged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let entry = |uri: &str, title: Option<&str>, secs: Option<u64>| PlaylistEntry {
+            uri: uri.to_string(),
+            title: title.map(str::to_string),
+            duration: secs.map(Duration::from_secs),
+        };
+        let mut entries = vec![
+            entry("both.mp3", Some("Artist - Title, Part 1"), Some(215)),
+            entry("title.mp3", Some("Title"), None),
+            entry("length.mp3", None, Some(5)),
+            entry("neither.mp3", None, None),
+            entry("http://radio.example/a", Some("Station"), None),
+            entry("http://radio.example/b", None, None),
+            entry("break.mp3", Some("One\r\nTwo"), Some(1)),
+        ];
+        write_m3u_atomic(&tmp.path().join("list.m3u"), &entries).unwrap();
+        entries[6].title = Some("One  Two".to_string());
+        assert_eq!(
+            read_playlist(tmp.path().to_str().unwrap(), "list").unwrap(),
+            entries
+        );
     }
 
     #[test]
@@ -1724,14 +1714,10 @@ mod tests {
         write_playlist(tmp.path(), "list", "# a comment\nsong1.mp3\n\nsong2.mp3\n");
         let dir = tmp.path().to_str().unwrap();
 
-        let paths = read_m3u_playlist(dir, "list").unwrap();
         assert_eq!(
-            paths,
-            vec!["song1.mp3".to_string(), "song2.mp3".to_string()]
+            read_playlist(dir, "list").unwrap(),
+            ["song1.mp3", "song2.mp3"].map(|uri| PlaylistEntry::bare(uri.to_string()))
         );
-        // No #EXTM3U header: no extended metadata parsed at all (falls back
-        // to the plain M3uPlaylistPlugin path, exactly like before).
-        assert!(parse_extm3u_metadata(dir, "list").is_none());
     }
 
     #[tokio::test]

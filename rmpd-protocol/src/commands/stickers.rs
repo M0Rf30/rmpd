@@ -155,9 +155,7 @@ fn playlist_exists(state: &AppState, name: &str) -> Result<bool, String> {
     if super::playlists::validate_playlist_name(name).is_err() {
         return Ok(false);
     }
-    Ok(std::path::Path::new(dir)
-        .join(format!("{name}.m3u"))
-        .is_file())
+    Ok(super::playlists::stored_playlist_path(dir, name).is_file())
 }
 
 /// Validate a command URI for `domain` and return the URI to key the sticker
