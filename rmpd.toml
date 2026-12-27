@@ -190,7 +190,8 @@ resampler_quality = "sinc_medium"
 # DSD over PCM (DoP) for DSD files. "no" = always convert to PCM (default,
 # works on any DAC); "yes" = always send native DSD via DoP (needs a DoP DAC on
 # a bit-perfect path — set `device` below); "auto" = DoP only when `device` is
-# set. The RMPD_DOP env var overrides this.
+# set. The RMPD_DOP env var overrides this. Native DSD over PipeWire is
+# separate: set `dsd = "yes"` on a type = "pipewire" output (see below).
 dop = "no"
 # Output device id (ALSA PCM name). Empty/unset = system default (PipeWire),
 # whose graph rate (often 48 kHz) is used for PCM and DSD-to-PCM — rmpd does NOT
@@ -280,11 +281,27 @@ enabled = true
 # # Native PipeWire client output: opens the stream at the decoded rate and lets
 # # PipeWire follow/own the graph rate (no rmpd-side downsample, no double
 # # resample). Build with `cargo build --features pipewire`. Falls back to the
-# # cpal path automatically if the feature isn't compiled in.
+# # cpal path automatically if the feature isn't compiled in. `target` is a
+# # PipeWire node id or node name, like MPD's `target`.
+# # Set `dsd = "yes"` to offer native DSD (audio/dsd) to the sink. Native DSD
+# # is used only when this pipewire output is the sole enabled output. With
+# # other enabled outputs, rmpd logs a warning and skips native DSD; DSD plays
+# # through the existing path (DoP when enabled, otherwise DSD-to-PCM, which
+# # feeds every enabled output). Otherwise DSD tracks try native DSD
+# # first, then DoP/PCM if the sink rejects or does not accept it; a rejected
+# # sink is skipped for that target/name, rate, and channel count for 10
+# # minutes. `dsd` is independent of `dop`, which controls DoP for raw ALSA.
+# # Native DSD is bit-exact passthrough and a separate stream per DSD track:
+# # it bypasses DSP filters (global or per-output) and does not use crossfade
+# # or gapless look-ahead. Seeks, ranges, and CUE track offsets work.
+# # Volume and ReplayGain are not applied; set volume to 100% and disable
+# # ReplayGain for bit-exact output (rmpd logs a warning on non-unity gain).
 # [[output]]
 # name = "PipeWire"
 # type = "pipewire"
 # enabled = true
+# dsd = "yes"
+# target = "alsa_output.usb-SABAJ_USB_AUDIO-00.analog-stereo"
 #
 # # Per-output volume control (MPD's mixer_type). Default = "software" (rmpd's
 # # own gain stage). "hardware" drives the device's own mixer (ALSA simple

@@ -256,6 +256,23 @@ fn setting_str(table: &toml::Table, key: &str) -> Option<String> {
     }
 }
 
+/// Parse a boolean setting from a flattened settings table: a TOML boolean,
+/// an integer (`0` = false, anything else = true), or one of the strings
+/// `true`/`false`/`yes`/`no`/`1`/`0`/`on`/`off` (case-insensitive). Returns
+/// `default` when absent or unparsable.
+fn setting_bool(table: &toml::Table, key: &str, default: bool) -> bool {
+    match table.get(key) {
+        Some(toml::Value::Boolean(b)) => *b,
+        Some(toml::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" | "on" => true,
+            "false" | "no" | "0" | "off" => false,
+            _ => default,
+        },
+        Some(toml::Value::Integer(i)) => *i != 0,
+        _ => default,
+    }
+}
+
 impl OutputConfig {
     /// A synthesized default output (system audio via cpal). Used when no
     /// `[[output]]` blocks are configured.
@@ -275,6 +292,14 @@ impl OutputConfig {
     #[must_use]
     pub fn setting_str(&self, key: &str) -> Option<String> {
         setting_str(&self.settings, key)
+    }
+
+    /// Look up a boolean setting (`yes`/`no`, `on`/`off`, `true`/`false`,
+    /// `1`/`0`, or a TOML boolean/integer; case-insensitive). Returns `default`
+    /// when absent or unparsable.
+    #[must_use]
+    pub fn setting_bool(&self, key: &str, default: bool) -> bool {
+        setting_bool(&self.settings, key, default)
     }
 }
 
@@ -375,21 +400,12 @@ impl ArtworkConfig {
         setting_str(&self.settings, key)
     }
 
-    /// Look up a boolean setting (`true`/`false`, or the strings
-    /// `"true"`/`"false"`/`"yes"`/`"no"`/`"1"`/`"0"`); `default` when absent
-    /// or unparsable.
+    /// Look up a boolean setting (`yes`/`no`, `on`/`off`, `true`/`false`,
+    /// `1`/`0`, or a TOML boolean/integer; case-insensitive). Returns `default`
+    /// when absent or unparsable.
     #[must_use]
     pub fn setting_bool(&self, key: &str, default: bool) -> bool {
-        match self.settings.get(key) {
-            Some(toml::Value::Boolean(b)) => *b,
-            Some(toml::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "yes" | "1" | "on" => true,
-                "false" | "no" | "0" | "off" => false,
-                _ => default,
-            },
-            Some(toml::Value::Integer(i)) => *i != 0,
-            _ => default,
-        }
+        setting_bool(&self.settings, key, default)
     }
 }
 
@@ -1469,14 +1485,7 @@ impl Config {
             if !out.enabled {
                 continue;
             }
-            let yes = match out.settings.get("dop") {
-                Some(toml::Value::Boolean(b)) => *b,
-                Some(toml::Value::String(s)) => {
-                    matches!(s.trim(), "yes" | "true" | "1" | "on")
-                }
-                _ => false,
-            };
-            if yes {
+            if out.setting_bool("dop", false) {
                 return DopMode::Yes;
             }
         }
@@ -2051,6 +2060,80 @@ port = 6611
         c.output.push(output_block(false));
         assert_eq!(c.dop_mode(), DopMode::No);
         assert_eq!(c.output_device(), None);
+    }
+
+    #[test]
+    fn output_setting_bool_parses_common_spellings() {
+        let mut out = output_block(false);
+        assert!(!out.setting_bool("missing", false));
+        assert!(out.setting_bool("missing", true));
+        assert!(out.setting_bool("dop", false));
+
+        out.settings
+            .insert("dop".to_owned(), toml::Value::String("  YeS ".to_owned()));
+        assert!(out.setting_bool("dop", false));
+
+        out.settings
+            .insert("dop".to_owned(), toml::Value::Boolean(false));
+        assert!(!out.setting_bool("dop", true));
+
+        out.settings
+            .insert("dop".to_owned(), toml::Value::Integer(2));
+        assert!(out.setting_bool("dop", false));
+
+        out.settings
+            .insert("dop".to_owned(), toml::Value::String("bogus".to_owned()));
+        assert!(out.setting_bool("dop", true));
+
+        out.settings
+            .insert("dop".to_owned(), toml::Value::String("off".to_owned()));
+        assert!(!out.setting_bool("dop", true));
+    }
+
+    #[test]
+    fn output_dop_is_case_insensitive() {
+        let mut c = Config::default();
+        let mut out = output_block(false);
+        out.enabled = true;
+        out.settings
+            .insert("dop".to_owned(), toml::Value::String("Yes".to_owned()));
+        c.output.push(out);
+        assert_eq!(c.dop_mode(), DopMode::Yes);
+    }
+
+    #[test]
+    fn audio_section_dop_overrides_output_block() {
+        let mut c = Config::default();
+        c.audio.dop = DopMode::Auto;
+        c.output.push(output_block(true));
+        assert_eq!(c.dop_mode(), DopMode::Auto);
+    }
+
+    #[test]
+    fn output_dop_false_spellings_do_not_enable_dop() {
+        for value in [
+            toml::Value::Boolean(false),
+            toml::Value::String("no".to_owned()),
+            toml::Value::String("off".to_owned()),
+            toml::Value::Integer(0),
+        ] {
+            let mut c = Config::default();
+            let mut out = output_block(true);
+            out.settings.insert("dop".to_owned(), value.clone());
+            c.output.push(out);
+            assert_eq!(c.dop_mode(), DopMode::No, "value: {value:?}");
+        }
+    }
+
+    #[test]
+    fn output_dop_accepts_boolean_and_integer_true() {
+        for value in [toml::Value::Boolean(true), toml::Value::Integer(1)] {
+            let mut c = Config::default();
+            let mut out = output_block(true);
+            out.settings.insert("dop".to_owned(), value.clone());
+            c.output.push(out);
+            assert_eq!(c.dop_mode(), DopMode::Yes, "value: {value:?}");
+        }
     }
 
     #[test]

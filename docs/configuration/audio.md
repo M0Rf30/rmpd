@@ -47,6 +47,32 @@ context.properties = {
 }
 ```
 
+`target` connects the stream to a specific sink, as in MPD: a numeric value
+is a PipeWire node id, anything else is a node name (`node.name`). Without
+it the stream follows PipeWire's default sink.
+
+Set `dsd = "yes"` on a `type = "pipewire"` output to offer native DSD
+(`audio/dsd`) to the sink. Native DSD is used only when that output is the
+sole enabled output. With other enabled outputs, rmpd logs a warning and
+skips native DSD; DSD tracks play through the existing path (DoP when
+enabled, otherwise DSD-to-PCM, which feeds every enabled output). For
+the sole output, DSD tracks try native DSD first, before DoP; if the sink
+rejects or does not accept the DSD format, they fall through to DoP or
+DSD-to-PCM. `dsd` is independent of `[audio].dop`, which still controls DoP.
+Native DSD is a separate bit-exact stream per DSD track:
+
+- It bypasses DSP filters (global or per-output). The output is still
+  selected when filters are configured; the filters are simply not applied.
+- Volume and ReplayGain are not applied to the native DSD stream. Set the
+  volume to 100% and ReplayGain to `off` for bit-exact output; rmpd logs a
+  warning when native DSD starts with a non-unity gain (volume not at 100% or
+  a ReplayGain gain scale other than 1.0).
+- It supports seeks, ranges, and CUE track offsets. It does not use crossfade
+  or gapless look-ahead. `target` applies the same way.
+- A sink that rejects DSD is skipped for the same target and output name,
+  rate, and channel count for 10 minutes, so subsequent DSD tracks fall back
+  without retrying the negotiation probe.
+
 `aplay -L` lists the ALSA device names. Starting rmpd with
 `RMPD_LIST_DEVICES=1` logs the devices it sees when playback starts; a
 `device` that matches none of them logs a warning and falls back to the

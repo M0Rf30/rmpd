@@ -24,7 +24,7 @@ use std::time::Duration;
 /// stream is considered dead.
 pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-const POLL: Duration = Duration::from_millis(2);
+pub(crate) const POLL: Duration = Duration::from_millis(2);
 
 /// Latest error reported by a stream's error callback (`None` while healthy),
 /// shared between the callback and the writing side.

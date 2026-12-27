@@ -33,6 +33,7 @@
 use crate::audio_output::{AudioOutput, PauseState};
 use crate::bounded_send::{ChunkPool, STALL_TIMEOUT, send_chunk};
 use crate::output::channel_depth;
+use crate::pipewire_target::{PipeWireTarget, node_name_for};
 use pipewire as pw;
 use playcore::control::OutputControl;
 use playcore::convert::{Chunk, GainRamp, SampleBuffer};
@@ -64,6 +65,8 @@ pub struct PipeWireOutput {
     node_name: String,
     /// Requested output buffer time; sizes the PCM sync-channel depth.
     buffer_time_ms: u32,
+    /// Optional PipeWire sink id or node name; `None` follows the default sink.
+    target: Option<PipeWireTarget>,
     pause_state: PauseState,
     /// Shared, lock-free pause/flush/gain state read directly by the
     /// process callback on the loop thread.
@@ -89,15 +92,13 @@ impl PipeWireOutput {
         buffer_time_ms: u32,
         control: Arc<OutputControl>,
     ) -> Result<Self> {
-        let node_name = if cfg.name.trim().is_empty() {
-            "rmpd".to_owned()
-        } else {
-            cfg.name.clone()
-        };
+        let node_name = node_name_for(&cfg.name);
+        let target = PipeWireTarget::for_output(cfg);
         Ok(Self {
             format,
             node_name,
             buffer_time_ms,
+            target,
             pause_state: PauseState::new(),
             control,
             sample_sender: None,
@@ -131,6 +132,7 @@ impl PipeWireOutput {
 
         let node_name = self.node_name.clone();
         let node_rate = node_rate(sample_rate);
+        let target = self.target.clone();
 
         let handle = std::thread::Builder::new()
             .name("rmpd-pipewire".to_owned())
@@ -160,18 +162,18 @@ impl PipeWireOutput {
                 );
                 let core = bail!(context.connect_rc(None), "connect to pipewire daemon");
 
+                let mut props = properties! {
+                    *pw::keys::MEDIA_TYPE => "Audio",
+                    *pw::keys::MEDIA_CATEGORY => "Playback",
+                    *pw::keys::MEDIA_ROLE => "Music",
+                    *pw::keys::NODE_NAME => node_name.as_str(),
+                    *pw::keys::NODE_RATE => node_rate.as_str(),
+                };
+                if let Some(target) = &target {
+                    target.apply(&mut props);
+                }
                 let stream = bail!(
-                    pw::stream::StreamBox::new(
-                        &core,
-                        &node_name,
-                        properties! {
-                            *pw::keys::MEDIA_TYPE => "Audio",
-                            *pw::keys::MEDIA_CATEGORY => "Playback",
-                            *pw::keys::MEDIA_ROLE => "Music",
-                            *pw::keys::NODE_NAME => node_name.as_str(),
-                            *pw::keys::NODE_RATE => node_rate.as_str(),
-                        },
-                    ),
+                    pw::stream::StreamBox::new(&core, &node_name, props),
                     "create pipewire stream"
                 );
 
@@ -260,10 +262,11 @@ impl PipeWireOutput {
                     };
                     let mut params = [pod];
 
+                    let target_id = target.as_ref().and_then(|target| target.connect_id());
                     bail!(
                         stream.connect(
                             pw::spa::utils::Direction::Output,
-                            None,
+                            target_id,
                             pw::stream::StreamFlags::AUTOCONNECT
                                 | pw::stream::StreamFlags::MAP_BUFFERS
                                 | pw::stream::StreamFlags::RT_PROCESS,
