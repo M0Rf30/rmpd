@@ -87,7 +87,8 @@ same volume `wpctl` and desktop volume controls show. That volume applies to
 every program playing there. With `software`, only rmpd's own sound changes.
 50% here is 50% in `wpctl`, because both use PipeWire's cubic scale. rmpd also
 picks up volume changes made by other programs, and follows the default sink
-when you switch to another one.
+when you switch to another one. Setting the volume gives every channel the same
+level, so a left/right balance set on the sink is lost.
 
 The reported volume comes from the active mixer; an unavailable mixer type logs
 a warning and falls back to `software`. With
