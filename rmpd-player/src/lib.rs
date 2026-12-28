@@ -26,6 +26,7 @@ pub mod pipewire_mixer;
 #[cfg(all(feature = "pipewire", target_os = "linux"))]
 pub mod pipewire_output;
 pub mod recorder_output;
+mod remote_open;
 pub mod shout_output;
 
 pub use cpal_utils::set_output_device;
