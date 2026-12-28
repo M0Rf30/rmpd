@@ -22,7 +22,9 @@ pub struct PlaylistEntry {
 }
 
 impl PlaylistEntry {
-    fn bare(uri: String) -> Self {
+    /// Entry with a location only.
+    #[must_use]
+    pub fn bare(uri: String) -> Self {
         Self {
             uri,
             title: None,
@@ -96,16 +98,24 @@ fn strip_file_uri_prefix(value: &str) -> String {
 // ─── M3U / extended M3U ──────────────────────────────────────────────────────
 
 /// Plain and extended M3U. `#EXTINF` metadata is attached only when the first
-/// line is exactly `#EXTM3U` (mirrors MPD's `ExtM3uPlaylistPlugin`).
+/// line is exactly `#EXTM3U` (mirrors MPD's `ExtM3uPlaylistPlugin`). A
+/// leading byte order mark is skipped.
 pub struct M3uParser;
 
-/// Parse the payload of an `#EXTINF:` line: `<duration>,<title>` split on the
-/// first comma. Returns `(title, duration)`; `None` when malformed or when
-/// the line carries no information. A duration <= 0 means "unknown".
+/// Parse the payload of an `#EXTINF:` line: `<duration>[ <attributes>],<title>`,
+/// where quoted attribute values may contain commas. Returns
+/// `(title, duration)`; `None` when malformed or when the line carries no
+/// information. A duration <= 0 means "unknown".
 fn extm3u_parse_tag(line: &str) -> Option<(Option<String>, Option<Duration>)> {
-    let comma = line.find(',')?;
-    let duration: i64 = line[..comma].trim().parse().ok()?;
-    let duration = (duration > 0).then(|| Duration::from_secs(duration.unsigned_abs()));
+    let mut quoted = false;
+    let comma = line.find(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    })?;
+    let secs: f64 = line[..comma].split_whitespace().next()?.parse().ok()?;
+    let duration = Duration::try_from_secs_f64(secs)
+        .ok()
+        .filter(|d| !d.is_zero());
     let title = line[comma + 1..].trim_start();
     let title = (!title.is_empty()).then(|| title.to_string());
     if title.is_none() && duration.is_none() {
@@ -133,6 +143,7 @@ impl PlaylistParser for M3uParser {
     }
 
     fn parse(&self, _base_uri: &str, content: &str) -> Vec<PlaylistEntry> {
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let mut lines = content.lines().peekable();
         let extended = lines.peek().is_some_and(|l| l.trim_end() == "#EXTM3U");
         let mut out = Vec::new();
@@ -375,6 +386,43 @@ mod tests {
         assert_eq!(e[1].title.as_deref(), Some("Live"));
         assert_eq!(e[2].title, None);
         assert_eq!(e[2].duration, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn m3u_extinf_with_attributes_or_a_fraction() {
+        let parse = |tag: &str| {
+            let e = M3uParser.parse("", &format!("#EXTM3U\n#EXTINF:{tag}\na.mp3\n"));
+            assert_eq!(e.len(), 1);
+            (e[0].title.clone(), e[0].duration)
+        };
+        let title = Some("Station, Live".to_string());
+        assert_eq!(
+            parse("-1 tvg-id=\"x\",Station, Live"),
+            (title.clone(), None)
+        );
+        assert_eq!(
+            parse("60 group-title=\"a, b\" tvg-id=\"x\",Station, Live"),
+            (title.clone(), Some(Duration::from_secs(60)))
+        );
+        assert_eq!(
+            parse("215.5,Station, Live"),
+            (title, Some(Duration::from_millis(215_500)))
+        );
+        for tag in ["x,Title", ",Title", "5", "-1 tvg-id=\"x,Title"] {
+            assert_eq!(parse(tag), (None, None), "{tag}");
+        }
+    }
+
+    #[test]
+    fn m3u_byte_order_mark_is_skipped() {
+        let e = M3uParser.parse("", "\u{feff}#EXTM3U\n#EXTINF:5,Title\na.mp3\n");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].uri, "a.mp3");
+        assert_eq!(e[0].title.as_deref(), Some("Title"));
+        assert_eq!(e[0].duration, Some(Duration::from_secs(5)));
+
+        let plain = M3uParser.parse("", "\u{feff}a.mp3\n");
+        assert_eq!(plain[0].uri, "a.mp3");
     }
 
     #[test]
