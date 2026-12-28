@@ -6,9 +6,8 @@ use crate::dop_output::DopOutput;
 use crate::mixer::{MixerError, MixerSet};
 use crate::output::CpalOutput;
 use crate::output_control::OutputGains;
-use crate::remote_open::RemoteOpen;
+use crate::remote_open::{PlaybackDecoder, RemoteOpen, matches_format};
 use parking_lot::Mutex;
-use playcore::SymphoniaDecoder;
 use playcore::control::OutputControl;
 use playcore::crossfade::{self, can_cross_fade_song};
 use playcore::dsd::{DopEncoder, dsd_output_target_rate, select_dsd_pcm_rate};
@@ -950,7 +949,7 @@ impl PlaybackEngine {
         // Shadow as mutable so per-song gain can be updated on in-thread advance.
         let mut gain_scale = gain_scale;
         // Open decoder (pass-through mode by default)
-        let mut decoder = crate::decoder::open_cancellable(path, &stop_flag)?;
+        let mut decoder = PlaybackDecoder::new(crate::decoder::open_cancellable(path, &stop_flag)?);
 
         // Overrides the cpal stream rate for DSD-to-PCM: drives the device at
         // its native rate and lets rmpd's own StreamResampler bridge the gap,
@@ -1339,9 +1338,10 @@ impl PlaybackEngine {
                         })
                     };
 
-                    // A remote song opens on its own thread ahead of the
-                    // window: waiting for its server here would starve the
-                    // outputs of the song still playing.
+                    // A remote song is opened, and its part of the fade
+                    // decoded, on its own thread ahead of the window: waiting
+                    // for its server here would starve the outputs of the song
+                    // still playing.
                     let open_lead = REMOTE_OPEN_LEAD_SECS * samples_per_second;
                     if cf_eligible && total_samples_played.saturating_add(open_lead) >= cf_start {
                         let slot = next_song.lock();
@@ -1352,14 +1352,19 @@ impl PlaybackEngine {
                             remote_open
                                 .take()
                                 .filter(|open| open.is_for(ps))
-                                .unwrap_or_else(|| RemoteOpen::start(ps, &stop_flag))
+                                .unwrap_or_else(|| {
+                                    // One chunk more than the window, so that
+                                    // the fade's last read is whole.
+                                    let samples = cf_window as usize + BUFFER_SIZE;
+                                    RemoteOpen::start(ps, samples, format, &stop_flag)
+                                })
                         });
                     }
 
                     if cf_eligible && total_samples_played >= cf_start {
                         // Claim the pre-fetched next song (destructive take).
                         // It is only taken once it is eligible and, if remote,
-                        // open: otherwise it stays in the slot, for a later
+                        // decoded far enough: otherwise it stays in the slot, for a later
                         // chunk or the gapless advance at end of stream.
                         let cf_claimed = next_song.lock().take_if(|ps| {
                             next_eligible(ps)
@@ -1368,15 +1373,9 @@ impl PlaybackEngine {
                                     _ => !RemoteOpen::is_remote(ps),
                                 }
                         });
-                        let cf_next = cf_claimed
-                            .and_then(|ps| {
-                                Self::open_next(ps, &mut remote_open, &stop_flag, format)
-                            })
-                            .map(|(mut dec, ps)| {
-                                // The incoming track may be a range of its file.
-                                Self::seek_to_range_start(&mut dec, ps.range);
-                                (dec, ps)
-                            });
+                        let cf_next = cf_claimed.and_then(|ps| {
+                            Self::open_next(ps, &mut remote_open, &stop_flag, format)
+                        });
 
                         if let Some((mut next_dec, ps)) = cf_next {
                             // ── Crossfade overlap loop ────────────────────
@@ -1425,6 +1424,13 @@ impl PlaybackEngine {
                             {
                                 let remaining = end_samples.saturating_sub(total_samples_played);
                                 window.min(usize::try_from(remaining).unwrap_or(usize::MAX))
+                            } else {
+                                window
+                            };
+                            // A MixRamp window can be longer than what was
+                            // decoded of a remote song: do not wait for more.
+                            let window = if RemoteOpen::is_remote(&ps) {
+                                window.min(next_dec.buffered().saturating_sub(BUFFER_SIZE))
                             } else {
                                 window
                             };
@@ -1735,7 +1741,6 @@ impl PlaybackEngine {
                             // The successor may be a range (CUE track) of its
                             // file; the previous song's range no longer applies.
                             range = ps.range;
-                            Self::seek_to_range_start(&mut decoder, range);
                             range_limit_samples =
                                 Self::range_limit(range, format.sample_rate, format.channels);
                             *current_song.lock() = Some((*ps.song).clone());
@@ -1925,29 +1930,31 @@ impl PlaybackEngine {
         Ok(())
     }
 
-    /// Open the claimed next song for an in-thread advance, using the decoder
-    /// `remote_open` has for it, if any. `None` when it cannot be opened or its
-    /// format differs from `format`, which the outputs were opened with.
+    /// Open the claimed next song, at the start of its range, for an in-thread
+    /// advance, using what `remote_open` has of it, if anything. `None` when it
+    /// cannot be opened or its format differs from `format`, which the outputs
+    /// were opened with.
     fn open_next(
         next: rmpd_core::playback::PlaybackSong,
         remote_open: &mut Option<RemoteOpen>,
         stop_flag: &Arc<AtomicBool>,
         format: rmpd_core::song::AudioFormat,
-    ) -> Option<(SymphoniaDecoder, rmpd_core::playback::PlaybackSong)> {
+    ) -> Option<(PlaybackDecoder, rmpd_core::playback::PlaybackSong)> {
         let decoder = match remote_open.take_if(|open| open.is_for(&next)) {
-            Some(open) => open.wait(),
+            Some(open) => open.wait()?,
             None => {
-                crate::decoder::open_cancellable(next.resolved_path.as_std_path(), stop_flag).ok()
+                let path = next.resolved_path.as_std_path();
+                let mut decoder =
+                    PlaybackDecoder::new(crate::decoder::open_cancellable(path, stop_flag).ok()?);
+                Self::seek_to_range_start(&mut decoder, next.range);
+                decoder
             }
-        }?;
-        let matches = !decoder.is_dsd()
-            && decoder.format().sample_rate == format.sample_rate
-            && decoder.format().channels == format.channels;
-        matches.then_some((decoder, next))
+        };
+        matches_format(&decoder, format).then_some((decoder, next))
     }
 
     /// Seek the first decoder to the start of its playback range, if any.
-    fn seek_to_range_start(decoder: &mut SymphoniaDecoder, range: Option<(f64, f64)>) {
+    pub(crate) fn seek_to_range_start(decoder: &mut PlaybackDecoder, range: Option<(f64, f64)>) {
         if let Some((start, _)) = range
             && start > 0.0
             && let Err(e) = decoder.seek(start)
@@ -1979,7 +1986,7 @@ impl PlaybackEngine {
     /// (`Player::SeekDecoder`: `if (seek_time > total_time) seek_time =
     /// total_time`) — the song then simply ends — rather than failing.
     fn seek_decoder(
-        decoder: &mut SymphoniaDecoder,
+        decoder: &mut PlaybackDecoder,
         range: Option<(f64, f64)>,
         position: f64,
     ) -> (Result<()>, f64) {
@@ -2003,14 +2010,14 @@ impl PlaybackEngine {
         } else {
             start + position
         };
-        (decoder.seek(target).map_err(Into::into), position)
+        (decoder.seek(target), position)
     }
 
     /// Carry out a `PlaybackCommand::Seek` (see [`Self::seek_decoder`]) and
     /// apply the outcome to the position bookkeeping.
     #[allow(clippy::too_many_arguments)]
     fn perform_seek(
-        decoder: &mut SymphoniaDecoder,
+        decoder: &mut PlaybackDecoder,
         range: Option<(f64, f64)>,
         position: f64,
         elapsed_before: Option<f64>,
@@ -2235,7 +2242,7 @@ impl PlaybackEngine {
     /// DoP rate, device busy, no DoP DAC) surfaces as an error so the caller can
     /// cleanly revert to PCM instead of aborting playback.
     fn setup_dop(
-        decoder: &SymphoniaDecoder,
+        decoder: &PlaybackDecoder,
         control: Arc<OutputControl>,
     ) -> Result<(DopEncoder, DopOutput)> {
         let dsd_sample_rate = decoder.sample_rate();
@@ -2277,7 +2284,7 @@ impl PlaybackEngine {
     /// DSD playback loop over an already-started DoP output.
     #[allow(clippy::too_many_arguments)]
     fn run_dsd_dop(
-        mut decoder: SymphoniaDecoder,
+        mut decoder: PlaybackDecoder,
         mut dop_encoder: DopEncoder,
         mut output: DopOutput,
         atomic_state: Arc<AtomicU8>,
@@ -3057,8 +3064,13 @@ mod tests {
         }
     }
 
-    /// Serve `body` over HTTP, answering each request once `release` is set.
-    fn serve_when_released(body: Vec<u8>, release: Arc<AtomicBool>) -> String {
+    /// Serve `body` over HTTP. Of each response, all but the first `early` bytes
+    /// of the body (or everything, if `None`) waits until `release` is set.
+    fn serve_when_released(
+        body: Vec<u8>,
+        early: Option<usize>,
+        release: Arc<AtomicBool>,
+    ) -> String {
         use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/next.wav", listener.local_addr().unwrap());
@@ -3074,37 +3086,48 @@ mod tests {
                             break;
                         }
                     }
-                    while !release.load(Ordering::Acquire) {
-                        thread::sleep(std::time::Duration::from_millis(5));
+                    let wait = || {
+                        while !release.load(Ordering::Acquire) {
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                    };
+                    if early.is_none() {
+                        wait();
                     }
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&body);
+                    let (first, rest) = body.split_at(early.unwrap_or(0));
+                    let _ = stream.write_all(first);
+                    wait();
+                    let _ = stream.write_all(rest);
                 });
             }
         });
         url
     }
 
-    /// Play a 20 s song from `position` with a 2 s crossfade into a 20 s song
-    /// on an HTTP server that answers once `release` is set.
+    /// Load a 20 s song, paused at `position`, with a 2 s crossfade into a 20 s song
+    /// on an HTTP server (see [`serve_when_released`] for `early`, `release`).
     async fn crossfade_into_remote(
         dir: &std::path::Path,
         position: f64,
+        early: Option<usize>,
         release: &Arc<AtomicBool>,
     ) -> (PlaybackEngine, EventBus) {
         let file = dir.join("current.wav");
         write_silent_wav(&file, 20);
-        let url = serve_when_released(std::fs::read(&file).unwrap(), release.clone());
+        let url = serve_when_released(std::fs::read(&file).unwrap(), early, release.clone());
         let (mut engine, bus, _) = test_engine("null");
         engine.set_crossfade(2);
         engine
             .play(playback_song("current.wav", &file))
             .await
             .unwrap();
+        // Paused, the decode thread stands still once it has answered the seek.
+        engine.set_pause(true).await.unwrap();
         engine.seek(position).await.unwrap();
         let mut next = playback_song(&url, std::path::Path::new(&url));
         Arc::make_mut(&mut next.song).duration = Some(std::time::Duration::from_secs(20));
@@ -3112,16 +3135,18 @@ mod tests {
         (engine, bus)
     }
 
-    #[tokio::test]
-    async fn slow_remote_next_song_does_not_hold_up_the_current_one() {
+    /// The current song is handed to the output up to its end while the server
+    /// holds back all but the first `early` bytes, and the next song follows
+    /// once it is released.
+    async fn assert_not_held_up(early: Option<usize>) {
         let tmp = tempfile::TempDir::new().unwrap();
         let release = Arc::new(AtomicBool::new(false));
-        let (mut engine, bus) = crossfade_into_remote(tmp.path(), 16.0, &release).await;
+        let (mut engine, bus) = crossfade_into_remote(tmp.path(), 9.0, early, &release).await;
         let mut rx = bus.subscribe();
-        // The song is heard past the start of the crossfade (18 s, plus at most
-        // one 0.5 s chunk) although the server has not answered.
+        let end = engine.total_play_time() + std::time::Duration::from_secs(11);
+        engine.set_pause(false).await.unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        while engine.get_elapsed_live().unwrap().as_secs_f64() < 18.7 {
+        while engine.total_play_time() < end {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the current song was held up"
@@ -3137,13 +3162,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_next_song_that_does_not_answer_does_not_hold_up_the_current_one() {
+        assert_not_held_up(None).await;
+    }
+
+    /// Half a second of the next song arrives, too little for the crossfade.
+    #[tokio::test]
+    async fn remote_next_song_that_stalls_does_not_hold_up_the_current_one() {
+        assert_not_held_up(Some(44 + 8000)).await;
+    }
+
+    #[tokio::test]
     async fn remote_next_song_opened_in_time_is_crossfaded() {
         let tmp = tempfile::TempDir::new().unwrap();
         let release = Arc::new(AtomicBool::new(true));
         // Decoding runs about 8 s ahead of what is heard, so from 6 s the server
         // has seconds, not milliseconds, to answer before the window at 18 s.
-        let (mut engine, bus) = crossfade_into_remote(tmp.path(), 6.0, &release).await;
+        let (mut engine, bus) = crossfade_into_remote(tmp.path(), 6.0, None, &release).await;
         let mut rx = bus.subscribe();
+        engine.set_pause(false).await.unwrap();
         wait_event(&mut rx, |e| {
             matches!(e, Event::AdvancedToNext).then_some(())
         })
