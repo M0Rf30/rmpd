@@ -2581,7 +2581,11 @@ mod tests {
 
     /// Write `seconds` of 8 kHz mono 16-bit silence as a WAV file.
     fn write_silent_wav(path: &std::path::Path, seconds: u32) {
-        let sample_rate: u32 = 8000;
+        write_wav(path, 8000, seconds, 0);
+    }
+
+    /// Write `seconds` of mono 16-bit samples, all at `level`, as a WAV file.
+    fn write_wav(path: &std::path::Path, sample_rate: u32, seconds: u32, level: i16) {
         let data_len = sample_rate * seconds * 2;
         let mut buf = Vec::with_capacity(44 + data_len as usize);
         buf.extend_from_slice(b"RIFF");
@@ -2596,7 +2600,7 @@ mod tests {
         buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
         buf.extend_from_slice(b"data");
         buf.extend_from_slice(&data_len.to_le_bytes());
-        buf.resize(44 + data_len as usize, 0);
+        buf.extend(level.to_le_bytes().repeat((data_len / 2) as usize));
         std::fs::write(path, buf).unwrap();
     }
 
@@ -2739,6 +2743,78 @@ mod tests {
             "finished after {:?}: the reused output stayed paused",
             started.elapsed()
         );
+    }
+
+    /// A crossfade that starts late, here through a seek into its window, is
+    /// shortened to what is left of the outgoing song: that song is faded out
+    /// by its end instead of being cut off partway through a full-length fade.
+    #[tokio::test]
+    async fn crossfade_starting_late_still_fades_the_song_out() {
+        const LEVEL: i16 = 16_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (tone, silence) = (dir.path().join("tone.wav"), dir.path().join("silence.wav"));
+        let recording = dir.path().join("recording.wav");
+        // 48 kHz keeps the gain steps, one per chunk, small.
+        write_wav(&tone, 48_000, 20, LEVEL);
+        write_wav(&silence, 48_000, 20, 0);
+
+        let (mut engine, _bus, _) = test_engine("null");
+        let output = |output_type: &str| OutputConfig {
+            output_type: output_type.to_owned(),
+            ..OutputConfig::cpal_default()
+        };
+        let mut recorder = output("recorder");
+        let path = recording.to_str().unwrap().to_owned();
+        recorder.settings.insert("path".to_owned(), path.into());
+        // The null output comes first, to pace playback.
+        engine.set_outputs(vec![output("null"), recorder]);
+        engine.set_crossfade(2);
+        engine.play(playback_song("tone.wav", &tone)).await.unwrap();
+        // Paused, so that playback cannot run on between these steps.
+        engine.pause().await.unwrap();
+        engine.seek(19.0).await.unwrap();
+        let mut next = playback_song("silence.wav", &silence);
+        Arc::make_mut(&mut next.song).duration = Some(std::time::Duration::from_secs(20));
+        engine.set_next_song(Some(next));
+        engine.set_pause(false).await.unwrap();
+
+        // The silent song adds nothing to the mix, so the recorded level is the
+        // tone's gain. Wait until the tone is over.
+        let is_silent = |s: &i16| s.unsigned_abs() < 100;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let recorded = loop {
+            let bytes = std::fs::read(&recording).unwrap_or_default();
+            let samples: Vec<i16> = bytes
+                .get(44..)
+                .unwrap_or_default()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
+            if samples.iter().any(|s| !is_silent(s)) && samples.last().is_some_and(is_silent) {
+                break samples;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the tone never ended: {} samples recorded",
+                samples.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        engine.stop().await.unwrap();
+
+        let end = recorded.iter().rposition(|s| !is_silent(s)).unwrap();
+        let gain = f32::from(recorded[end]) / f32::from(LEVEL);
+        assert!(gain < 0.2, "the song was cut off at a gain of {gain}");
+        // The fade fills the second that was left; its first chunk is still at
+        // full level.
+        let faded = recorded[..=end]
+            .iter()
+            .rev()
+            .take_while(|s| f32::from(**s) < f32::from(LEVEL) * 0.995)
+            .count();
+        assert!((40_000..=48_000).contains(&faded), "faded {faded} samples");
     }
 
     /// A range limit is a whole number of frames, so a range that does not
