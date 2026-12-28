@@ -3140,19 +3140,21 @@ mod tests {
     async fn remote_next_song_opened_in_time_is_crossfaded() {
         let tmp = tempfile::TempDir::new().unwrap();
         let release = Arc::new(AtomicBool::new(true));
-        let (mut engine, bus) = crossfade_into_remote(tmp.path(), 9.0, &release).await;
+        // Decoding runs about 8 s ahead of what is heard, so from 6 s the server
+        // has seconds, not milliseconds, to answer before the window at 18 s.
+        let (mut engine, bus) = crossfade_into_remote(tmp.path(), 6.0, &release).await;
         let mut rx = bus.subscribe();
         wait_event(&mut rx, |e| {
             matches!(e, Event::AdvancedToNext).then_some(())
         })
         .await;
-        // The new song's base is its position minus the 11 s handed out since
+        // The new song's base is its position minus the 14 s handed out since
         // the seek: 2 s of it were blended in, none after a gapless advance.
         let base = || f64::from_bits(engine.live_position_base_bits.load(Ordering::Acquire));
         while base() > 0.0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert!((base() + 9.0).abs() < 0.6, "base {}", base());
+        assert!((base() + 12.0).abs() < 0.6, "base {}", base());
         engine.stop().await.unwrap();
     }
 }
