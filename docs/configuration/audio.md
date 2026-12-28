@@ -64,10 +64,10 @@ Each `[[output]]` selects its volume control with `mixer_type`, like MPD:
 | `mixer_type` | Behaviour |
 |---|---|
 | `software` (default) | rmpd's own gain stage (unchanged behaviour) |
-| `hardware` | the output's native mixer — ALSA simple mixer for `cpal`/`alsa` outputs on Linux; build with `--features alsa-mixer` (reuses the `alsa` crate cpal already links, no extra native dependency). The software gain stays at 100%. |
+| `hardware` | the output's native mixer — ALSA simple mixer for `cpal`/`alsa` outputs on Linux; build with `--features alsa-mixer` (reuses the `alsa` crate cpal already links, no extra native dependency). For `pipewire` outputs it is the volume of PipeWire's default sink; build with `--features pipewire`. The software gain stays at 100%. |
 | `none` / `null` | no volume control: `setvol`/`volume` fail with `problems setting volume`, and `status`/`getvol` omit `volume` |
 
-Hardware mixers accept `mixer_device` (default: the card of the output's `hw:`
+The ALSA mixer accepts `mixer_device` (default: the card of the output's `hw:`
 device, else `default`), `mixer_control` (default: `PCM`, then `Master`) and
 `mixer_index` (default `0`). By default the volume is spread linearly over the
 control's steps.
@@ -81,6 +81,13 @@ control's lowest step, which is silent only when that step mutes. A range wider
 than the control stops at its lowest step that does not mute. The control must
 report dB values: if it does not, `setvol` fails and logs a warning naming the
 control.
+
+The PipeWire mixer has no settings. It sets the volume of the default sink, the
+same volume `wpctl` and desktop volume controls show. That volume applies to
+every program playing there. With `software`, only rmpd's own sound changes.
+50% here is 50% in `wpctl`, because both use PipeWire's cubic scale. rmpd also
+picks up volume changes made by other programs, and follows the default sink
+when you switch to another one.
 
 The reported volume comes from the active mixer; an unavailable mixer type logs
 a warning and falls back to `software`. With

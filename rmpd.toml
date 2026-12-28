@@ -288,7 +288,8 @@ enabled = true
 #
 # # Per-output volume control (MPD's mixer_type). Default = "software" (rmpd's
 # # own gain stage). "hardware" drives the device's own mixer (ALSA simple
-# # mixer; Linux, cpal/alsa outputs, build with `--features alsa-mixer`) and
+# # mixer; Linux, cpal/alsa outputs, build with `--features alsa-mixer`) or,
+# # for pipewire outputs, the volume of PipeWire's default sink, and
 # # keeps the software gain at 100%. "none" (alias "null") disables volume:
 # # `setvol` returns an error and `status` omits `volume`.
 # [[output]]
