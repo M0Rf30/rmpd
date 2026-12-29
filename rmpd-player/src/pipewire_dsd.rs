@@ -635,6 +635,7 @@ fn run_stream(
     if let Some(target) = &target {
         target.apply(&mut props);
     }
+    PipeWireTarget::pin_stream(&mut props);
     let stream = bail!(
         pw::stream::StreamBox::new(&core, &device_name, props),
         "create DSD stream"

@@ -23,10 +23,20 @@ pub(crate) enum PipeWireTarget {
 }
 
 impl PipeWireTarget {
-    /// PipeWire sink configured by an `[[output]]` block, if any.
+    /// PipeWire sink configured for the PCM stream by an `[[output]]` block.
     pub(crate) fn for_output(output: &OutputConfig) -> Option<Self> {
+        Self::for_key(output, "target")
+    }
+
+    /// PipeWire sink for the native DSD stream: `dsd_target` when set, else
+    /// `target`. Lets PCM go through a filter sink while DSD bypasses it.
+    pub(crate) fn for_dsd_output(output: &OutputConfig) -> Option<Self> {
+        Self::for_key(output, "dsd_target").or_else(|| Self::for_output(output))
+    }
+
+    fn for_key(output: &OutputConfig, key: &str) -> Option<Self> {
         output
-            .setting_str("target")
+            .setting_str(key)
             .and_then(|target| Self::parse(&target))
     }
 
@@ -57,6 +67,13 @@ impl PipeWireTarget {
             // feature; rmpd-player enables only v0_3_33.
             props.insert("target.object", name.as_str());
         }
+    }
+
+    /// Keep WirePlumber from replacing rmpd's stream target with the target it
+    /// remembers for the stream's key (`target.object` metadata overrides the
+    /// client property).
+    pub(crate) fn pin_stream(props: &mut PropertiesBox) {
+        props.insert("state.restore-target", "false");
     }
 }
 
@@ -113,5 +130,37 @@ mod tests {
 
         cfg.name = "  ".to_owned();
         assert_eq!(node_name_for(&cfg.name), "rmpd");
+    }
+
+    #[test]
+    fn dsd_target_overrides_target_for_native_dsd() {
+        let mut cfg = OutputConfig::cpal_default();
+        cfg.settings
+            .insert("target".to_owned(), toml::Value::String("ee_sink".into()));
+        assert_eq!(
+            PipeWireTarget::for_dsd_output(&cfg),
+            Some(PipeWireTarget::Name("ee_sink".into())),
+            "without dsd_target, DSD uses target"
+        );
+
+        cfg.settings.insert(
+            "dsd_target".to_owned(),
+            toml::Value::String("alsa_output.usb-SABAJ".into()),
+        );
+        assert_eq!(
+            PipeWireTarget::for_output(&cfg),
+            Some(PipeWireTarget::Name("ee_sink".into()))
+        );
+        assert_eq!(
+            PipeWireTarget::for_dsd_output(&cfg),
+            Some(PipeWireTarget::Name("alsa_output.usb-SABAJ".into()))
+        );
+    }
+
+    #[test]
+    fn pin_stream_stops_wireplumber_restoring_the_target() {
+        let mut props = PropertiesBox::new();
+        PipeWireTarget::pin_stream(&mut props);
+        assert_eq!(props.get("state.restore-target"), Some("false"));
     }
 }

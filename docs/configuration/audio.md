@@ -49,7 +49,17 @@ context.properties = {
 
 `target` connects the stream to a specific sink, as in MPD: a numeric value
 is a PipeWire node id, anything else is a node name (`node.name`). Without
-it the stream follows PipeWire's default sink.
+it the stream follows PipeWire's default sink. rmpd sets
+`state.restore-target = false` on its streams, so WirePlumber does not
+substitute a target remembered for the same stream name. A stream moved
+later through PipeWire metadata or pavucontrol still moves; `target` only
+prevents the remembered target from being restored on reconnect.
+
+`dsd_target` sets a separate sink for native DSD. Without it, native DSD uses
+`target`. For example, point the PCM stream at a filter sink (such as
+EasyEffects' `easyeffects_sink`) with `target`, and native DSD at the DAC
+itself with `dsd_target`: PCM is equalized while DSD stays bit-exact. Native
+DSD through a filter sink is rejected and falls back to DSD-to-PCM.
 
 Set `dsd = "yes"` on a `type = "pipewire"` output to offer native DSD
 (`audio/dsd`) to the sink. Native DSD is used only when that output is the
@@ -68,7 +78,8 @@ Native DSD is a separate bit-exact stream per DSD track:
   warning when native DSD starts with a non-unity gain (volume not at 100% or
   a ReplayGain gain scale other than 1.0).
 - It supports seeks, ranges, and CUE track offsets. It does not use crossfade
-  or gapless look-ahead. `target` applies the same way.
+  or gapless look-ahead. `target` applies the same way, unless `dsd_target`
+  overrides it.
 - A sink that rejects DSD is skipped for the same target and output name,
   rate, and channel count for 10 minutes, so subsequent DSD tracks fall back
   without retrying the negotiation probe.

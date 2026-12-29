@@ -243,7 +243,7 @@ impl DsdAccounting {
 /// range trimmer and the accounting counters.
 #[cfg(all(feature = "pipewire", target_os = "linux"))]
 struct DsdPlayback {
-    decoder: SymphoniaDecoder,
+    decoder: PlaybackDecoder,
     format: DsdSourceFormat,
     range: Option<(f64, f64)>,
     trimmer: DsdRangeTrimmer,
@@ -253,7 +253,7 @@ struct DsdPlayback {
 #[cfg(all(feature = "pipewire", target_os = "linux"))]
 impl DsdPlayback {
     fn new(
-        decoder: SymphoniaDecoder,
+        decoder: PlaybackDecoder,
         format: DsdSourceFormat,
         range: Option<(f64, f64)>,
         trimmer: DsdRangeTrimmer,
@@ -2431,7 +2431,7 @@ impl PlaybackEngine {
     /// DoP/DSD-to-PCM.
     #[cfg(all(feature = "pipewire", target_os = "linux"))]
     fn try_start_native_dsd(
-        decoder: &SymphoniaDecoder,
+        decoder: &PlaybackDecoder,
         output_config: &OutputConfig,
         buffer_time_ms: u32,
         control: &Arc<OutputControl>,
@@ -2455,7 +2455,7 @@ impl PlaybackEngine {
             );
         }
         output_slot.clear();
-        let target = PipeWireTarget::for_output(output_config);
+        let target = PipeWireTarget::for_dsd_output(output_config);
         let node_name = node_name_for(&output_config.name);
         match PipeWireDsdOutput::new(format, buffer_time_ms, control.clone(), target, node_name) {
             Ok(mut output) => match output.start() {
@@ -2482,7 +2482,7 @@ impl PlaybackEngine {
     #[cfg(all(feature = "pipewire", target_os = "linux"))]
     #[allow(clippy::too_many_arguments)]
     fn run_dsd_pipewire(
-        mut decoder: SymphoniaDecoder,
+        mut decoder: PlaybackDecoder,
         mut output: PipeWireDsdOutput,
         atomic_state: Arc<AtomicU8>,
         event_bus: EventBus,
