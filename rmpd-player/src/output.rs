@@ -630,9 +630,6 @@ impl AudioOutput for CpalOutput {
     fn is_paused(&self) -> bool {
         CpalOutput::is_paused(self)
     }
-    fn set_stop_flag(&mut self, stop_flag: Arc<AtomicBool>) {
-        CpalOutput::set_stop_flag(self, stop_flag);
-    }
     fn played_frame_rate(&self) -> Option<u32> {
         // The callback counts frames of the (possibly resampled) device stream.
         Some(self.config.sample_rate)

@@ -473,9 +473,6 @@ impl AudioOutput for PipeWireOutput {
     fn pause_state_mut(&mut self) -> &mut PauseState {
         &mut self.pause_state
     }
-    fn set_stop_flag(&mut self, stop_flag: Arc<AtomicBool>) {
-        PipeWireOutput::set_stop_flag(self, stop_flag);
-    }
     fn self_managed(&self) -> bool {
         // The process callback (via SampleBuffer + GainRamp) owns
         // pause-hold, flush-generation dropping, and gain directly from

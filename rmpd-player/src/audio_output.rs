@@ -5,8 +5,6 @@
 
 use rmpd_core::config::ResamplerQuality;
 use rmpd_core::error::Result;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 /// The playcore resampler quality for a configured one.
 pub(crate) fn resampler_quality(quality: ResamplerQuality) -> playcore::resample::ResamplerQuality {
@@ -88,14 +86,6 @@ pub trait AudioOutput: Send {
     fn played_frame_rate(&self) -> Option<u32> {
         None
     }
-
-    /// Wire the engine's stop flag. While it is set, teardown (a user stop)
-    /// skips waiting for queued audio to play out instead of draining it.
-    ///
-    /// A song change does not rely on this flag alone: `play()` clears it
-    /// before old outputs are dropped, so outputs also drop their queue when
-    /// the flush generation moved past the audio they last queued.
-    fn set_stop_flag(&mut self, _stop_flag: Arc<AtomicBool>) {}
 
     /// Pause: stop consuming samples (silence / no-op writes).
     fn pause(&mut self) -> Result<()> {
