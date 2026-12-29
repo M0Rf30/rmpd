@@ -89,8 +89,12 @@ pub trait AudioOutput: Send {
         None
     }
 
-    /// Wire the engine's stop flag. While it is set, teardown skips waiting
-    /// for queued audio to play out (the device is being torn down on purpose).
+    /// Wire the engine's stop flag. While it is set, teardown (a user stop)
+    /// skips waiting for queued audio to play out instead of draining it.
+    ///
+    /// A song change does not rely on this flag alone: `play()` clears it
+    /// before old outputs are dropped, so outputs also drop their queue when
+    /// the flush generation moved past the audio they last queued.
     fn set_stop_flag(&mut self, _stop_flag: Arc<AtomicBool>) {}
 
     /// Pause: stop consuming samples (silence / no-op writes).

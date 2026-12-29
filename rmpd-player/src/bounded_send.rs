@@ -139,19 +139,23 @@ pub(crate) fn send_chunk<T>(
 
 /// Wait until everything queued on `sender`'s channel has been taken by the
 /// device callback, within `timeout`. Returns `true` when drained, `false`
-/// on timeout, disconnect or when `stop` was raised.
+/// on timeout, disconnect, when `stop` was raised, or when `stream_error`
+/// reported a stream error.
 ///
 /// The sender cannot observe the receiver's backlog, so this queues `tail`
 /// (if any) and then `depth` empty chunks: the channel holds at most `depth`
 /// chunks, so once the last empty one is accepted every chunk queued before
-/// it has been consumed. An empty chunk plays back as a single silent
-/// sample, which is harmless at a stream end.
+/// it has been consumed. Empty chunks carry no audio: `SampleBuffer` skips
+/// them while refilling without advancing the output position, and falls
+/// through to silence if the stream ends on one, which is harmless at a
+/// stream end.
 pub(crate) fn drain_channel<T>(
     sender: &SyncSender<Chunk<T>>,
     tail: Option<Chunk<T>>,
     depth: usize,
     timeout: Duration,
     stop: Option<&AtomicBool>,
+    stream_error: Option<&StreamError>,
 ) -> bool {
     let deadline = Instant::now() + timeout;
     let chunks = tail
@@ -159,15 +163,16 @@ pub(crate) fn drain_channel<T>(
         .chain(std::iter::repeat_with(|| Chunk::new(0, Vec::new())).take(depth));
     for mut chunk in chunks {
         loop {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || stream_error.is_some_and(|error| error.lock().is_some())
+                || Instant::now() >= deadline
+            {
+                return false;
+            }
             match sender.try_send(chunk) {
                 Ok(()) => break,
                 Err(TrySendError::Disconnected(_)) => return false,
                 Err(TrySendError::Full(back)) => {
-                    if stop.is_some_and(|flag| flag.load(Ordering::Acquire))
-                        || Instant::now() >= deadline
-                    {
-                        return false;
-                    }
                     chunk = back;
                     std::thread::sleep(POLL);
                 }
@@ -175,6 +180,142 @@ pub(crate) fn drain_channel<T>(
         }
     }
     true
+}
+
+/// Queue geometry used to derive a teardown drain timeout and final-chunk wait.
+pub(crate) struct DrainSpec {
+    pub depth: usize,
+    pub max_chunk_samples: usize,
+    pub last_chunk_samples: usize,
+    pub sample_rate: u32,
+    pub channels: usize,
+}
+
+/// Why teardown may or may not wait for queued audio to play out.
+pub(crate) struct DrainGuard<'a> {
+    pub stream_open: bool,
+    pub paused: bool,
+    pub stop_requested: bool,
+    pub stream_failed: bool,
+    pub stale: bool,
+    pub stop: Option<&'a AtomicBool>,
+    pub stream_error: Option<&'a StreamError>,
+}
+
+/// Bounded, abortable teardown drain shared by the PCM-style outputs.
+///
+/// Queues `tail` and the drain markers, waits up to a timeout derived from
+/// [`DrainSpec`], then sleeps for the chunk the callback may still hold.
+/// Returns `true` when the queue drained.
+pub(crate) fn drain_before_close<T>(
+    sender: &SyncSender<Chunk<T>>,
+    tail: Option<Chunk<T>>,
+    spec: &DrainSpec,
+    guard: DrainGuard<'_>,
+) -> bool {
+    if !should_drain(
+        guard.stream_open,
+        guard.paused,
+        guard.stop_requested,
+        guard.stream_failed,
+        guard.stale,
+    ) {
+        return false;
+    }
+    let tail_len = tail.as_ref().map_or(0, |chunk| chunk.samples.len());
+    let timeout = drain_timeout(
+        spec.depth,
+        spec.max_chunk_samples.max(tail_len),
+        spec.sample_rate,
+        spec.channels,
+        Duration::from_millis(100),
+    );
+    if drain_channel(
+        sender,
+        tail,
+        spec.depth,
+        timeout,
+        guard.stop,
+        guard.stream_error,
+    ) {
+        // A fatal stream error that landed after the queue drained means the
+        // chunk in the callback's hand was never heard: do not wait for it.
+        if guard
+            .stream_error
+            .is_some_and(|error| error.lock().is_some())
+        {
+            return false;
+        }
+        let wait = final_chunk_wait(
+            spec.last_chunk_samples.max(tail_len),
+            spec.sample_rate,
+            spec.channels,
+        );
+        sleep_unless_stopped(wait, guard.stop);
+        true
+    } else {
+        false
+    }
+}
+
+/// Lower bound for a derived teardown drain wait.
+const MIN_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+/// Upper bound for a derived teardown drain wait: protects teardown from a
+/// pathological chunk size while still covering multi-second low-rate chunks.
+const MAX_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap on the extra wait for the chunk the callback had in hand at drain time.
+pub(crate) const MAX_FINAL_CHUNK_WAIT: Duration = Duration::from_millis(250);
+
+/// Time `chunks` chunks of up to `chunk_samples` interleaved samples need to
+/// play at `sample_rate`/`channels`, plus `slack`, clamped to a sane range.
+///
+/// Derived from what the queue can actually hold (the post-resample chunk size
+/// and the channel depth including its minimum) instead of the requested
+/// buffer time, which understates small-buffer/low-rate queues.
+pub(crate) fn drain_timeout(
+    chunks: usize,
+    chunk_samples: usize,
+    sample_rate: u32,
+    channels: usize,
+    slack: Duration,
+) -> Duration {
+    let per_second = u128::from(sample_rate.max(1)) * channels.max(1) as u128;
+    let nanos = (chunks as u128)
+        .saturating_mul(chunk_samples as u128)
+        .saturating_mul(1_000_000_000)
+        / per_second.max(1);
+    let duration =
+        Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64).saturating_add(slack);
+    duration.clamp(MIN_DRAIN_TIMEOUT, MAX_DRAIN_TIMEOUT)
+}
+
+/// How long the callback may still be playing a chunk of `samples` interleaved
+/// samples after the channel reads empty, capped at [`MAX_FINAL_CHUNK_WAIT`].
+pub(crate) fn final_chunk_wait(samples: usize, sample_rate: u32, channels: usize) -> Duration {
+    let per_second = u64::from(sample_rate.max(1)) * (channels.max(1) as u64);
+    let max_ms = MAX_FINAL_CHUNK_WAIT.as_millis();
+    let ms = (samples as u128 * 1_000 / u128::from(per_second.max(1))).min(max_ms) as u64;
+    Duration::from_millis(ms)
+}
+
+/// Whether a flush generation differs from the one an output last queued
+/// audio under. When stale, queued audio and buffered resampler input belong
+/// to a flushed stream: they must be dropped, not drained or re-stamped.
+pub(crate) fn generation_is_stale(last_queued: Option<u64>, current: u64) -> bool {
+    last_queued.is_some_and(|generation| generation != current)
+}
+
+/// Whether teardown should drain queued audio before closing the stream.
+/// Deliberate stops, paused streams, failed streams and stale generations
+/// must not wait: nothing useful would play out.
+pub(crate) fn should_drain(
+    stream_open: bool,
+    paused: bool,
+    stop_requested: bool,
+    stream_failed: bool,
+    generation_stale: bool,
+) -> bool {
+    stream_open && !paused && !stop_requested && !stream_failed && !generation_stale
 }
 
 /// Sleep for `duration` in short steps, returning early once `stop` is raised.
@@ -370,6 +511,7 @@ mod tests {
             Some(Chunk::new(0, vec![3.0; 4])),
             4,
             Duration::from_secs(2),
+            None,
             None
         ));
         drop(tx);
@@ -386,6 +528,7 @@ mod tests {
             None,
             2,
             Duration::from_millis(20),
+            None,
             None
         ));
     }
@@ -401,9 +544,217 @@ mod tests {
             None,
             1,
             Duration::from_secs(5),
-            Some(&stop)
+            Some(&stop),
+            None
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn drain_channel_report_true_stop_before_queuing_anything() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(4);
+        let stop = AtomicBool::new(true);
+        assert!(
+            !drain_channel(&tx, None, 4, Duration::from_secs(5), Some(&stop), None),
+            "a raised stop must abort even when the channel has room"
+        );
+        assert!(rx.try_recv().is_err(), "no drain markers may be queued");
+    }
+
+    #[test]
+    fn drain_channel_aborts_on_stream_error() {
+        let (tx, _rx) = sync_channel::<Chunk<f32>>(1);
+        tx.send(Chunk::new(0, vec![0.0])).unwrap();
+        let error = new_stream_error();
+        *error.lock() = Some("device lost".to_owned());
+        let started = Instant::now();
+        assert!(!drain_channel(
+            &tx,
+            None,
+            1,
+            Duration::from_secs(5),
+            None,
+            Some(&error)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn drain_timeout_uses_queue_depth_not_requested_buffer_time() {
+        // 4 chunks (the minimum depth) of 4096 samples at 8 kHz mono is 2.048 s:
+        // a buffer_time-derived timeout of ~101 ms would have dropped the tail.
+        let timeout = drain_timeout(4, 4096, 8_000, 1, Duration::from_millis(100));
+        assert!(timeout >= Duration::from_secs(2), "{timeout:?}");
+        assert!(timeout <= Duration::from_secs(3), "{timeout:?}");
+    }
+
+    #[test]
+    fn drain_timeout_is_clamped_to_sane_bounds() {
+        assert_eq!(
+            drain_timeout(1, 1, 48_000, 2, Duration::ZERO),
+            MIN_DRAIN_TIMEOUT
+        );
+        assert_eq!(
+            drain_timeout(usize::MAX, usize::MAX, 1, 1, Duration::ZERO),
+            MAX_DRAIN_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn final_chunk_wait_is_capped() {
+        // 4096 samples at 48 kHz stereo is ~42 ms.
+        let wait = final_chunk_wait(4096, 48_000, 2);
+        assert!(wait >= Duration::from_millis(40) && wait <= Duration::from_millis(45));
+        assert_eq!(
+            final_chunk_wait(10_000_000, 48_000, 2),
+            MAX_FINAL_CHUNK_WAIT
+        );
+    }
+
+    #[test]
+    fn stale_generation_and_skip_predicates() {
+        assert!(!generation_is_stale(Some(1), 1));
+        assert!(generation_is_stale(Some(1), 2));
+        assert!(!generation_is_stale(None, 2), "nothing queued yet");
+        assert!(should_drain(true, false, false, false, false));
+        assert!(!should_drain(false, false, false, false, false), "closed");
+        assert!(!should_drain(true, true, false, false, false), "paused");
+        assert!(
+            !should_drain(true, false, true, false, false),
+            "stop requested"
+        );
+        assert!(
+            !should_drain(true, false, false, true, false),
+            "stream failed"
+        );
+        assert!(
+            !should_drain(true, false, false, false, true),
+            "stale generation"
+        );
+    }
+
+    #[test]
+    fn drain_before_close_queues_tail_and_markers_then_sleeps_only_when_drained() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(2);
+        let consumer = std::thread::spawn(move || {
+            let mut tail_len = 0;
+            let mut markers = 0;
+            while let Ok(chunk) = rx.recv() {
+                if chunk.samples.is_empty() {
+                    markers += 1;
+                } else {
+                    tail_len += chunk.samples.len();
+                }
+            }
+            (tail_len, markers)
+        });
+        let spec = DrainSpec {
+            depth: 2,
+            max_chunk_samples: 8,
+            last_chunk_samples: 8,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        assert!(drain_before_close(
+            &tx,
+            Some(Chunk::new(1, vec![0.5; 4])),
+            &spec,
+            DrainGuard {
+                stream_open: true,
+                paused: false,
+                stop_requested: false,
+                stream_failed: false,
+                stale: false,
+                stop: None,
+                stream_error: None,
+            },
+        ));
+        drop(tx);
+        assert_eq!(consumer.join().unwrap(), (4, 2));
+    }
+
+    #[test]
+    fn drain_before_close_skips_on_guard_without_queuing() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(2);
+        let stop = AtomicBool::new(true);
+        let error = new_stream_error();
+        *error.lock() = Some("gone".to_owned());
+        let spec = DrainSpec {
+            depth: 2,
+            max_chunk_samples: 8,
+            last_chunk_samples: 8,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let guard = |decide: &dyn Fn(&mut DrainGuard<'_>)| {
+            let mut g = DrainGuard {
+                stream_open: true,
+                paused: false,
+                stop_requested: false,
+                stream_failed: false,
+                stale: false,
+                stop: Some(&stop),
+                stream_error: Some(&error),
+            };
+            decide(&mut g);
+            let started = Instant::now();
+            assert!(!drain_before_close(&tx, None, &spec, g));
+            assert!(started.elapsed() < Duration::from_millis(100));
+        };
+        guard(&|g| g.stop_requested = true);
+        guard(&|g| g.paused = true);
+        guard(&|g| g.stream_failed = true);
+        guard(&|g| g.stale = true);
+        guard(&|_| {});
+        assert!(rx.try_recv().is_err(), "nothing may be queued when skipped");
+    }
+
+    #[test]
+    fn drain_before_close_skips_the_final_wait_when_the_stream_fails_mid_drain() {
+        // Depth 1 with the channel pre-filled: the drain's first marker send
+        // blocks until the consumer takes the pre-filled chunk, which is when
+        // the consumer reports the stream error. The drain must abort promptly
+        // (never queue the marker) instead of proceeding to the final wait.
+        let (tx, rx) = sync_channel::<Chunk<f32>>(1);
+        tx.try_send(Chunk::new(1, vec![0.1; 4])).unwrap();
+        let error = new_stream_error();
+        let error_in_consumer = error.clone();
+        let consumer = std::thread::spawn(move || {
+            let first = rx.recv().unwrap();
+            assert_eq!(first.samples.len(), 4);
+            *error_in_consumer.lock() = Some("device lost".to_owned());
+            // Nothing else must arrive after the error.
+            while let Ok(chunk) = rx.recv() {
+                assert!(chunk.samples.is_empty(), "no audio may follow the error");
+            }
+        });
+        // Large last chunk: if the error check were missing the final wait
+        // would sleep the full 250 ms cap.
+        let spec = DrainSpec {
+            depth: 1,
+            max_chunk_samples: 1_000_000,
+            last_chunk_samples: 1_000_000,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let started = Instant::now();
+        assert!(!drain_before_close(
+            &tx,
+            None,
+            &spec,
+            DrainGuard {
+                stream_open: true,
+                paused: false,
+                stop_requested: false,
+                stream_failed: false,
+                stale: false,
+                stop: None,
+                stream_error: Some(&error),
+            },
+        ));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(tx);
+        consumer.join().unwrap();
     }
 
     #[test]

@@ -62,30 +62,28 @@ fn cpal_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
 /// follows/resamples, so `dsd_target_rate` is intentionally ignored.
 #[cfg(all(feature = "pipewire", target_os = "linux"))]
 fn pipewire_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
-    Ok(Box::new(crate::pipewire_output::PipeWireOutput::new(
+    let mut out = crate::pipewire_output::PipeWireOutput::new(
         p.format,
         p.cfg,
         p.buffer_time_ms,
         Arc::clone(&p.control),
-    )?))
+    )?;
+    out.set_stop_flag(Arc::clone(&p.stop_flag));
+    Ok(Box::new(out))
 }
 
 #[cfg(feature = "jack")]
 fn jack_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
-    Ok(Box::new(CpalOutput::new_jack(
-        p.format,
-        p.buffer_time_ms,
-        Arc::clone(&p.control),
-    )?))
+    let mut out = CpalOutput::new_jack(p.format, p.buffer_time_ms, Arc::clone(&p.control))?;
+    out.set_stop_flag(Arc::clone(&p.stop_flag));
+    Ok(Box::new(out))
 }
 
 #[cfg(all(feature = "asio", target_os = "windows"))]
 fn asio_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
-    Ok(Box::new(CpalOutput::new_asio(
-        p.format,
-        p.buffer_time_ms,
-        Arc::clone(&p.control),
-    )?))
+    let mut out = CpalOutput::new_asio(p.format, p.buffer_time_ms, Arc::clone(&p.control))?;
+    out.set_stop_flag(Arc::clone(&p.stop_flag));
+    Ok(Box::new(out))
 }
 
 fn null_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
