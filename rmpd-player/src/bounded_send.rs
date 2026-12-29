@@ -202,6 +202,41 @@ pub(crate) struct DrainGuard<'a> {
     pub stream_error: Option<&'a StreamError>,
 }
 
+/// Why teardown skipped waiting for queued audio to play out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkipReason {
+    StreamClosed,
+    Paused,
+    StopRequested,
+    StreamFailed,
+    StaleGeneration,
+}
+
+impl DrainGuard<'_> {
+    /// The first condition that forbids draining, if any. Deliberate stops,
+    /// paused streams, failed streams and stale generations must not wait:
+    /// nothing useful would play out.
+    pub(crate) fn skip_reason(&self) -> Option<SkipReason> {
+        if !self.stream_open {
+            Some(SkipReason::StreamClosed)
+        } else if self.paused {
+            Some(SkipReason::Paused)
+        } else if self.stop_requested {
+            Some(SkipReason::StopRequested)
+        } else if self.stream_failed {
+            Some(SkipReason::StreamFailed)
+        } else if self.stale {
+            Some(SkipReason::StaleGeneration)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn should_drain(&self) -> bool {
+        self.skip_reason().is_none()
+    }
+}
+
 /// Bounded, abortable teardown drain shared by the PCM-style outputs.
 ///
 /// Queues `tail` and the drain markers, waits up to a timeout derived from
@@ -213,13 +248,8 @@ pub(crate) fn drain_before_close<T>(
     spec: &DrainSpec,
     guard: DrainGuard<'_>,
 ) -> bool {
-    if !should_drain(
-        guard.stream_open,
-        guard.paused,
-        guard.stop_requested,
-        guard.stream_failed,
-        guard.stale,
-    ) {
+    if let Some(reason) = guard.skip_reason() {
+        tracing::debug!("teardown drain skipped: {reason:?}");
         return false;
     }
     let tail_len = tail.as_ref().map_or(0, |chunk| chunk.samples.len());
@@ -303,19 +333,6 @@ pub(crate) fn final_chunk_wait(samples: usize, sample_rate: u32, channels: usize
 /// to a flushed stream: they must be dropped, not drained or re-stamped.
 pub(crate) fn generation_is_stale(last_queued: Option<u64>, current: u64) -> bool {
     last_queued.is_some_and(|generation| generation != current)
-}
-
-/// Whether teardown should drain queued audio before closing the stream.
-/// Deliberate stops, paused streams, failed streams and stale generations
-/// must not wait: nothing useful would play out.
-pub(crate) fn should_drain(
-    stream_open: bool,
-    paused: bool,
-    stop_requested: bool,
-    stream_failed: bool,
-    generation_stale: bool,
-) -> bool {
-    stream_open && !paused && !stop_requested && !stream_failed && !generation_stale
 }
 
 /// Sleep for `duration` in short steps, returning early once `stop` is raised.
@@ -612,24 +629,60 @@ mod tests {
     }
 
     #[test]
-    fn stale_generation_and_skip_predicates() {
+    fn stale_generation_and_skip_reasons() {
         assert!(!generation_is_stale(Some(1), 1));
         assert!(generation_is_stale(Some(1), 2));
         assert!(!generation_is_stale(None, 2), "nothing queued yet");
-        assert!(should_drain(true, false, false, false, false));
-        assert!(!should_drain(false, false, false, false, false), "closed");
-        assert!(!should_drain(true, true, false, false, false), "paused");
-        assert!(
-            !should_drain(true, false, true, false, false),
-            "stop requested"
+        let guard = || DrainGuard {
+            stream_open: true,
+            paused: false,
+            stop_requested: false,
+            stream_failed: false,
+            stale: false,
+            stop: None,
+            stream_error: None,
+        };
+        assert!(guard().should_drain());
+        assert_eq!(guard().skip_reason(), None);
+        assert_eq!(
+            DrainGuard {
+                stream_open: false,
+                ..guard()
+            }
+            .skip_reason(),
+            Some(SkipReason::StreamClosed)
         );
-        assert!(
-            !should_drain(true, false, false, true, false),
-            "stream failed"
+        assert_eq!(
+            DrainGuard {
+                paused: true,
+                ..guard()
+            }
+            .skip_reason(),
+            Some(SkipReason::Paused)
         );
-        assert!(
-            !should_drain(true, false, false, false, true),
-            "stale generation"
+        assert_eq!(
+            DrainGuard {
+                stop_requested: true,
+                ..guard()
+            }
+            .skip_reason(),
+            Some(SkipReason::StopRequested)
+        );
+        assert_eq!(
+            DrainGuard {
+                stream_failed: true,
+                ..guard()
+            }
+            .skip_reason(),
+            Some(SkipReason::StreamFailed)
+        );
+        assert_eq!(
+            DrainGuard {
+                stale: true,
+                ..guard()
+            }
+            .skip_reason(),
+            Some(SkipReason::StaleGeneration)
         );
     }
 

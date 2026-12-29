@@ -456,14 +456,25 @@ impl CpalOutput {
         let generation = self.control.generation();
         let stale = generation_is_stale(self.last_queued_generation, generation);
         let stream_failed = self.stream_error.lock().is_some();
-        let will_drain = drain
-            && crate::bounded_send::should_drain(
-                self.stream.is_some(),
-                self.pause_state.is_paused(),
-                self.stop_requested(),
-                stream_failed,
-                stale,
-            );
+        let guard = DrainGuard {
+            stream_open: self.stream.is_some(),
+            paused: self.pause_state.is_paused(),
+            stop_requested: self.stop_requested(),
+            stream_failed,
+            stale,
+            stop: self.stop_flag.as_deref(),
+            stream_error: Some(&self.stream_error),
+        };
+        let will_drain = drain && guard.should_drain();
+        if !will_drain {
+            if drain {
+                if let Some(reason) = guard.skip_reason() {
+                    tracing::debug!("teardown drain skipped: {reason:?}");
+                }
+            } else {
+                tracing::debug!("teardown drain skipped: reopen");
+            }
+        }
         // The resampler tail (a short final chunk plus its filter delay) is
         // only flushed when the stream is actually ending: on a reopen the
         // next write continues the same stream, so discarding the buffered
@@ -489,20 +500,7 @@ impl CpalOutput {
                 sample_rate: self.config.sample_rate,
                 channels: usize::from(self.config.channels),
             };
-            drain_before_close(
-                sender,
-                tail,
-                &spec,
-                DrainGuard {
-                    stream_open: self.stream.is_some(),
-                    paused: self.pause_state.is_paused(),
-                    stop_requested: self.stop_requested(),
-                    stream_failed,
-                    stale,
-                    stop: self.stop_flag.as_deref(),
-                    stream_error: Some(&self.stream_error),
-                },
-            );
+            drain_before_close(sender, tail, &spec, guard);
         }
         if let Some(stream) = self.stream.take() {
             drop(stream);
