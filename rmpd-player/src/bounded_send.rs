@@ -17,8 +17,9 @@ use playcore::control::OutputControl;
 use playcore::convert::Chunk;
 use rmpd_core::error::RmpdError;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a send may wait for room, with the output running, before the
 /// stream is considered dead.
@@ -133,6 +134,54 @@ pub(crate) fn send_chunk<T>(
                 std::thread::sleep(POLL);
             }
         }
+    }
+}
+
+/// Wait until everything queued on `sender`'s channel has been taken by the
+/// device callback, within `timeout`. Returns `true` when drained, `false`
+/// on timeout, disconnect or when `stop` was raised.
+///
+/// The sender cannot observe the receiver's backlog, so this queues `tail`
+/// (if any) and then `depth` empty chunks: the channel holds at most `depth`
+/// chunks, so once the last empty one is accepted every chunk queued before
+/// it has been consumed. An empty chunk plays back as a single silent
+/// sample, which is harmless at a stream end.
+pub(crate) fn drain_channel<T>(
+    sender: &SyncSender<Chunk<T>>,
+    tail: Option<Chunk<T>>,
+    depth: usize,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let chunks = tail
+        .into_iter()
+        .chain(std::iter::repeat_with(|| Chunk::new(0, Vec::new())).take(depth));
+    for mut chunk in chunks {
+        loop {
+            match sender.try_send(chunk) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(back)) => {
+                    if stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || Instant::now() >= deadline
+                    {
+                        return false;
+                    }
+                    chunk = back;
+                    std::thread::sleep(POLL);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Sleep for `duration` in short steps, returning early once `stop` is raised.
+pub(crate) fn sleep_unless_stopped(duration: Duration, stop: Option<&AtomicBool>) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline && !stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        std::thread::sleep(POLL);
     }
 }
 
@@ -301,6 +350,60 @@ mod tests {
         )
         .expect_err("closed stream");
         assert_eq!(failure.chunk.samples, vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn drain_channel_returns_once_consumer_took_everything() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(4);
+        tx.send(Chunk::new(0, vec![1.0; 8])).unwrap();
+        tx.send(Chunk::new(0, vec![2.0; 8])).unwrap();
+        let consumer = std::thread::spawn(move || {
+            let mut taken = 0;
+            while let Ok(chunk) = rx.recv() {
+                taken += chunk.samples.len();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            taken
+        });
+        assert!(drain_channel(
+            &tx,
+            Some(Chunk::new(0, vec![3.0; 4])),
+            4,
+            Duration::from_secs(2),
+            None
+        ));
+        drop(tx);
+        assert_eq!(consumer.join().unwrap(), 20);
+    }
+
+    #[test]
+    fn drain_channel_times_out_on_stalled_consumer() {
+        let (tx, _rx) = sync_channel::<Chunk<f32>>(2);
+        tx.send(Chunk::new(0, vec![0.0])).unwrap();
+        tx.send(Chunk::new(0, vec![0.0])).unwrap();
+        assert!(!drain_channel(
+            &tx,
+            None,
+            2,
+            Duration::from_millis(20),
+            None
+        ));
+    }
+
+    #[test]
+    fn drain_channel_aborts_on_stop_flag() {
+        let (tx, _rx) = sync_channel::<Chunk<f32>>(1);
+        tx.send(Chunk::new(0, vec![0.0])).unwrap();
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        assert!(!drain_channel(
+            &tx,
+            None,
+            1,
+            Duration::from_secs(5),
+            Some(&stop)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

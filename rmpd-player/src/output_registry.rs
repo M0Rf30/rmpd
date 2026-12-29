@@ -19,6 +19,7 @@ use rmpd_core::config::{OutputConfig, ResamplerQuality};
 use rmpd_core::error::{Result, RmpdError};
 use rmpd_core::song::AudioFormat;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Everything an output factory may need to build its backend.
 pub struct OutputParams<'a> {
@@ -31,12 +32,14 @@ pub struct OutputParams<'a> {
     pub dsd_target_rate: Option<u32>,
     /// The engine-shared control block the real-time callback reads.
     pub control: Arc<OutputControl>,
+    /// The engine's stop flag (skip draining queued audio on a deliberate stop).
+    pub stop_flag: Arc<AtomicBool>,
 }
 
 pub type OutputFactory = fn(&OutputParams) -> Result<Box<dyn AudioOutput>>;
 
 fn cpal_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
-    let out = match p.dsd_target_rate {
+    let mut out = match p.dsd_target_rate {
         Some(rate) => CpalOutput::with_target_rate(
             p.format,
             p.quality,
@@ -51,6 +54,7 @@ fn cpal_factory(p: &OutputParams) -> Result<Box<dyn AudioOutput>> {
             Arc::clone(&p.control),
         )?,
     };
+    out.set_stop_flag(Arc::clone(&p.stop_flag));
     Ok(Box::new(out))
 }
 
@@ -174,6 +178,7 @@ pub fn create_output(
     buffer_time_ms: u32,
     dsd_target_rate: Option<u32>,
     control: Arc<OutputControl>,
+    stop_flag: Arc<AtomicBool>,
 ) -> Result<Box<dyn AudioOutput>> {
     let type_lower = cfg.output_type.to_lowercase();
     // When the native PipeWire backend isn't compiled in, route a
@@ -196,6 +201,7 @@ pub fn create_output(
         buffer_time_ms,
         dsd_target_rate,
         control,
+        stop_flag,
     };
     OUTPUT_PLUGINS
         .iter()

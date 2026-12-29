@@ -3,7 +3,8 @@
 
 use crate::audio_output::{AudioOutput, PauseState};
 use crate::bounded_send::{
-    ChunkPool, ReopenGuard, STALL_TIMEOUT, SendFailure, StreamError, new_stream_error, send_chunk,
+    ChunkPool, ReopenGuard, STALL_TIMEOUT, SendFailure, StreamError, drain_channel,
+    new_stream_error, send_chunk, sleep_unless_stopped,
 };
 use crate::cpal_utils::CpalDeviceConfig;
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -15,6 +16,7 @@ use rmpd_core::config::ResamplerQuality;
 use rmpd_core::error::{Result, RmpdError};
 use rmpd_core::song::AudioFormat;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
 /// PCM sync-channel depth (in chunks) for a requested buffer time. Each chunk
@@ -51,6 +53,15 @@ pub struct CpalOutput {
     reopen: ReopenGuard,
     /// Output buffer time in milliseconds; sizes the sync-channel depth.
     buffer_time_ms: u32,
+    /// Depth of the live sample channel (set by [`Self::start`]); [`Self::stop`]
+    /// needs it to wait for the channel to drain.
+    channel_depth: usize,
+    /// Length (samples, device rate) of the last chunk sent: the device
+    /// callback may still be playing it when the channel reads as empty.
+    last_chunk_len: usize,
+    /// The engine's stop flag (see [`Self::set_stop_flag`]): aborts the wait in
+    /// [`Self::stop`] so a deliberate stop does not drain the queued tail.
+    stop_flag: Option<Arc<AtomicBool>>,
     /// Shared, lock-free pause/flush/gain state. The real-time callback
     /// reads this directly — see module docs on [`playcore::convert::SampleBuffer`].
     control: Arc<OutputControl>,
@@ -131,6 +142,9 @@ impl CpalOutput {
             stream_error: new_stream_error(),
             reopen: ReopenGuard::default(),
             buffer_time_ms,
+            channel_depth: 0,
+            last_chunk_len: 0,
+            stop_flag: None,
             control,
         })
     }
@@ -165,6 +179,9 @@ impl CpalOutput {
             stream_error: new_stream_error(),
             reopen: ReopenGuard::default(),
             buffer_time_ms,
+            channel_depth: 0,
+            last_chunk_len: 0,
+            stop_flag: None,
             control,
         })
     }
@@ -188,6 +205,9 @@ impl CpalOutput {
             stream_error: new_stream_error(),
             reopen: ReopenGuard::default(),
             buffer_time_ms,
+            channel_depth: 0,
+            last_chunk_len: 0,
+            stop_flag: None,
             control,
         })
     }
@@ -300,6 +320,8 @@ impl CpalOutput {
         self.stream = Some(stream);
         self.sample_sender = Some(tx);
         self.pool = Some(pool);
+        self.channel_depth = channel_depth;
+        self.last_chunk_len = 0;
         self.pause_state.set_paused(false);
 
         tracing::info!(
@@ -352,6 +374,7 @@ impl CpalOutput {
         if n == 0 {
             return Ok(0);
         }
+        self.last_chunk_len = n;
         let chunk = Chunk::new(generation, out);
         // Stop-aware: a device that stopped draining must fail the write, not
         // hang the output worker (and with it `stop`).
@@ -366,7 +389,7 @@ impl CpalOutput {
             return Err(failure.error);
         }
         tracing::warn!("{}; reopening the device", failure.error);
-        self.stop()?;
+        self.stop_inner(false)?;
         self.start()?;
         self.send(failure.chunk).map_err(|f| f.error)?;
         Ok(n)
@@ -405,13 +428,76 @@ impl CpalOutput {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        self.stop_inner(true)
+    }
+
+    fn stop_inner(&mut self, drain: bool) -> Result<()> {
+        // Drain any tail still buffered inside the resampler (a short final
+        // chunk, plus its own filter delay) before the stream closes, so the
+        // last fraction of a resampled track isn't silently dropped.
+        let tail = self
+            .resampler
+            .as_mut()
+            .map(StreamResampler::flush)
+            .filter(|tail| !tail.is_empty());
+        let tail_len = tail.as_ref().map_or(0, Vec::len);
+        let tail = tail.map(|samples| Chunk::new(self.control.generation(), samples));
+
+        // Dropping the stream discards whatever the device callback has not
+        // played yet — up to the whole channel. At a queue end or a format
+        // change that is the last half second of the track, so wait (bounded,
+        // abortable) for the channel to drain first. Skipped when the engine
+        // is stopping on purpose, when the device is gone (nothing will ever
+        // drain), and while paused (a paused stream never drains).
+        if drain
+            && let Some(sender) = &self.sample_sender
+            && self.stream.is_some()
+            && !self.pause_state.is_paused()
+            && !self.stop_requested()
+            && self.stream_error.lock().is_none()
+        {
+            let drain_timeout =
+                std::time::Duration::from_millis(u64::from(self.buffer_time_ms) + 100);
+            let drained = drain_channel(
+                sender,
+                tail,
+                self.channel_depth,
+                drain_timeout,
+                self.stop_flag.as_deref(),
+            );
+            if drained {
+                // The callback may still be playing the last chunk it took
+                // off the channel (the channel reads empty once it did).
+                let last = self.last_chunk_len.max(tail_len);
+                let per_second =
+                    u64::from(self.config.sample_rate) * u64::from(self.config.channels).max(1);
+                let tail_ms = (last as u64 * 1000 / per_second.max(1)).min(250);
+                sleep_unless_stopped(
+                    std::time::Duration::from_millis(tail_ms),
+                    self.stop_flag.as_deref(),
+                );
+            }
+        }
         if let Some(stream) = self.stream.take() {
             drop(stream);
         }
         self.sample_sender = None;
         self.pool = None;
+        self.channel_depth = 0;
+        self.last_chunk_len = 0;
         self.pause_state.set_paused(false);
         Ok(())
+    }
+
+    /// Wire the engine's stop flag so teardown can skip the drain.
+    pub fn set_stop_flag(&mut self, stop_flag: Arc<AtomicBool>) {
+        self.stop_flag = Some(stop_flag);
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     pub fn is_paused(&self) -> bool {
@@ -485,6 +571,9 @@ impl AudioOutput for CpalOutput {
     }
     fn is_paused(&self) -> bool {
         CpalOutput::is_paused(self)
+    }
+    fn set_stop_flag(&mut self, stop_flag: Arc<AtomicBool>) {
+        CpalOutput::set_stop_flag(self, stop_flag);
     }
     fn played_frame_rate(&self) -> Option<u32> {
         // The callback counts frames of the (possibly resampled) device stream.

@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::bounded_send::{ChunkPool, STALL_TIMEOUT, StreamError, new_stream_error, send_chunk};
+use crate::bounded_send::{
+    ChunkPool, STALL_TIMEOUT, StreamError, drain_channel, new_stream_error, send_chunk,
+};
 /// DoP-specific audio output using integer samples
 /// DoP requires exact bit patterns, so we use I32 format instead of F32
 use crate::cpal_utils::CpalDeviceConfig;
@@ -11,8 +13,16 @@ use playcore::control::OutputControl;
 use playcore::convert::{Chunk, SampleBuffer};
 use rmpd_core::error::{Result, RmpdError};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
+
+/// Depth of the sample channel between the decode thread and the device.
+const CHANNEL_DEPTH: usize = 32;
+
+/// Upper bound on how long [`DopOutput::stop`] waits for the channel to
+/// drain (~the buffered audio, 32 chunks of a few ms each, plus slack).
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// Outcome of a bounded send on the DoP sample channel.
 enum SendOutcome {
@@ -29,6 +39,7 @@ fn send_bounded(
     sender: &SyncSender<Chunk<i32>>,
     mut payload: Chunk<i32>,
     timeout: Duration,
+    stop_flag: Option<&AtomicBool>,
 ) -> SendOutcome {
     let deadline = Instant::now() + timeout;
     loop {
@@ -36,7 +47,9 @@ fn send_bounded(
             Ok(()) => return SendOutcome::Sent,
             Err(TrySendError::Disconnected(_)) => return SendOutcome::Disconnected,
             Err(TrySendError::Full(returned)) => {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline
+                    || stop_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
                     return SendOutcome::TimedOut;
                 }
                 payload = returned;
@@ -79,6 +92,10 @@ pub struct DopOutput {
     /// Latest error reported by the stream's error callback, so a dead DAC fails
     /// the write instead of silently swallowing audio.
     stream_error: StreamError,
+    /// The engine's stop flag (see [`Self::set_stop_flag`]): skips draining
+    /// the buffered tail in [`Self::stop`] when the engine is stopping on
+    /// purpose.
+    stop_flag: Option<Arc<AtomicBool>>,
 }
 
 impl DopOutput {
@@ -99,7 +116,15 @@ impl DopOutput {
             is_paused: false,
             control,
             stream_error: new_stream_error(),
+            stop_flag: None,
         })
+    }
+
+    /// Wire the engine's stop flag. While it is set, [`Self::stop`] skips
+    /// draining the buffered tail and gives up on the reset burst when the
+    /// callback is not draining.
+    pub fn set_stop_flag(&mut self, stop_flag: Arc<AtomicBool>) {
+        self.stop_flag = Some(stop_flag);
     }
 
     pub fn start(&mut self) -> Result<()> {
@@ -116,8 +141,8 @@ impl DopOutput {
         tracing::info!("requested sample rate: {:?} Hz", self.config.sample_rate);
         tracing::info!("requested channels: {}", self.config.channels);
 
-        let (tx, rx) = sync_channel::<Chunk<i32>>(32);
-        let (recycle_tx, pool) = ChunkPool::new(32 + 2);
+        let (tx, rx) = sync_channel::<Chunk<i32>>(CHANNEL_DEPTH);
+        let (recycle_tx, pool) = ChunkPool::new(CHANNEL_DEPTH + 2);
         let channels = self.config.channels as usize;
         let control = self.control.clone();
         *self.stream_error.lock() = None;
@@ -213,7 +238,8 @@ impl DopOutput {
                 send_bounded(
                     &tx,
                     Chunk::new(generation, chunk.to_vec()),
-                    Duration::from_millis(500)
+                    Duration::from_millis(500),
+                    None,
                 ),
                 SendOutcome::Sent
             ) {
@@ -286,14 +312,48 @@ impl DopOutput {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        // Let the device play out what is still buffered before the reset
+        // burst and the stream drop discard it (the last ~370 ms of the
+        // track otherwise). Skipped when the engine is stopping on purpose,
+        // while paused (a paused stream never drains), and when the device
+        // is gone (nothing will ever drain).
+        let stop_requested = self
+            .stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        if let Some(sender) = &self.sample_sender
+            && self.stream.is_some()
+            && !self.is_paused
+            && !stop_requested
+            && self.stream_error.lock().is_none()
+        {
+            drain_channel(
+                sender,
+                None,
+                CHANNEL_DEPTH,
+                DRAIN_TIMEOUT,
+                self.stop_flag.as_deref(),
+            );
+        }
+
         tracing::info!("sending PCM reset sequence to switch DAC back to PCM mode");
 
-        if let Some(sender) = &self.sample_sender {
+        if let Some(sender) = &self.sample_sender
+            && self.stream_error.lock().is_none()
+        {
             let reset_frames = self.config.sample_rate as usize / 10;
             let reset_samples = vec![0; reset_frames * self.config.channels as usize];
 
-            // Best-effort: never block shutdown if the callback isn't draining.
-            let _ = sender.try_send(Chunk::new(self.control.generation(), reset_samples));
+            // Best-effort: the drain above leaves up to `CHANNEL_DEPTH` empty
+            // chunks queued (each consumed within one sample), so wait
+            // briefly for room, but never block shutdown if the callback
+            // isn't draining.
+            let _ = send_bounded(
+                sender,
+                Chunk::new(self.control.generation(), reset_samples),
+                Duration::from_millis(200),
+                self.stop_flag.as_deref(),
+            );
 
             std::thread::sleep(std::time::Duration::from_millis(150));
 

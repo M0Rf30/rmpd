@@ -5,6 +5,8 @@
 
 use rmpd_core::config::ResamplerQuality;
 use rmpd_core::error::Result;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// The playcore resampler quality for a configured one.
 pub(crate) fn resampler_quality(quality: ResamplerQuality) -> playcore::resample::ResamplerQuality {
@@ -86,6 +88,10 @@ pub trait AudioOutput: Send {
     fn played_frame_rate(&self) -> Option<u32> {
         None
     }
+
+    /// Wire the engine's stop flag. While it is set, teardown skips waiting
+    /// for queued audio to play out (the device is being torn down on purpose).
+    fn set_stop_flag(&mut self, _stop_flag: Arc<AtomicBool>) {}
 
     /// Pause: stop consuming samples (silence / no-op writes).
     fn pause(&mut self) -> Result<()> {

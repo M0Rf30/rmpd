@@ -979,7 +979,7 @@ impl PlaybackEngine {
                 info!("DSD file detected, attempting DoP output");
                 // Release any cached PCM output so DoP can open the device.
                 output_slot.clear();
-                match Self::setup_dop(&decoder, control.clone()) {
+                match Self::setup_dop(&decoder, control.clone(), stop_flag.clone()) {
                     Ok((dop_encoder, dop_out)) => {
                         info!("DoP output available, using native DSD playback");
                         return Self::run_dsd_dop(
@@ -1096,6 +1096,7 @@ impl PlaybackEngine {
                         buffer_time_ms,
                         dsd_target_rate,
                         out_control,
+                        stop_flag.clone(),
                     ) {
                         Ok(b) => {
                             let filter_volume = if software {
@@ -2202,6 +2203,7 @@ impl PlaybackEngine {
         buffer_time_ms: u32,
         dsd_target_rate: Option<u32>,
         control: Arc<OutputControl>,
+        stop_flag: Arc<AtomicBool>,
     ) -> Result<Box<dyn AudioOutput>> {
         crate::output_registry::create_output(
             format,
@@ -2210,6 +2212,7 @@ impl PlaybackEngine {
             buffer_time_ms,
             dsd_target_rate,
             control,
+            stop_flag,
         )
     }
 
@@ -2244,6 +2247,7 @@ impl PlaybackEngine {
     fn setup_dop(
         decoder: &PlaybackDecoder,
         control: Arc<OutputControl>,
+        stop_flag: Arc<AtomicBool>,
     ) -> Result<(DopEncoder, DopOutput)> {
         let dsd_sample_rate = decoder.sample_rate();
         let channels = decoder.channels();
@@ -2276,6 +2280,7 @@ impl PlaybackEngine {
         );
 
         let mut output = DopOutput::new(pcm_sample_rate, channels, control)?;
+        output.set_stop_flag(stop_flag);
         output.start()?;
 
         Ok((dop_encoder, output))
