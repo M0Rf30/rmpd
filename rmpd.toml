@@ -282,8 +282,8 @@ enabled = true
 # # PipeWire follow/own the graph rate (no rmpd-side downsample, no double
 # # resample). Build with `cargo build --features pipewire`. Falls back to the
 # # cpal path automatically if the feature isn't compiled in. `target` is a
-# # PipeWire node id or node name, like MPD's `target`. rmpd sets
-# # `state.restore-target = false` on its streams so WirePlumber does not
+# # PipeWire node id or node name, like MPD's `target`. When it
+# # is set, rmpd also sets `state.restore-target = false` so WirePlumber does not
 # # substitute a target remembered for the same stream name.
 # # `dsd_target` overrides `target` for native DSD only: e.g. `target` can be a
 # # filter sink (EasyEffects' `easyeffects_sink`) for equalized PCM while

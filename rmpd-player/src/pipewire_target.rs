@@ -61,19 +61,18 @@ impl PipeWireTarget {
         }
     }
 
+    /// Point the stream at this target, and keep WirePlumber from replacing it
+    /// with the target it remembers for the stream's key (`target.object`
+    /// metadata overrides the client property). Streams without a configured
+    /// target keep WirePlumber's default, so a sink picked in a mixer survives
+    /// a reconnect.
     pub(crate) fn apply(&self, props: &mut PropertiesBox) {
+        props.insert("state.restore-target", "false");
         if let Self::Name(name) = self {
             // `pw::keys::TARGET_OBJECT` needs the pipewire crate's v0_3_44
             // feature; rmpd-player enables only v0_3_33.
             props.insert("target.object", name.as_str());
         }
-    }
-
-    /// Keep WirePlumber from replacing rmpd's stream target with the target it
-    /// remembers for the stream's key (`target.object` metadata overrides the
-    /// client property).
-    pub(crate) fn pin_stream(props: &mut PropertiesBox) {
-        props.insert("state.restore-target", "false");
     }
 }
 
@@ -158,9 +157,11 @@ mod tests {
     }
 
     #[test]
-    fn pin_stream_stops_wireplumber_restoring_the_target() {
-        let mut props = PropertiesBox::new();
-        PipeWireTarget::pin_stream(&mut props);
-        assert_eq!(props.get("state.restore-target"), Some("false"));
+    fn a_configured_target_is_not_replaced_by_a_remembered_one() {
+        for target in [PipeWireTarget::Id(89), PipeWireTarget::Name("dac".into())] {
+            let mut props = PropertiesBox::new();
+            target.apply(&mut props);
+            assert_eq!(props.get("state.restore-target"), Some("false"));
+        }
     }
 }

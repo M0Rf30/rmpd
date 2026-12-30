@@ -452,17 +452,18 @@ impl PipeWireDsdOutput {
         }
     }
 
+    /// Whether the sink rejected this format within [`REJECTION_TTL`], so
+    /// starting would only repeat a failed negotiation.
+    pub(crate) fn recently_rejected(&self) -> bool {
+        is_rejection_cached(&self.rejection_key())
+    }
+
     pub(crate) fn start(&mut self) -> Result<()> {
         if self.loop_thread.is_some() {
             return Ok(());
         }
         self.shared.reset();
         let rejection_key = self.rejection_key();
-        if is_rejection_cached(&rejection_key) {
-            return Err(RmpdError::Player(
-                "PipeWire rejected native DSD for this target recently".into(),
-            ));
-        }
         let depth = queue_depth(
             self.buffer_time_ms,
             self.format.byte_rate(),
@@ -635,7 +636,6 @@ fn run_stream(
     if let Some(target) = &target {
         target.apply(&mut props);
     }
-    PipeWireTarget::pin_stream(&mut props);
     let stream = bail!(
         pw::stream::StreamBox::new(&core, &device_name, props),
         "create DSD stream"

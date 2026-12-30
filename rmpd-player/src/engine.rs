@@ -2426,9 +2426,9 @@ impl PlaybackEngine {
         compute_gain_scale(&tags, mode, preamp, missing_preamp, normalization, random)
     }
 
-    /// Start the native DSD PipeWire stream for `decoder`. Warns about bypassed
-    /// settings and returns `None` on failure so playback falls back to
-    /// DoP/DSD-to-PCM.
+    /// Start the native DSD PipeWire stream for `decoder`, warning about the
+    /// settings it bypasses. Returns `None` when the sink does not take DSD, so
+    /// playback falls back to DoP/DSD-to-PCM.
     #[cfg(all(feature = "pipewire", target_os = "linux"))]
     fn try_start_native_dsd(
         decoder: &PlaybackDecoder,
@@ -2439,6 +2439,37 @@ impl PlaybackEngine {
         gain_scale: f32,
     ) -> Option<PipeWireDsdOutput> {
         let format = DsdSourceFormat::from_decoder(decoder);
+        let target = PipeWireTarget::for_dsd_output(output_config);
+        let node_name = node_name_for(&output_config.name);
+        let mut output = match PipeWireDsdOutput::new(
+            format,
+            buffer_time_ms,
+            control.clone(),
+            target,
+            node_name,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                warn!("native DSD PipeWire setup failed: {error}; falling back");
+                return None;
+            }
+        };
+        // Checked before the cached PCM output is released: DSD-to-PCM tracks
+        // on a sink without DSD support keep reusing the open device.
+        if output.recently_rejected() {
+            debug!("sink rejected native DSD recently; not retrying yet");
+            return None;
+        }
+        output_slot.clear();
+        if let Err(error) = output.start() {
+            warn!("native DSD PipeWire output unavailable: {error}; falling back");
+            return None;
+        }
+        info!(
+            "native DSD PipeWire stream active: {} Hz, {} channels",
+            decoder.sample_rate(),
+            decoder.channels()
+        );
         // DSD is passed through bit-exact: the caller skips the PCM output
         // and filter-chain build entirely.
         if !crate::filter::chain_fingerprint(output_config).is_empty() {
@@ -2454,29 +2485,7 @@ impl PlaybackEngine {
                 volume_gain, gain_scale
             );
         }
-        output_slot.clear();
-        let target = PipeWireTarget::for_dsd_output(output_config);
-        let node_name = node_name_for(&output_config.name);
-        match PipeWireDsdOutput::new(format, buffer_time_ms, control.clone(), target, node_name) {
-            Ok(mut output) => match output.start() {
-                Ok(()) => {
-                    info!(
-                        "native DSD PipeWire stream active: {} Hz, {} channels",
-                        decoder.sample_rate(),
-                        decoder.channels()
-                    );
-                    Some(output)
-                }
-                Err(error) => {
-                    warn!("native DSD PipeWire output unavailable: {error}; falling back to PCM");
-                    None
-                }
-            },
-            Err(error) => {
-                warn!("native DSD PipeWire setup failed: {error}; falling back to PCM");
-                None
-            }
-        }
+        Some(output)
     }
 
     #[cfg(all(feature = "pipewire", target_os = "linux"))]

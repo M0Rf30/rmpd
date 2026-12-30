@@ -49,11 +49,11 @@ context.properties = {
 
 `target` connects the stream to a specific sink, as in MPD: a numeric value
 is a PipeWire node id, anything else is a node name (`node.name`). Without
-it the stream follows PipeWire's default sink. rmpd sets
-`state.restore-target = false` on its streams, so WirePlumber does not
-substitute a target remembered for the same stream name. A stream moved
-later through PipeWire metadata or pavucontrol still moves; `target` only
-prevents the remembered target from being restored on reconnect.
+it the stream follows PipeWire's default sink, or the sink you last moved it
+to. With a `target`, rmpd sets `state.restore-target = false` on the stream,
+so WirePlumber does not substitute a target remembered for the same stream
+name. The stream can still be moved later through PipeWire metadata or
+pavucontrol, but goes back to `target` on reconnect.
 
 `dsd_target` sets a separate sink for native DSD. Without it, native DSD uses
 `target`. For example, point the PCM stream at a filter sink (such as
