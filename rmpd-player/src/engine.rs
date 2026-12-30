@@ -1775,6 +1775,7 @@ impl PlaybackEngine {
                             // announcing the end, since the protocol layer
                             // reacts to `SongFinished` by flushing the outputs
                             // (stop / next song) and would cut the tail off.
+                            Self::finish_outputs(&multi, chunk_gen);
                             match Self::drain_output(
                                 &control,
                                 frames_written,
@@ -1858,6 +1859,7 @@ impl PlaybackEngine {
                 if reached_range_end {
                     debug!("reached range end at {total_samples_played} samples");
                     // As at end of stream: play out the queued tail first.
+                    Self::finish_outputs(&multi, chunk_gen);
                     match Self::drain_output(
                         &control,
                         frames_written,
@@ -2047,6 +2049,15 @@ impl PlaybackEngine {
         );
     }
 
+    /// The song ended with nothing following it: have the outputs queue what
+    /// they still hold back, before [`Self::drain_output`] waits for it. By the
+    /// time they are torn down the queue has been flushed.
+    fn finish_outputs(multi: &crate::multi_output::MultiOutput, generation: u64) {
+        if let Err(e) = multi.finish(generation) {
+            warn!("could not play out the end of the song: {e}");
+        }
+    }
+
     /// Wait for the outputs to play everything handed to them
     /// (`written_frames` at `source_rate`; `control.played_frames()` counts at
     /// `played_rate`), so a song's last queued second is heard before the end
@@ -2109,7 +2120,8 @@ impl PlaybackEngine {
                 continue;
             }
             let played = control.played_frames();
-            if played as f64 / f64::from(played_rate.max(1)) >= target_secs {
+            // A resampled stream's length is rounded to a whole frame.
+            if (played + 1) as f64 / f64::from(played_rate.max(1)) >= target_secs {
                 return Drained::Done;
             }
             if played != last_played {
@@ -2700,6 +2712,82 @@ mod tests {
             "unexpected message: {message}"
         );
         assert!(output, "an output failure must be flagged as such");
+    }
+
+    /// Logs the calls that reach it.
+    struct LoggingOutput {
+        log: Arc<Mutex<Vec<&'static str>>>,
+        state: crate::audio_output::PauseState,
+    }
+
+    impl AudioOutput for LoggingOutput {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, _samples: &[f32], _generation: u64) -> Result<()> {
+            self.log.lock().push("write");
+            Ok(())
+        }
+        fn finish(&mut self, _generation: u64) -> Result<()> {
+            self.log.lock().push("finish");
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn pause_state(&self) -> &crate::audio_output::PauseState {
+            &self.state
+        }
+        fn pause_state_mut(&mut self) -> &mut crate::audio_output::PauseState {
+            &mut self.state
+        }
+    }
+
+    /// Outputs are told about the end of a song (at EOF and at a range end)
+    /// before `SongFinished`, whose handler flushes whatever they still hold.
+    #[tokio::test]
+    async fn outputs_finish_the_stream_before_the_song_is_announced_finished() {
+        for range in [None, Some((0.0, 0.5))] {
+            let dir = tempfile::tempdir().unwrap();
+            let wav = dir.path().join("short.wav");
+            write_silent_wav(&wav, 1);
+            let (mut engine, bus, _) = test_engine("null");
+            let decoder = PlaybackDecoder::new(crate::decoder::open(wav.as_path()).unwrap());
+            let format = rmpd_core::song::AudioFormat::from(decoder.format());
+            let log = Arc::new(Mutex::new(Vec::new()));
+            // Keep the output the engine is about to look up.
+            engine
+                .output_slot
+                .acquire(
+                    crate::output_slot::OutputKey {
+                        sample_rate: format.sample_rate,
+                        channels: format.channels,
+                        bits_per_sample: format.bits_per_sample,
+                        signature: vec![format!("null|{}", OutputConfig::cpal_default().name)],
+                    },
+                    || {
+                        Ok(Arc::new(crate::multi_output::MultiOutput::spawn(
+                            vec![Box::new(LoggingOutput {
+                                log: log.clone(),
+                                state: crate::audio_output::PauseState::new(),
+                            })],
+                            4,
+                            Arc::new(AtomicU8::new(100)),
+                            format.channels,
+                            engine.control.clone(),
+                        )?))
+                    },
+                )
+                .unwrap();
+            let mut rx = bus.subscribe();
+            let mut song = playback_song("short.wav", &wav);
+            song.range = range;
+            engine.play(song).await.unwrap();
+            wait_event(&mut rx, |e| matches!(e, Event::SongFinished).then_some(())).await;
+            let log = log.lock().clone();
+            assert!(log.contains(&"write"), "{range:?}: {log:?}");
+            assert_eq!(log.last(), Some(&"finish"), "{range:?}: {log:?}");
+        }
     }
 
     /// `SongFinished` is only announced once the last queued audio has been

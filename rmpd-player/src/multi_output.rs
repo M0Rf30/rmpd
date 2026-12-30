@@ -59,6 +59,8 @@ enum OutputMsg {
     /// `pause`/`resume`). Losing it on a full queue is harmless: a busy worker
     /// syncs before its next chunk anyway.
     Wake,
+    /// The stream of this flush generation ended (see [`AudioOutput::finish`]).
+    Finish(u64),
     /// Finish everything queued before this, then exit.
     Stop,
 }
@@ -329,6 +331,13 @@ impl MultiOutput {
                                     );
                                 }
                             }
+                            Ok(OutputMsg::Finish(generation)) => {
+                                if generation == worker_control.generation()
+                                    && let Err(e) = out.finish(generation)
+                                {
+                                    warn!("output could not play its last samples: {e}");
+                                }
+                            }
                             Ok(OutputMsg::Wake) => {
                                 sync_pause(out.as_mut(), &worker_control, &mut backend_paused);
                             }
@@ -400,6 +409,20 @@ impl MultiOutput {
             } else {
                 // Best-effort: silently drop on Full or Disconnected.
                 let _ = w.tx.try_send(OutputMsg::Samples(generation, chunk.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Tell every output that the stream of `generation` ended, so the audio
+    /// it holds back is queued behind the chunks already written. Call before
+    /// waiting for the outputs to play out.
+    pub fn finish(&self, generation: u64) -> Result<()> {
+        for w in &self.workers {
+            if w.primary {
+                self.send_primary(w, OutputMsg::Finish(generation), generation)?;
+            } else {
+                let _ = w.tx.try_send(OutputMsg::Finish(generation));
             }
         }
         Ok(())

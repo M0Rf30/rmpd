@@ -416,6 +416,24 @@ impl CpalOutput {
         Ok(n)
     }
 
+    /// Queue the resampler's tail (a short final chunk plus its filter delay)
+    /// at the end of the stream.
+    fn finish(&mut self, generation: u64) -> Result<()> {
+        let Some(tail) = prepare_resampler_tail(
+            &mut self.resampler,
+            true,
+            generation,
+            self.last_queued_generation,
+            self.source_channels,
+            usize::from(self.config.channels),
+        ) else {
+            return Ok(());
+        };
+        self.last_chunk_len = tail.samples.len();
+        self.max_chunk_len = self.max_chunk_len.max(self.last_chunk_len);
+        self.send(tail).map_err(|failure| failure.error)
+    }
+
     /// Queue `chunk` for the real-time callback (see [`send_chunk`]).
     fn send(&self, chunk: Chunk<f32>) -> std::result::Result<(), SendFailure<f32>> {
         let Some(sender) = &self.sample_sender else {
@@ -487,6 +505,8 @@ impl CpalOutput {
             will_drain,
             generation,
             self.last_queued_generation,
+            self.source_channels,
+            usize::from(self.config.channels),
         );
         // Dropping the stream discards whatever the device callback has not
         // played yet — up to the whole channel. At a queue end or a format
@@ -542,6 +562,8 @@ fn prepare_resampler_tail(
     drain: bool,
     live_generation: u64,
     last_queued_generation: Option<u64>,
+    source_channels: usize,
+    device_channels: usize,
 ) -> Option<Chunk<f32>> {
     let resampler = resampler.as_mut()?;
     if generation_is_stale(last_queued_generation, live_generation) {
@@ -555,6 +577,11 @@ fn prepare_resampler_tail(
     if tail.is_empty() {
         return None;
     }
+    let tail = if source_channels == device_channels {
+        tail
+    } else {
+        remap_channels(&tail, source_channels, device_channels)
+    };
     Some(Chunk::new(
         last_queued_generation.unwrap_or(live_generation),
         tail,
@@ -609,6 +636,9 @@ impl AudioOutput for CpalOutput {
     }
     fn write(&mut self, samples: &[f32], generation: u64) -> rmpd_core::error::Result<()> {
         CpalOutput::write(self, samples, generation).map(|_| ())
+    }
+    fn finish(&mut self, generation: u64) -> rmpd_core::error::Result<()> {
+        CpalOutput::finish(self, generation)
     }
     fn stop(&mut self) -> rmpd_core::error::Result<()> {
         CpalOutput::stop(self)
@@ -699,10 +729,28 @@ mod tests {
     fn resampler_tail_is_stamped_with_the_generation_it_was_written_under() {
         let mut rs = resampler();
         rs.as_mut().unwrap().process(&vec![0.1f32; 4096 * 2]);
-        let tail = prepare_resampler_tail(&mut rs, true, 5, Some(5))
+        let tail = prepare_resampler_tail(&mut rs, true, 5, Some(5), 2, 2)
             .expect("a closing stream must flush its buffered tail");
         assert_eq!(tail.generation, 5);
         assert!(!tail.samples.is_empty());
+    }
+
+    #[test]
+    fn resampler_tail_is_mapped_to_the_device_channels() {
+        let tail_len = |device_channels| {
+            let mut rs = StreamResampler::new(
+                44_100,
+                48_000,
+                1,
+                crate::audio_output::resampler_quality(ResamplerQuality::Linear),
+            );
+            rs.as_mut().unwrap().process(&vec![0.1f32; 4096]);
+            prepare_resampler_tail(&mut rs, true, 5, Some(5), 1, device_channels)
+                .expect("tail")
+                .samples
+                .len()
+        };
+        assert_eq!(tail_len(2), tail_len(1) * 2);
     }
 
     #[test]
@@ -712,11 +760,11 @@ mod tests {
         // A flush bumped the live generation after audio was written: the
         // buffered pre-flush input must not be flushed into the new stream.
         assert!(
-            prepare_resampler_tail(&mut rs, true, 6, Some(5)).is_none(),
+            prepare_resampler_tail(&mut rs, true, 6, Some(5), 2, 2).is_none(),
             "stale tail must be dropped, not queued"
         );
         // The resampler was reset, so nothing stale remains for later flushes.
-        let stale = prepare_resampler_tail(&mut rs, true, 6, Some(5));
+        let stale = prepare_resampler_tail(&mut rs, true, 6, Some(5), 2, 2);
         assert!(stale.is_none());
         assert!(rs.as_mut().unwrap().flush().is_empty());
     }
@@ -726,8 +774,8 @@ mod tests {
         let mut rs = resampler();
         rs.as_mut().unwrap().process(&vec![0.1f32; 4096 * 2]);
         // Reopen path: not closing the stream, so do not flush/discard input.
-        assert!(prepare_resampler_tail(&mut rs, false, 5, Some(5)).is_none());
-        let tail = prepare_resampler_tail(&mut rs, true, 5, Some(5))
+        assert!(prepare_resampler_tail(&mut rs, false, 5, Some(5), 2, 2).is_none());
+        let tail = prepare_resampler_tail(&mut rs, true, 5, Some(5), 2, 2)
             .expect("buffered input survived the reopen");
         assert!(!tail.samples.is_empty());
     }
