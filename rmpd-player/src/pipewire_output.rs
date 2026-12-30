@@ -36,6 +36,7 @@ use crate::bounded_send::{
     generation_is_stale, new_stream_error, send_chunk,
 };
 use crate::output::channel_depth;
+use crate::pipewire_target::{PipeWireTarget, node_name_for};
 use pipewire as pw;
 use playcore::control::OutputControl;
 use playcore::convert::{Chunk, GainRamp, SampleBuffer};
@@ -68,6 +69,8 @@ pub struct PipeWireOutput {
     node_name: String,
     /// Requested output buffer time; sizes the PCM sync-channel depth.
     buffer_time_ms: u32,
+    /// Optional PipeWire sink id or node name; `None` follows the default sink.
+    target: Option<PipeWireTarget>,
     pause_state: PauseState,
     /// Shared, lock-free pause/flush/gain state read directly by the
     /// process callback on the loop thread.
@@ -109,15 +112,13 @@ impl PipeWireOutput {
         buffer_time_ms: u32,
         control: Arc<OutputControl>,
     ) -> Result<Self> {
-        let node_name = if cfg.name.trim().is_empty() {
-            "rmpd".to_owned()
-        } else {
-            cfg.name.clone()
-        };
+        let node_name = node_name_for(&cfg.name);
+        let target = PipeWireTarget::for_output(cfg);
         Ok(Self {
             format,
             node_name,
             buffer_time_ms,
+            target,
             pause_state: PauseState::new(),
             control,
             channel_depth: 0,
@@ -164,6 +165,7 @@ impl PipeWireOutput {
         let node_rate = node_rate(sample_rate);
         *self.stream_error.lock() = None;
         let stream_error = self.stream_error.clone();
+        let target = self.target.clone();
 
         let handle = std::thread::Builder::new()
             .name("rmpd-pipewire".to_owned())
@@ -193,18 +195,18 @@ impl PipeWireOutput {
                 );
                 let core = bail!(context.connect_rc(None), "connect to pipewire daemon");
 
+                let mut props = properties! {
+                    *pw::keys::MEDIA_TYPE => "Audio",
+                    *pw::keys::MEDIA_CATEGORY => "Playback",
+                    *pw::keys::MEDIA_ROLE => "Music",
+                    *pw::keys::NODE_NAME => node_name.as_str(),
+                    *pw::keys::NODE_RATE => node_rate.as_str(),
+                };
+                if let Some(target) = &target {
+                    target.apply(&mut props);
+                }
                 let stream = bail!(
-                    pw::stream::StreamBox::new(
-                        &core,
-                        &node_name,
-                        properties! {
-                            *pw::keys::MEDIA_TYPE => "Audio",
-                            *pw::keys::MEDIA_CATEGORY => "Playback",
-                            *pw::keys::MEDIA_ROLE => "Music",
-                            *pw::keys::NODE_NAME => node_name.as_str(),
-                            *pw::keys::NODE_RATE => node_rate.as_str(),
-                        },
-                    ),
+                    pw::stream::StreamBox::new(&core, &node_name, props),
                     "create pipewire stream"
                 );
 
@@ -303,10 +305,11 @@ impl PipeWireOutput {
                     };
                     let mut params = [pod];
 
+                    let target_id = target.as_ref().and_then(|target| target.connect_id());
                     bail!(
                         stream.connect(
                             pw::spa::utils::Direction::Output,
-                            None,
+                            target_id,
                             pw::stream::StreamFlags::AUTOCONNECT
                                 | pw::stream::StreamFlags::MAP_BUFFERS
                                 | pw::stream::StreamFlags::RT_PROCESS,
@@ -399,6 +402,9 @@ impl PipeWireOutput {
     pub fn stop(&mut self) -> Result<()> {
         let generation = self.control.generation();
         let stale = generation_is_stale(self.last_queued_generation, generation);
+        // Read before the call below: a guard in its arguments would live until it
+        // returns, and the drain takes the same lock.
+        let stream_failed = self.stream_error.lock().is_some();
         let stop_requested = self
             .stop_flag
             .as_ref()
@@ -421,7 +427,7 @@ impl PipeWireOutput {
                     stream_open: self.loop_thread.is_some(),
                     paused: self.pause_state.is_paused(),
                     stop_requested,
-                    stream_failed: self.stream_error.lock().is_some(),
+                    stream_failed,
                     stale,
                     stop: self.stop_flag.as_deref(),
                     stream_error: Some(&self.stream_error),
