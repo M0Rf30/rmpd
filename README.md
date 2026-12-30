@@ -20,6 +20,7 @@
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
   <a href="#features">Features</a> ·
+  <a href="#relation-to-mpd">Relation to MPD</a> ·
   <a href="docs/usage/formats.md">Formats</a> ·
   <a href="docs/configuration/overview.md">Configuration</a> ·
   <a href="docs/README.md">Documentation</a> ·
@@ -27,6 +28,20 @@
 </p>
 
 **rmpd** is a Music Player Daemon (MPD) protocol server written in Rust, with a compile-time plugin architecture. Audio decoding, including APE and WavPack, uses pure-Rust decoders with no C audio libraries.
+
+## Relation to MPD
+
+rmpd is an independent implementation of the [MPD](https://www.musicpd.org/) protocol, not a fork. The aim is to build on MPD, not to turn it into something else.
+
+- **Compatibility comes first.** Any MPD client should work unchanged. If rmpd behaves differently from MPD and the difference isn't documented, it's a bug: please [report it](https://github.com/M0Rf30/rmpd/issues).
+- **Extras stay outside the protocol.** rmpd adds no commands of its own. Some extras are inspired by [Mopidy](https://mopidy.com/): Subsonic, Jellyfin, podcasts and radio appear in the library next to local files, and an optional [HTTP API](docs/integrations/http-api.md) speaks a subset of Mopidy's JSON-RPC. These are [build options](docs/getting-started/cargo-features.md), off by default.
+- **Rust wherever practical.** Decoding, encoding, resampling and tag reading are pure Rust, with no FFmpeg or C codec libraries. On Linux, C is still used for system audio (ALSA, optional PipeWire), SQLite and TLS cryptography.
+
+Known differences from MPD:
+
+- The configuration is TOML. `mpd.conf` is not read, but its keys get a hint pointing to the rmpd equivalent.
+- Partitions group outputs; they all share one queue and player.
+- A FLAC file with an embedded cue sheet appears as a folder of tracks. Set `embedded_cue_as_directory = false` under `[playlist]` for MPD's behaviour.
 
 ## Features
 
@@ -43,7 +58,7 @@
 
 ## Quickstart
 
-Needs Rust 1.85+ (edition 2024) and, on Debian/Ubuntu, `libasound2-dev pkg-config` (macOS: `pkg-config`).
+Needs Rust 1.85+ (edition 2024), a C compiler and, on Debian/Ubuntu, `libasound2-dev pkg-config` (macOS: `pkg-config`).
 
 ```bash
 cargo build --release
