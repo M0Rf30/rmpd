@@ -20,32 +20,17 @@
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
   <a href="#features">Features</a> ·
-  <a href="#relation-to-mpd">Relation to MPD</a> ·
   <a href="docs/usage/formats.md">Formats</a> ·
   <a href="docs/configuration/overview.md">Configuration</a> ·
   <a href="docs/README.md">Documentation</a> ·
   <a href="CI.md">Contributing</a>
 </p>
 
-**rmpd** is a Music Player Daemon (MPD) protocol server written in Rust, with a compile-time plugin architecture. Audio decoding, including APE and WavPack, uses pure-Rust decoders with no C audio libraries.
-
-## Relation to MPD
-
-rmpd is an independent implementation of the [MPD](https://www.musicpd.org/) protocol, not a fork. The aim is to build on MPD, not to turn it into something else.
-
-- **Compatibility comes first.** Any MPD client should work unchanged. If rmpd behaves differently from MPD and the difference isn't documented, it's a bug: please [report it](https://github.com/M0Rf30/rmpd/issues).
-- **Extras stay outside the protocol.** rmpd adds no commands of its own. Some extras are inspired by [Mopidy](https://mopidy.com/): Subsonic, Jellyfin, podcasts and radio appear in the library next to local files, and an optional [HTTP API](docs/integrations/http-api.md) speaks a subset of Mopidy's JSON-RPC. These are [build options](docs/getting-started/cargo-features.md), off by default.
-- **Rust wherever practical.** Decoding, encoding, resampling and tag reading are pure Rust, with no FFmpeg or C codec libraries. On Linux, C is still used for system audio (ALSA, optional PipeWire), SQLite and TLS cryptography.
-
-Known differences from MPD:
-
-- The configuration is TOML. `mpd.conf` is not read, but its keys get a hint pointing to the rmpd equivalent.
-- Partitions group outputs; they all share one queue and player.
-- A FLAC file with an embedded cue sheet appears as a folder of tracks. Set `embedded_cue_as_directory = false` under `[playlist]` for MPD's behaviour.
+**rmpd** plays your music and speaks the [MPD](https://www.musicpd.org/) protocol, so the client you already use should just work. On top of that it adds a few comforts, some borrowed from [Mopidy](https://mopidy.com/), such as remote libraries and an HTTP API, without changing the protocol. It's Rust wherever practical: no FFmpeg or C codec libraries to install.
 
 ## Features
 
-- 🎵 **MPD protocol** — works with any MPD client ([status](docs/usage/status.md))
+- 🎵 **MPD protocol** — works with any MPD client ([status and differences from MPD](docs/usage/status.md))
 - 🔌 **Extensible** — compile-time registries for outputs, decoders, music sources ([plugin architecture](docs/PLUGIN_ARCHITECTURE.md))
 - 🎧 **Audio** — DSD (DoP + PCM fallback), ReplayGain, gapless playback, crossfade ([formats](docs/usage/formats.md), [volume & filters](docs/configuration/audio.md))
 - 🎼 **Formats** — FLAC, MP3, Vorbis, Opus, WAV, AAC, ALAC, APE, WavPack, DSD and more ([format support](docs/usage/formats.md))
