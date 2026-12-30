@@ -31,7 +31,10 @@
 //!   [`std::sync::mpsc`] channel so `start()` can surface connection errors.
 
 use crate::audio_output::{AudioOutput, PauseState};
-use crate::bounded_send::{ChunkPool, STALL_TIMEOUT, send_chunk};
+use crate::bounded_send::{
+    ChunkPool, DrainGuard, DrainSpec, STALL_TIMEOUT, StreamError, drain_before_close,
+    generation_is_stale, new_stream_error, send_chunk,
+};
 use crate::output::channel_depth;
 use crate::pipewire_target::{PipeWireTarget, node_name_for};
 use pipewire as pw;
@@ -42,6 +45,7 @@ use rmpd_core::config::OutputConfig;
 use rmpd_core::error::{Result, RmpdError};
 use rmpd_core::song::AudioFormat;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
@@ -71,6 +75,22 @@ pub struct PipeWireOutput {
     /// Shared, lock-free pause/flush/gain state read directly by the
     /// process callback on the loop thread.
     control: Arc<OutputControl>,
+    /// Live sample channel depth (set by [`Self::start`]); [`Self::stop`] uses
+    /// it to wait for the queue to drain.
+    channel_depth: usize,
+    /// Largest chunk sent since [`Self::start`]; sizes the drain timeout.
+    max_chunk_len: usize,
+    /// Length of the last chunk sent; the callback may still be playing it
+    /// when the channel reads empty.
+    last_chunk_len: usize,
+    /// Flush generation of the audio last queued. A flush since then means the
+    /// queued audio belongs to a discarded stream.
+    last_queued_generation: Option<u64>,
+    /// The engine's stop flag: aborts the drain wait on a deliberate stop.
+    stop_flag: Option<Arc<AtomicBool>>,
+    /// Latest error reported by the stream's state callback, so teardown can
+    /// skip waiting for a stream that is gone.
+    stream_error: StreamError,
 
     // Runtime handles, populated by `start()` and cleared by `stop()`.
     /// Sends decoded PCM chunks to the loop thread's `SampleBuffer`.
@@ -101,11 +121,22 @@ impl PipeWireOutput {
             target,
             pause_state: PauseState::new(),
             control,
+            channel_depth: 0,
+            max_chunk_len: 0,
+            last_chunk_len: 0,
+            last_queued_generation: None,
+            stop_flag: None,
+            stream_error: new_stream_error(),
             sample_sender: None,
             pool: None,
             terminate: None,
             loop_thread: None,
         })
+    }
+
+    /// Wire the engine's stop flag so teardown can skip the drain.
+    pub fn set_stop_flag(&mut self, stop_flag: Arc<AtomicBool>) {
+        self.stop_flag = Some(stop_flag);
     }
 
     pub fn start(&mut self) -> Result<()> {
@@ -132,6 +163,8 @@ impl PipeWireOutput {
 
         let node_name = self.node_name.clone();
         let node_rate = node_rate(sample_rate);
+        *self.stream_error.lock() = None;
+        let stream_error = self.stream_error.clone();
         let target = self.target.clone();
 
         let handle = std::thread::Builder::new()
@@ -182,12 +215,22 @@ impl PipeWireOutput {
                 // (same contract as CpalOutput), and applies gain with a
                 // short ramp. It stays allocation- and lock-free.
                 let mut gain_ramp = GainRamp::new(sample_rate, channel_count, control.gain());
+                let state_error = stream_error.clone();
                 let _listener = bail!(
                     stream
                         .add_local_listener_with_user_data(
                             SampleBuffer::new(rx, control.clone(), channel_count)
                                 .with_recycler(recycle_tx),
                         )
+                        .state_changed(move |_stream, _samples, _old, new| {
+                            if let pw::stream::StreamState::Error(message) = new {
+                                tracing::error!("pipewire output error: {message}");
+                                let mut slot = state_error.lock();
+                                if slot.is_none() {
+                                    *slot = Some(message);
+                                }
+                            }
+                        })
                         .process(move |stream, samples| {
                             let Some(mut buffer) = stream.dequeue_buffer() else {
                                 return;
@@ -308,6 +351,10 @@ impl PipeWireOutput {
         self.pool = Some(pool);
         self.terminate = Some(term_tx);
         self.loop_thread = Some(handle);
+        self.channel_depth = depth;
+        self.max_chunk_len = 0;
+        self.last_chunk_len = 0;
+        self.last_queued_generation = None;
         self.pause_state.set_paused(false);
 
         tracing::info!(
@@ -327,19 +374,22 @@ impl PipeWireOutput {
         // the instant playback resumes.
         match &self.sample_sender {
             Some(sender) => {
+                self.last_queued_generation = Some(generation);
                 let chunk = Chunk::new(
                     generation,
                     self.pool
                         .as_ref()
                         .map_or_else(|| samples.to_vec(), |p| p.filled(samples)),
                 );
+                self.last_chunk_len = samples.len();
+                self.max_chunk_len = self.max_chunk_len.max(samples.len());
                 // Stop-aware: a dead loop thread must fail the write, not hang
                 // the output worker on a channel nobody drains.
                 send_chunk(
                     sender,
                     chunk,
                     &self.control,
-                    None,
+                    Some(&self.stream_error),
                     STALL_TIMEOUT,
                     "pipewire output",
                 )
@@ -350,6 +400,40 @@ impl PipeWireOutput {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        let generation = self.control.generation();
+        let stale = generation_is_stale(self.last_queued_generation, generation);
+        // Read before the call below: a guard in its arguments would live until it
+        // returns, and the drain takes the same lock.
+        let stream_failed = self.stream_error.lock().is_some();
+        let stop_requested = self
+            .stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        // Let the process callback consume the queued tail before terminating
+        // the loop: destroying the stream drops the queue.
+        if let Some(sender) = &self.sample_sender {
+            let spec = DrainSpec {
+                depth: self.channel_depth,
+                max_chunk_samples: self.max_chunk_len,
+                last_chunk_samples: self.last_chunk_len,
+                sample_rate: self.format.sample_rate,
+                channels: usize::from(self.format.channels),
+            };
+            drain_before_close(
+                sender,
+                None,
+                &spec,
+                DrainGuard {
+                    stream_open: self.loop_thread.is_some(),
+                    paused: self.pause_state.is_paused(),
+                    stop_requested,
+                    stream_failed,
+                    stale,
+                    stop: self.stop_flag.as_deref(),
+                    stream_error: Some(&self.stream_error),
+                },
+            );
+        }
         if let Some(term) = self.terminate.take() {
             // Best-effort: the loop may already be gone.
             let _ = term.send(());
@@ -357,6 +441,10 @@ impl PipeWireOutput {
         // Drop the sender so the SampleBuffer sees a disconnected channel.
         self.sample_sender = None;
         self.pool = None;
+        self.channel_depth = 0;
+        self.max_chunk_len = 0;
+        self.last_chunk_len = 0;
+        self.last_queued_generation = None;
         if let Some(handle) = self.loop_thread.take() {
             let _ = handle.join();
         }
@@ -408,6 +496,25 @@ mod tests {
         assert_eq!(node_rate(44_100), "1/44100");
         assert_eq!(node_rate(96_000), "1/96000");
         assert_eq!(node_rate(705_600), "1/705600");
+    }
+
+    #[test]
+    fn stop_with_stop_flag_before_start_is_a_noop() {
+        let mut cfg = OutputConfig::cpal_default();
+        cfg.name = "pw-test".to_owned();
+        // Never started: stop is a no-op and must return promptly.
+        let mut out = PipeWireOutput::new(
+            AudioFormat::new(48_000, 2, 32),
+            &cfg,
+            500,
+            Arc::new(OutputControl::new()),
+        )
+        .expect("construct");
+        let flag = Arc::new(AtomicBool::new(false));
+        out.set_stop_flag(Arc::clone(&flag));
+        flag.store(true, Ordering::Release);
+        assert!(out.stop().is_ok());
+        assert!(!out.is_paused());
     }
 
     #[test]

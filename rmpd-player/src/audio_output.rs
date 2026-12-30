@@ -55,6 +55,14 @@ pub trait AudioOutput: Send {
     /// otherwise revive pre-flush audio.
     fn write(&mut self, samples: &[f32], generation: u64) -> Result<()>;
 
+    /// The stream ended and nothing follows it: queue whatever the backend
+    /// still holds back (a resampler's tail) so it plays out. Unlike
+    /// [`Self::stop`] this neither waits nor closes the output, which may be
+    /// reused by the next song. `generation` is as for [`Self::write`].
+    fn finish(&mut self, _generation: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Stop playback and close the underlying resource.
     fn stop(&mut self) -> Result<()>;
 

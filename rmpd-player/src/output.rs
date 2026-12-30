@@ -3,7 +3,8 @@
 
 use crate::audio_output::{AudioOutput, PauseState};
 use crate::bounded_send::{
-    ChunkPool, ReopenGuard, STALL_TIMEOUT, SendFailure, StreamError, new_stream_error, send_chunk,
+    ChunkPool, DrainGuard, DrainSpec, ReopenGuard, STALL_TIMEOUT, SendFailure, StreamError,
+    drain_before_close, generation_is_stale, new_stream_error, send_chunk,
 };
 use crate::cpal_utils::CpalDeviceConfig;
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -15,6 +16,7 @@ use rmpd_core::config::ResamplerQuality;
 use rmpd_core::error::{Result, RmpdError};
 use rmpd_core::song::AudioFormat;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
 /// PCM sync-channel depth (in chunks) for a requested buffer time. Each chunk
@@ -51,6 +53,21 @@ pub struct CpalOutput {
     reopen: ReopenGuard,
     /// Output buffer time in milliseconds; sizes the sync-channel depth.
     buffer_time_ms: u32,
+    /// Depth of the live sample channel (set by [`Self::start`]); [`Self::stop`]
+    /// needs it to wait for the channel to drain.
+    channel_depth: usize,
+    /// Length (samples, device rate) of the last chunk sent: the device
+    /// callback may still be playing it when the channel reads as empty.
+    last_chunk_len: usize,
+    /// Largest chunk sent since [`Self::start`]; sizes the drain timeout.
+    max_chunk_len: usize,
+    /// Flush generation of the audio last handed to the resampler/channel.
+    /// Teardown compares it with the live generation: a flush since then means
+    /// the buffered audio and resampler tail belong to a discarded stream.
+    last_queued_generation: Option<u64>,
+    /// The engine's stop flag (see [`Self::set_stop_flag`]): aborts the wait in
+    /// [`Self::stop`] so a deliberate stop does not drain the queued tail.
+    stop_flag: Option<Arc<AtomicBool>>,
     /// Shared, lock-free pause/flush/gain state. The real-time callback
     /// reads this directly — see module docs on [`playcore::convert::SampleBuffer`].
     control: Arc<OutputControl>,
@@ -131,6 +148,11 @@ impl CpalOutput {
             stream_error: new_stream_error(),
             reopen: ReopenGuard::default(),
             buffer_time_ms,
+            channel_depth: 0,
+            last_chunk_len: 0,
+            max_chunk_len: 0,
+            last_queued_generation: None,
+            stop_flag: None,
             control,
         })
     }
@@ -165,6 +187,11 @@ impl CpalOutput {
             stream_error: new_stream_error(),
             reopen: ReopenGuard::default(),
             buffer_time_ms,
+            channel_depth: 0,
+            last_chunk_len: 0,
+            max_chunk_len: 0,
+            last_queued_generation: None,
+            stop_flag: None,
             control,
         })
     }
@@ -188,6 +215,11 @@ impl CpalOutput {
             stream_error: new_stream_error(),
             reopen: ReopenGuard::default(),
             buffer_time_ms,
+            channel_depth: 0,
+            last_chunk_len: 0,
+            max_chunk_len: 0,
+            last_queued_generation: None,
+            stop_flag: None,
             control,
         })
     }
@@ -300,6 +332,10 @@ impl CpalOutput {
         self.stream = Some(stream);
         self.sample_sender = Some(tx);
         self.pool = Some(pool);
+        self.channel_depth = channel_depth;
+        self.last_chunk_len = 0;
+        self.max_chunk_len = 0;
+        self.last_queued_generation = None;
         self.pause_state.set_paused(false);
 
         tracing::info!(
@@ -349,9 +385,14 @@ impl CpalOutput {
         if self.sample_sender.is_none() {
             return Err(RmpdError::Player("Output not started".to_owned()));
         }
+        // Recorded even for a chunk the resampler buffers whole (n == 0): the
+        // generation defines the stream that buffered input belongs to.
+        self.last_queued_generation = Some(generation);
         if n == 0 {
             return Ok(0);
         }
+        self.last_chunk_len = n;
+        self.max_chunk_len = self.max_chunk_len.max(n);
         let chunk = Chunk::new(generation, out);
         // Stop-aware: a device that stopped draining must fail the write, not
         // hang the output worker (and with it `stop`).
@@ -366,10 +407,31 @@ impl CpalOutput {
             return Err(failure.error);
         }
         tracing::warn!("{}; reopening the device", failure.error);
-        self.stop()?;
+        self.stop_inner(false)?;
         self.start()?;
         self.send(failure.chunk).map_err(|f| f.error)?;
+        self.last_chunk_len = n;
+        self.max_chunk_len = n;
+        self.last_queued_generation = Some(generation);
         Ok(n)
+    }
+
+    /// Queue the resampler's tail (a short final chunk plus its filter delay)
+    /// at the end of the stream.
+    fn finish(&mut self, generation: u64) -> Result<()> {
+        let Some(tail) = prepare_resampler_tail(
+            &mut self.resampler,
+            true,
+            generation,
+            self.last_queued_generation,
+            self.source_channels,
+            usize::from(self.config.channels),
+        ) else {
+            return Ok(());
+        };
+        self.last_chunk_len = tail.samples.len();
+        self.max_chunk_len = self.max_chunk_len.max(self.last_chunk_len);
+        self.send(tail).map_err(|failure| failure.error)
     }
 
     /// Queue `chunk` for the real-time callback (see [`send_chunk`]).
@@ -405,18 +467,125 @@ impl CpalOutput {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        self.stop_inner(true)
+    }
+
+    fn stop_inner(&mut self, drain: bool) -> Result<()> {
+        let generation = self.control.generation();
+        let stale = generation_is_stale(self.last_queued_generation, generation);
+        let stream_failed = self.stream_error.lock().is_some();
+        let guard = DrainGuard {
+            stream_open: self.stream.is_some(),
+            paused: self.pause_state.is_paused(),
+            stop_requested: self.stop_requested(),
+            stream_failed,
+            stale,
+            stop: self.stop_flag.as_deref(),
+            stream_error: Some(&self.stream_error),
+        };
+        let will_drain = drain && guard.should_drain();
+        if !will_drain {
+            if drain {
+                if let Some(reason) = guard.skip_reason() {
+                    tracing::debug!("teardown drain skipped: {reason:?}");
+                }
+            } else {
+                tracing::debug!("teardown drain skipped: reopen");
+            }
+        }
+        // The resampler tail (a short final chunk plus its filter delay) is
+        // only flushed when the stream is actually ending: on a reopen the
+        // next write continues the same stream, so discarding the buffered
+        // input would drop audio. A stale generation drops it instead of
+        // stamping pre-flush audio with the live generation; a teardown that
+        // skips the drain (paused, stop requested, failed stream) discards the
+        // tail with the stream instead of flushing it for nothing.
+        let tail = prepare_resampler_tail(
+            &mut self.resampler,
+            will_drain,
+            generation,
+            self.last_queued_generation,
+            self.source_channels,
+            usize::from(self.config.channels),
+        );
+        // Dropping the stream discards whatever the device callback has not
+        // played yet — up to the whole channel. At a queue end or a format
+        // change that is the last half second of the track, so wait (bounded,
+        // abortable) for the channel to drain first.
+        if will_drain && let Some(sender) = &self.sample_sender {
+            let spec = DrainSpec {
+                depth: self.channel_depth,
+                max_chunk_samples: self.max_chunk_len,
+                last_chunk_samples: self.last_chunk_len,
+                sample_rate: self.config.sample_rate,
+                channels: usize::from(self.config.channels),
+            };
+            drain_before_close(sender, tail, &spec, guard);
+        }
         if let Some(stream) = self.stream.take() {
             drop(stream);
         }
         self.sample_sender = None;
         self.pool = None;
+        self.channel_depth = 0;
+        self.last_chunk_len = 0;
+        self.max_chunk_len = 0;
+        self.last_queued_generation = None;
         self.pause_state.set_paused(false);
         Ok(())
+    }
+
+    /// Wire the engine's stop flag so teardown can skip the drain.
+    pub fn set_stop_flag(&mut self, stop_flag: Arc<AtomicBool>) {
+        self.stop_flag = Some(stop_flag);
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     pub fn is_paused(&self) -> bool {
         self.pause_state.is_paused()
     }
+}
+
+/// Prepare the resampler for stream teardown. On a closing stream (`drain`)
+/// flush the buffered tail, stamped with the generation the buffered input was
+/// written under so a flush racing teardown still drops it in the callback. A
+/// stale generation drops the buffered input without producing a tail, and a
+/// reopen (`!drain`) leaves a live resampler untouched so the next write
+/// continues the stream.
+fn prepare_resampler_tail(
+    resampler: &mut Option<StreamResampler>,
+    drain: bool,
+    live_generation: u64,
+    last_queued_generation: Option<u64>,
+    source_channels: usize,
+    device_channels: usize,
+) -> Option<Chunk<f32>> {
+    let resampler = resampler.as_mut()?;
+    if generation_is_stale(last_queued_generation, live_generation) {
+        resampler.reset();
+        return None;
+    }
+    if !drain {
+        return None;
+    }
+    let tail = resampler.flush();
+    if tail.is_empty() {
+        return None;
+    }
+    let tail = if source_channels == device_channels {
+        tail
+    } else {
+        remap_channels(&tail, source_channels, device_channels)
+    };
+    Some(Chunk::new(
+        last_queued_generation.unwrap_or(live_generation),
+        tail,
+    ))
 }
 
 /// Convert interleaved `input` of `from` channels to `to` channels.
@@ -468,6 +637,9 @@ impl AudioOutput for CpalOutput {
     fn write(&mut self, samples: &[f32], generation: u64) -> rmpd_core::error::Result<()> {
         CpalOutput::write(self, samples, generation).map(|_| ())
     }
+    fn finish(&mut self, generation: u64) -> rmpd_core::error::Result<()> {
+        CpalOutput::finish(self, generation)
+    }
     fn stop(&mut self) -> rmpd_core::error::Result<()> {
         CpalOutput::stop(self)
     }
@@ -500,7 +672,18 @@ impl AudioOutput for CpalOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_depth, remap_channels};
+    use super::{channel_depth, prepare_resampler_tail, remap_channels};
+    use playcore::resample::StreamResampler;
+    use rmpd_core::config::ResamplerQuality;
+
+    fn resampler() -> Option<StreamResampler> {
+        StreamResampler::new(
+            44_100,
+            48_000,
+            2,
+            crate::audio_output::resampler_quality(ResamplerQuality::Linear),
+        )
+    }
 
     #[test]
     fn channel_depth_scales_with_buffer_time() {
@@ -540,6 +723,61 @@ mod tests {
         // Only the left channel set: right stays silent.
         let out = remap_channels(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 6, 2);
         assert!(out[0] > 0.0 && out[1] == 0.0, "{out:?}");
+    }
+
+    #[test]
+    fn resampler_tail_is_stamped_with_the_generation_it_was_written_under() {
+        let mut rs = resampler();
+        rs.as_mut().unwrap().process(&vec![0.1f32; 4096 * 2]);
+        let tail = prepare_resampler_tail(&mut rs, true, 5, Some(5), 2, 2)
+            .expect("a closing stream must flush its buffered tail");
+        assert_eq!(tail.generation, 5);
+        assert!(!tail.samples.is_empty());
+    }
+
+    #[test]
+    fn resampler_tail_is_mapped_to_the_device_channels() {
+        let tail_len = |device_channels| {
+            let mut rs = StreamResampler::new(
+                44_100,
+                48_000,
+                1,
+                crate::audio_output::resampler_quality(ResamplerQuality::Linear),
+            );
+            rs.as_mut().unwrap().process(&vec![0.1f32; 4096]);
+            prepare_resampler_tail(&mut rs, true, 5, Some(5), 1, device_channels)
+                .expect("tail")
+                .samples
+                .len()
+        };
+        assert_eq!(tail_len(2), tail_len(1) * 2);
+    }
+
+    #[test]
+    fn resampler_tail_is_dropped_after_a_flush() {
+        let mut rs = resampler();
+        rs.as_mut().unwrap().process(&vec![0.1f32; 4096 * 2]);
+        // A flush bumped the live generation after audio was written: the
+        // buffered pre-flush input must not be flushed into the new stream.
+        assert!(
+            prepare_resampler_tail(&mut rs, true, 6, Some(5), 2, 2).is_none(),
+            "stale tail must be dropped, not queued"
+        );
+        // The resampler was reset, so nothing stale remains for later flushes.
+        let stale = prepare_resampler_tail(&mut rs, true, 6, Some(5), 2, 2);
+        assert!(stale.is_none());
+        assert!(rs.as_mut().unwrap().flush().is_empty());
+    }
+
+    #[test]
+    fn reopen_keeps_resampler_input_for_the_continued_stream() {
+        let mut rs = resampler();
+        rs.as_mut().unwrap().process(&vec![0.1f32; 4096 * 2]);
+        // Reopen path: not closing the stream, so do not flush/discard input.
+        assert!(prepare_resampler_tail(&mut rs, false, 5, Some(5), 2, 2).is_none());
+        let tail = prepare_resampler_tail(&mut rs, true, 5, Some(5), 2, 2)
+            .expect("buffered input survived the reopen");
+        assert!(!tail.samples.is_empty());
     }
 
     #[test]

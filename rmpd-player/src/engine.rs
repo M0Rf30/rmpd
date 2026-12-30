@@ -1163,7 +1163,7 @@ impl PlaybackEngine {
                 info!("DSD file detected, attempting DoP output");
                 // Release any cached PCM output so DoP can open the device.
                 output_slot.clear();
-                match Self::setup_dop(&decoder, control.clone()) {
+                match Self::setup_dop(&decoder, control.clone(), stop_flag.clone()) {
                     Ok((dop_encoder, dop_out)) => {
                         info!("DoP output available, using native DSD playback");
                         return Self::run_dsd_dop(
@@ -1280,6 +1280,7 @@ impl PlaybackEngine {
                         buffer_time_ms,
                         dsd_target_rate,
                         out_control,
+                        stop_flag.clone(),
                     ) {
                         Ok(b) => {
                             let filter_volume = if software {
@@ -1958,6 +1959,7 @@ impl PlaybackEngine {
                             // announcing the end, since the protocol layer
                             // reacts to `SongFinished` by flushing the outputs
                             // (stop / next song) and would cut the tail off.
+                            Self::finish_outputs(&multi, chunk_gen);
                             match Self::drain_output(
                                 &control,
                                 frames_written,
@@ -2041,6 +2043,7 @@ impl PlaybackEngine {
                 if reached_range_end {
                     debug!("reached range end at {total_samples_played} samples");
                     // As at end of stream: play out the queued tail first.
+                    Self::finish_outputs(&multi, chunk_gen);
                     match Self::drain_output(
                         &control,
                         frames_written,
@@ -2234,6 +2237,15 @@ impl PlaybackEngine {
         (ok, base)
     }
 
+    /// The song ended with nothing following it: have the outputs queue what
+    /// they still hold back, before [`Self::drain_output`] waits for it. By the
+    /// time they are torn down the queue has been flushed.
+    fn finish_outputs(multi: &crate::multi_output::MultiOutput, generation: u64) {
+        if let Err(e) = multi.finish(generation) {
+            warn!("could not play out the end of the song: {e}");
+        }
+    }
+
     /// Wait for the outputs to play everything handed to them
     /// (`written_frames` at `source_rate`; `control.played_frames()` counts at
     /// `played_rate`), so a song's last queued second is heard before the end
@@ -2296,7 +2308,8 @@ impl PlaybackEngine {
                 continue;
             }
             let played = control.played_frames();
-            if played as f64 / f64::from(played_rate.max(1)) >= target_secs {
+            // A resampled stream's length is rounded to a whole frame.
+            if (played + 1) as f64 / f64::from(played_rate.max(1)) >= target_secs {
                 return Drained::Done;
             }
             if played != last_played {
@@ -2391,6 +2404,7 @@ impl PlaybackEngine {
         buffer_time_ms: u32,
         dsd_target_rate: Option<u32>,
         control: Arc<OutputControl>,
+        stop_flag: Arc<AtomicBool>,
     ) -> Result<Box<dyn AudioOutput>> {
         crate::output_registry::create_output(
             format,
@@ -2399,6 +2413,7 @@ impl PlaybackEngine {
             buffer_time_ms,
             dsd_target_rate,
             control,
+            stop_flag,
         )
     }
 
@@ -2668,6 +2683,7 @@ impl PlaybackEngine {
     fn setup_dop(
         decoder: &PlaybackDecoder,
         control: Arc<OutputControl>,
+        stop_flag: Arc<AtomicBool>,
     ) -> Result<(DopEncoder, DopOutput)> {
         let dsd_sample_rate = decoder.sample_rate();
         let channels = decoder.channels();
@@ -2700,6 +2716,7 @@ impl PlaybackEngine {
         );
 
         let mut output = DopOutput::new(pcm_sample_rate, channels, control)?;
+        output.set_stop_flag(stop_flag);
         output.start()?;
 
         Ok((dop_encoder, output))
@@ -3119,6 +3136,100 @@ mod tests {
             "unexpected message: {message}"
         );
         assert!(output, "an output failure must be flagged as such");
+    }
+
+    /// Logs the calls that reach it and, like a resampling output, plays the
+    /// last [`HELD_FRAMES`] of a song only once told that it ended.
+    struct HoldingOutput {
+        log: Arc<Mutex<Vec<&'static str>>>,
+        control: Arc<OutputControl>,
+        channels: usize,
+        held: u64,
+        state: crate::audio_output::PauseState,
+    }
+
+    const HELD_FRAMES: u64 = 64;
+
+    impl AudioOutput for HoldingOutput {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, samples: &[f32], generation: u64) -> Result<()> {
+            self.log.lock().push("write");
+            let frames = self.held + (samples.len() / self.channels) as u64;
+            self.held = frames.min(HELD_FRAMES);
+            self.control
+                .add_played_frames(generation, frames - self.held);
+            Ok(())
+        }
+        fn finish(&mut self, generation: u64) -> Result<()> {
+            self.log.lock().push("finish");
+            self.control
+                .add_played_frames(generation, std::mem::take(&mut self.held));
+            Ok(())
+        }
+        fn self_managed(&self) -> bool {
+            true
+        }
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn pause_state(&self) -> &crate::audio_output::PauseState {
+            &self.state
+        }
+        fn pause_state_mut(&mut self) -> &mut crate::audio_output::PauseState {
+            &mut self.state
+        }
+    }
+
+    /// Outputs are told about the end of a song (at EOF and at a range end)
+    /// before `SongFinished`, whose handler flushes whatever they still hold.
+    #[tokio::test]
+    async fn outputs_finish_the_stream_before_the_song_is_announced_finished() {
+        for range in [None, Some((0.0, 0.5))] {
+            let dir = tempfile::tempdir().unwrap();
+            let wav = dir.path().join("short.wav");
+            write_silent_wav(&wav, 1);
+            let (mut engine, bus, _) = test_engine("null");
+            let decoder = PlaybackDecoder::new(crate::decoder::open(wav.as_path()).unwrap());
+            let format = rmpd_core::song::AudioFormat::from(decoder.format());
+            let log = Arc::new(Mutex::new(Vec::new()));
+            // Keep the output the engine is about to look up.
+            engine
+                .output_slot
+                .acquire(
+                    crate::output_slot::OutputKey {
+                        sample_rate: format.sample_rate,
+                        channels: format.channels,
+                        bits_per_sample: format.bits_per_sample,
+                        signature: vec![format!("null|{}", OutputConfig::cpal_default().name)],
+                    },
+                    || {
+                        Ok(Arc::new(crate::multi_output::MultiOutput::spawn(
+                            vec![Box::new(HoldingOutput {
+                                log: log.clone(),
+                                control: engine.control.clone(),
+                                channels: usize::from(format.channels),
+                                held: 0,
+                                state: crate::audio_output::PauseState::new(),
+                            })],
+                            4,
+                            Arc::new(AtomicU8::new(100)),
+                            format.channels,
+                            engine.control.clone(),
+                        )?))
+                    },
+                )
+                .unwrap();
+            let mut rx = bus.subscribe();
+            let mut song = playback_song("short.wav", &wav);
+            song.range = range;
+            engine.play(song).await.unwrap();
+            wait_event(&mut rx, |e| matches!(e, Event::SongFinished).then_some(())).await;
+            let log = log.lock().clone();
+            assert!(log.contains(&"write"), "{range:?}: {log:?}");
+            assert_eq!(log.last(), Some(&"finish"), "{range:?}: {log:?}");
+        }
     }
 
     /// `SongFinished` is only announced once the last queued audio has been
