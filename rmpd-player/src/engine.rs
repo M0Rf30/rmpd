@@ -3,9 +3,15 @@
 
 use crate::audio_output::AudioOutput;
 use crate::dop_output::DopOutput;
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+use crate::dsd_stream::{DsdRangeTrimmer, DsdSourceFormat};
 use crate::mixer::{MixerError, MixerSet};
 use crate::output::CpalOutput;
 use crate::output_control::OutputGains;
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+use crate::pipewire_dsd::PipeWireDsdOutput;
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+use crate::pipewire_target::{PipeWireTarget, node_name_for};
 use crate::remote_open::{PlaybackDecoder, RemoteOpen, matches_format};
 use parking_lot::Mutex;
 use playcore::control::OutputControl;
@@ -153,6 +159,148 @@ fn error_text(e: &RmpdError) -> String {
 /// audible the sum is negative: the old song's tail is still draining).
 fn audible_elapsed(base: f64, played_frames: u64, rate: u32) -> f64 {
     (base + played_frames as f64 / f64::from(rate.max(1))).max(0.0)
+}
+
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+fn is_native_dsd_candidate(output: &OutputConfig) -> bool {
+    output.enabled
+        && output.output_type.eq_ignore_ascii_case("pipewire")
+        && output.setting_bool("dsd", false)
+}
+
+/// The sole enabled `type = "pipewire", dsd = "yes"` output that should carry
+/// native DSD, if any. Native DSD is a separate raw stream that cannot feed
+/// PCM outputs, so it is only used when this is the only enabled output;
+/// otherwise DSD-to-PCM keeps every enabled output playing as MPD does. A
+/// configured DSP chain does not keep the sole output from being selected;
+/// the chain is bypassed for the DSD stream instead.
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+fn native_dsd_output(outputs: &[OutputConfig]) -> Option<&OutputConfig> {
+    let mut enabled = outputs.iter().filter(|output| output.enabled);
+    let output = enabled.next()?;
+    (is_native_dsd_candidate(output) && enabled.next().is_none()).then_some(output)
+}
+
+/// Whether non-unity software volume or ReplayGain works out to a bypassed
+/// gain on a native DSD stream (raw DSD is bit-exact passthrough).
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+fn native_dsd_gain_bypassed(volume_gain: f32, replay_gain_scale: f32) -> bool {
+    volume_gain != 1.0 || replay_gain_scale != 1.0
+}
+
+/// Audible-position and play-time counters for a native DSD stream.
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+struct DsdAccounting {
+    channels: u64,
+    byte_rate: u32,
+    bytes_per_second: u64,
+    total_bytes: u64,
+    frames_written: u64,
+    last_chunk_frames: u64,
+    position_base_secs: f64,
+}
+
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+impl DsdAccounting {
+    fn new(format: DsdSourceFormat) -> Self {
+        let byte_rate = format.byte_rate();
+        Self {
+            channels: u64::from(format.channels).max(1),
+            byte_rate,
+            bytes_per_second: u64::from(byte_rate) * u64::from(format.channels),
+            total_bytes: 0,
+            frames_written: 0,
+            last_chunk_frames: 0,
+            position_base_secs: 0.0,
+        }
+    }
+
+    /// Account a native DSD packet only when the output actually queued it:
+    /// a packet dropped as stale never reaches the device, so counting it
+    /// would inflate drain targets, elapsed position and play-time stats.
+    /// Returns whether the one-second position throttle should fire.
+    fn account_packet(&mut self, queued: bool, bytes: u64, play_time_ns: &AtomicU64) -> bool {
+        if !queued {
+            return false;
+        }
+        self.last_chunk_frames = bytes / self.channels;
+        self.frames_written += self.last_chunk_frames;
+        self.total_bytes += bytes;
+        play_time_ns.fetch_add(
+            bytes.saturating_mul(1_000_000_000) / self.bytes_per_second.max(1),
+            Ordering::Relaxed,
+        );
+        self.total_bytes % self.bytes_per_second < bytes
+    }
+
+    /// Audible elapsed time from the device's played-frame counter.
+    fn elapsed(&self, played_frames: u64) -> f64 {
+        audible_elapsed(self.position_base_secs, played_frames, self.byte_rate)
+    }
+}
+
+/// Bookkeeping for one native DSD playback loop: the decoder, the raw-stream
+/// range trimmer and the accounting counters.
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+struct DsdPlayback {
+    decoder: PlaybackDecoder,
+    format: DsdSourceFormat,
+    range: Option<(f64, f64)>,
+    trimmer: DsdRangeTrimmer,
+    accounting: DsdAccounting,
+}
+
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+impl DsdPlayback {
+    fn new(
+        decoder: PlaybackDecoder,
+        format: DsdSourceFormat,
+        range: Option<(f64, f64)>,
+        trimmer: DsdRangeTrimmer,
+    ) -> Self {
+        Self {
+            decoder,
+            format,
+            range,
+            trimmer,
+            accounting: DsdAccounting::new(format),
+        }
+    }
+
+    /// Carry out a seek and, on success, retarget the range trimmer to the
+    /// new demuxer landing position.
+    fn seek(
+        &mut self,
+        position: f64,
+        elapsed_before: Option<f64>,
+        log_suffix: &str,
+        live_position_base_bits: &Arc<AtomicU64>,
+        event_bus: &EventBus,
+        reply: Option<tokio::sync::oneshot::Sender<Result<()>>>,
+    ) {
+        let (ok, base) = PlaybackEngine::perform_seek(
+            &mut self.decoder,
+            self.range,
+            position,
+            elapsed_before,
+            log_suffix,
+            &mut self.accounting.total_bytes,
+            &mut self.accounting.frames_written,
+            self.accounting.bytes_per_second,
+            &mut self.accounting.position_base_secs,
+            live_position_base_bits,
+            event_bus,
+            reply,
+        );
+        if ok {
+            self.trimmer.retarget(
+                self.decoder.landed_position(),
+                self.range,
+                base,
+                self.accounting.byte_rate,
+            );
+        }
+    }
 }
 
 /// Base for [`audible_elapsed`] given where the decoder is in the current song
@@ -959,6 +1107,42 @@ impl PlaybackEngine {
 
         // DSD: native DoP playback is opt-in (RMPD_DOP=1); default is PCM.
         if decoder.is_dsd() {
+            #[cfg(all(feature = "pipewire", target_os = "linux"))]
+            match native_dsd_output(&outputs) {
+                Some(output_config) => {
+                    if let Some(output) = Self::try_start_native_dsd(
+                        &decoder,
+                        output_config,
+                        buffer_time_ms,
+                        &control,
+                        &output_slot,
+                        gain_scale,
+                    ) {
+                        return Self::run_dsd_pipewire(
+                            decoder,
+                            output,
+                            atomic_state,
+                            event_bus,
+                            stop_flag,
+                            command_rx,
+                            control,
+                            live_position_base_bits,
+                            live_sample_rate,
+                            play_time_ns,
+                            range,
+                        );
+                    }
+                }
+                None => {
+                    let enabled = outputs.iter().filter(|output| output.enabled).count();
+                    if enabled > 1 && outputs.iter().any(is_native_dsd_candidate) {
+                        warn!(
+                            "native DSD needs its pipewire output to be the only enabled output; using DSD-to-PCM for all {enabled} enabled outputs"
+                        );
+                    }
+                }
+            }
+
             // DoP (1-bit DSD over PCM) only produces sound on a DoP-capable DAC
             // reached over a bit-perfect path. There is no reliable way to detect
             // that support, and selecting DoP for an ordinary DAC yields silence,
@@ -2014,7 +2198,9 @@ impl PlaybackEngine {
     }
 
     /// Carry out a `PlaybackCommand::Seek` (see [`Self::seek_decoder`]) and
-    /// apply the outcome to the position bookkeeping.
+    /// apply the outcome to the position bookkeeping. Returns whether the
+    /// seek succeeded and the track-relative position now used as the base
+    /// (the clamped target on success, the restored basis on failure).
     #[allow(clippy::too_many_arguments)]
     fn perform_seek(
         decoder: &mut PlaybackDecoder,
@@ -2029,9 +2215,10 @@ impl PlaybackEngine {
         live_position_base_bits: &Arc<AtomicU64>,
         event_bus: &EventBus,
         reply: Option<tokio::sync::oneshot::Sender<Result<()>>>,
-    ) {
+    ) -> (bool, f64) {
         let (result, position) = Self::seek_decoder(decoder, range, position);
-        Self::apply_seek_result(
+        let ok = result.is_ok();
+        let base = Self::apply_seek_result(
             result,
             log_suffix,
             position,
@@ -2044,6 +2231,7 @@ impl PlaybackEngine {
             event_bus,
             reply,
         );
+        (ok, base)
     }
 
     /// Wait for the outputs to play everything handed to them
@@ -2172,7 +2360,7 @@ impl PlaybackEngine {
         live_position_base_bits: &Arc<AtomicU64>,
         event_bus: &EventBus,
         reply: Option<tokio::sync::oneshot::Sender<Result<()>>>,
-    ) {
+    ) -> f64 {
         *frames_written = 0;
         match &result {
             Ok(()) => {
@@ -2193,6 +2381,7 @@ impl PlaybackEngine {
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
+        *position_base_secs
     }
 
     fn create_output(
@@ -2235,6 +2424,241 @@ impl PlaybackEngine {
             album_peak: song.replay_gain_album_peak,
         };
         compute_gain_scale(&tags, mode, preamp, missing_preamp, normalization, random)
+    }
+
+    /// Start the native DSD PipeWire stream for `decoder`, warning about the
+    /// settings it bypasses. Returns `None` when the sink does not take DSD, so
+    /// playback falls back to DoP/DSD-to-PCM.
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    fn try_start_native_dsd(
+        decoder: &PlaybackDecoder,
+        output_config: &OutputConfig,
+        buffer_time_ms: u32,
+        control: &Arc<OutputControl>,
+        output_slot: &crate::output_slot::OutputSlot,
+        gain_scale: f32,
+    ) -> Option<PipeWireDsdOutput> {
+        let format = DsdSourceFormat::from_decoder(decoder);
+        let target = PipeWireTarget::for_dsd_output(output_config);
+        let node_name = node_name_for(&output_config.name);
+        let mut output = match PipeWireDsdOutput::new(
+            format,
+            buffer_time_ms,
+            control.clone(),
+            target,
+            node_name,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                warn!("native DSD PipeWire setup failed: {error}; falling back");
+                return None;
+            }
+        };
+        // Checked before the cached PCM output is released: DSD-to-PCM tracks
+        // on a sink without DSD support keep reusing the open device.
+        if output.recently_rejected() {
+            debug!("sink rejected native DSD recently; not retrying yet");
+            return None;
+        }
+        output_slot.clear();
+        if let Err(error) = output.start() {
+            warn!("native DSD PipeWire output unavailable: {error}; falling back");
+            return None;
+        }
+        info!(
+            "native DSD PipeWire stream active: {} Hz, {} channels",
+            decoder.sample_rate(),
+            decoder.channels()
+        );
+        // DSD is passed through bit-exact: the caller skips the PCM output
+        // and filter-chain build entirely.
+        if !crate::filter::chain_fingerprint(output_config).is_empty() {
+            warn!(
+                "native DSD bypasses the configured filters on output \"{}\"",
+                output_config.name
+            );
+        }
+        let volume_gain = control.gain();
+        if native_dsd_gain_bypassed(volume_gain, gain_scale) {
+            warn!(
+                "native DSD bypasses volume and ReplayGain (volume gain {:.2}, ReplayGain scale {:.2}); set volume to 100% and disable ReplayGain for bit-exact output",
+                volume_gain, gain_scale
+            );
+        }
+        Some(output)
+    }
+
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_dsd_pipewire(
+        mut decoder: PlaybackDecoder,
+        mut output: PipeWireDsdOutput,
+        atomic_state: Arc<AtomicU8>,
+        event_bus: EventBus,
+        stop_flag: Arc<AtomicBool>,
+        command_rx: &mpsc::Receiver<PlaybackCommand>,
+        control: Arc<OutputControl>,
+        live_position_base_bits: Arc<AtomicU64>,
+        live_sample_rate: Arc<AtomicU32>,
+        play_time_ns: Arc<AtomicU64>,
+        range: Option<(f64, f64)>,
+    ) -> std::result::Result<(), PlaybackFailure> {
+        // Native DSD bypasses the PCM path's range handling, so seek and trim
+        // the raw stream here to keep CUE tracks at their offsets.
+        Self::seek_to_range_start(&mut decoder, range);
+        let format = DsdSourceFormat::from_decoder(&decoder);
+        let trimmer =
+            DsdRangeTrimmer::at_position(decoder.landed_position(), range, 0.0, format.byte_rate());
+        let mut playback = DsdPlayback::new(decoder, format, range, trimmer);
+        let mut packet = Vec::new();
+        let mut paused = false;
+        let byte_rate = playback.accounting.byte_rate;
+        let channels = playback.format.channels;
+        live_sample_rate.store(byte_rate, Ordering::Release);
+        live_position_base_bits.store(0.0f64.to_bits(), Ordering::Release);
+
+        'dsd: while !stop_flag.load(Ordering::Acquire) {
+            if let Ok(cmd) = command_rx.try_recv() {
+                match cmd {
+                    PlaybackCommand::Seek {
+                        position,
+                        elapsed_before,
+                        reply,
+                    } => playback.seek(
+                        position,
+                        elapsed_before,
+                        "",
+                        &live_position_base_bits,
+                        &event_bus,
+                        reply,
+                    ),
+                    PlaybackCommand::Wake => {}
+                }
+            }
+
+            let state = PlayerState::from_atomic(atomic_state.load(Ordering::Acquire));
+            if state == PlayerState::Pause {
+                if !paused {
+                    let _ = output.pause();
+                    paused = true;
+                }
+                match command_rx.recv() {
+                    Ok(PlaybackCommand::Seek {
+                        position,
+                        elapsed_before,
+                        reply,
+                    }) => playback.seek(
+                        position,
+                        elapsed_before,
+                        " (while paused)",
+                        &live_position_base_bits,
+                        &event_bus,
+                        reply,
+                    ),
+                    Ok(PlaybackCommand::Wake) | Err(_) => {}
+                }
+                continue 'dsd;
+            } else if paused {
+                let _ = output.resume();
+                paused = false;
+            }
+
+            let generation = control.generation();
+            let bytes_read = playback.decoder.read_dsd_raw(&mut packet)?;
+            if bytes_read == 0 {
+                match Self::drain_output(
+                    &control,
+                    playback.accounting.frames_written,
+                    playback.accounting.last_chunk_frames,
+                    byte_rate,
+                    byte_rate,
+                    &stop_flag,
+                    command_rx,
+                ) {
+                    Drained::Done => {
+                        event_bus.emit(Event::SongFinished);
+                        break;
+                    }
+                    Drained::Stopped => break,
+                    Drained::Seek {
+                        position,
+                        elapsed_before,
+                        reply,
+                    } => {
+                        playback.seek(
+                            position,
+                            elapsed_before,
+                            " (at end of song)",
+                            &live_position_base_bits,
+                            &event_bus,
+                            reply,
+                        );
+                        continue 'dsd;
+                    }
+                }
+            }
+
+            let reached_range_end =
+                playback
+                    .trimmer
+                    .trim_packet(&mut packet, channels, playback.format.layout);
+            if packet.is_empty() && !reached_range_end {
+                continue 'dsd;
+            }
+            let chunk = std::mem::take(&mut packet);
+            let bytes = chunk.len() as u64;
+            if bytes > 0 {
+                let outcome = output
+                    .write(chunk, generation)
+                    .map_err(PlaybackFailure::Output)?;
+                packet = outcome.recycle;
+                if playback
+                    .accounting
+                    .account_packet(outcome.queued, bytes, &play_time_ns)
+                {
+                    let elapsed = playback.accounting.elapsed(control.played_frames());
+                    event_bus.emit(Event::PositionChanged(std::time::Duration::from_secs_f64(
+                        elapsed,
+                    )));
+                    event_bus.emit(Event::BitrateChanged(playback.decoder.current_bitrate()));
+                }
+            }
+            if reached_range_end {
+                debug!("reached native DSD range end");
+                match Self::drain_output(
+                    &control,
+                    playback.accounting.frames_written,
+                    playback.accounting.last_chunk_frames,
+                    byte_rate,
+                    byte_rate,
+                    &stop_flag,
+                    command_rx,
+                ) {
+                    Drained::Done => {
+                        event_bus.emit(Event::SongFinished);
+                        break;
+                    }
+                    Drained::Stopped => break,
+                    Drained::Seek {
+                        position,
+                        elapsed_before,
+                        reply,
+                    } => {
+                        playback.seek(
+                            position,
+                            elapsed_before,
+                            " (at end of range)",
+                            &live_position_base_bits,
+                            &event_bus,
+                            reply,
+                        );
+                        continue 'dsd;
+                    }
+                }
+            }
+        }
+        output.stop().map_err(PlaybackFailure::Output)?;
+        Ok(())
     }
 
     /// Build the DoP encoder and start the DoP output for `decoder`. Building and
@@ -2829,6 +3253,133 @@ mod tests {
         }
         assert_eq!(PlaybackEngine::range_limit(Some((2.0, 2.0)), 8000, 2), None);
         assert_eq!(PlaybackEngine::range_limit(None, 8000, 2), None);
+    }
+
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    fn native_dsd_test_output(name: &str, enabled: bool) -> OutputConfig {
+        let mut settings = toml::Table::new();
+        settings.insert("dsd".to_owned(), toml::Value::String("yes".to_owned()));
+        OutputConfig {
+            name: name.to_owned(),
+            output_type: "pipewire".to_owned(),
+            enabled,
+            settings,
+        }
+    }
+
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    #[test]
+    fn native_dsd_requires_the_pipewire_output_to_be_the_only_enabled_one() {
+        let dsd = native_dsd_test_output("DSD", true);
+        let pcm = OutputConfig::cpal_default();
+        assert!(native_dsd_output(std::slice::from_ref(&dsd)).is_some());
+        assert!(
+            native_dsd_output(&[dsd.clone(), pcm.clone()]).is_none(),
+            "other enabled outputs must stay fed through DSD-to-PCM"
+        );
+        let disabled = native_dsd_test_output("DSD", false);
+        assert!(native_dsd_output(std::slice::from_ref(&disabled)).is_none());
+        assert!(native_dsd_output(&[pcm, disabled.clone()]).is_none());
+        assert!(
+            native_dsd_output(&[dsd.clone(), disabled.clone()]).is_some(),
+            "disabled outputs do not block native DSD"
+        );
+        assert!(native_dsd_output(&[dsd.clone(), dsd]).is_none());
+    }
+
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    #[test]
+    fn native_dsd_output_matches_pipewire_type_case_insensitively_and_boolean_dsd() {
+        let mut output = OutputConfig {
+            name: "DSD".to_owned(),
+            output_type: "PipeWire".to_owned(),
+            enabled: true,
+            settings: toml::Table::new(),
+        };
+        output
+            .settings
+            .insert("dsd".to_owned(), toml::Value::Boolean(true));
+        assert!(native_dsd_output(std::slice::from_ref(&output)).is_some());
+
+        output
+            .settings
+            .insert("dsd".to_owned(), toml::Value::Boolean(false));
+        assert!(native_dsd_output(std::slice::from_ref(&output)).is_none());
+
+        let mut cpal = OutputConfig::cpal_default();
+        cpal.settings
+            .insert("dsd".to_owned(), toml::Value::String("yes".to_owned()));
+        assert!(native_dsd_output(std::slice::from_ref(&cpal)).is_none());
+    }
+
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    #[test]
+    fn native_dsd_accounting_ignores_stale_packets_and_throttles_on_queued_bytes() {
+        let play_time = AtomicU64::new(0);
+        let format = DsdSourceFormat {
+            rate: 5_644_800,
+            channels: 2,
+            layout: symphonia::core::codecs::audio::ChannelDataLayout::Planar,
+            bit_order: symphonia::core::codecs::audio::BitOrder::LsbFirst,
+        };
+        let mut accounting = DsdAccounting::new(format);
+        accounting.last_chunk_frames = 4;
+        accounting.frames_written = 10;
+        accounting.total_bytes = 100;
+        // DSD64 stereo: 705_600 bytes per second per channel, 1_411_200 total.
+        let byte_rate = accounting.bytes_per_second;
+        assert_eq!(byte_rate, 1_411_200);
+        assert!(!accounting.account_packet(false, 64, &play_time));
+        assert_eq!(
+            (
+                accounting.last_chunk_frames,
+                accounting.frames_written,
+                accounting.total_bytes
+            ),
+            (4, 10, 100)
+        );
+        assert_eq!(play_time.load(Ordering::Relaxed), 0);
+
+        // Two queued half-second packets cross the one-second throttle once.
+        let half = byte_rate / 2;
+        assert!(!accounting.account_packet(true, half, &play_time));
+        assert_eq!(accounting.last_chunk_frames, half / 2);
+        assert_eq!(accounting.frames_written, 10 + half / 2);
+        assert_eq!(accounting.total_bytes, 100 + half);
+        assert_eq!(
+            play_time.load(Ordering::Relaxed),
+            half.saturating_mul(1_000_000_000) / byte_rate
+        );
+        assert!(accounting.account_packet(true, half, &play_time));
+        assert_eq!(accounting.total_bytes, 100 + byte_rate);
+        assert_eq!(accounting.frames_written, 10 + half);
+
+        // A dropped chunk between queued ones keeps the previous chunk size
+        // and does not advance any counter.
+        let snapshot = (
+            accounting.last_chunk_frames,
+            accounting.frames_written,
+            accounting.total_bytes,
+            play_time.load(Ordering::Relaxed),
+        );
+        assert!(!accounting.account_packet(false, 64, &play_time));
+        assert_eq!(
+            (
+                accounting.last_chunk_frames,
+                accounting.frames_written,
+                accounting.total_bytes,
+                play_time.load(Ordering::Relaxed)
+            ),
+            snapshot
+        );
+    }
+
+    #[cfg(all(feature = "pipewire", target_os = "linux"))]
+    #[test]
+    fn native_dsd_gain_bypass_detects_volume_and_replaygain() {
+        assert!(!native_dsd_gain_bypassed(1.0, 1.0));
+        assert!(native_dsd_gain_bypassed(0.5, 1.0));
+        assert!(native_dsd_gain_bypassed(1.0, 0.5));
     }
 
     /// Elapsed time of a range (CUE) song is relative to the track, for both

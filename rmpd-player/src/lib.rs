@@ -7,6 +7,8 @@ mod bounded_send;
 pub mod cpal_utils;
 pub mod decoder;
 pub mod dop_output;
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+mod dsd_stream;
 pub mod dsp;
 pub mod encoder;
 pub mod engine;
@@ -22,9 +24,13 @@ pub mod output_registry;
 pub mod output_slot;
 pub mod pipe_output;
 #[cfg(all(feature = "pipewire", target_os = "linux"))]
+mod pipewire_dsd;
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
 pub mod pipewire_mixer;
 #[cfg(all(feature = "pipewire", target_os = "linux"))]
 pub mod pipewire_output;
+#[cfg(all(feature = "pipewire", target_os = "linux"))]
+mod pipewire_target;
 pub mod recorder_output;
 mod remote_open;
 pub mod shout_output;
