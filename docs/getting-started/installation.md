@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-Rust 1.85+ (edition 2024).
+Rust 1.85+ (edition 2024) and a C compiler (SQLite is compiled from source).
 
 **System dependencies:**
 

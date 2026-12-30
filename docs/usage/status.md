@@ -8,6 +8,14 @@
 - **Audio**: gapless playback, crossfade and MixRamp transitions, ReplayGain, internet radio input with Shoutcast/Icecast (ICY) "now playing" metadata — see [Format Support](#format-support) for codec coverage and [Integrations](#integrations) for multi-room, MPRIS, and OpenSubsonic
 - **Network storage**: `mount`/`unmount` shell out to the system `mount(8)` for NFS and SMB/CIFS shares (Linux and macOS), exposed under the music directory like MPD's storage plugins — no in-process NFS/SMB client
 
+## Differences from MPD
+
+rmpd is a separate implementation, not a fork. It adds no commands of its own to the protocol. Anything that behaves differently from MPD and isn't listed here is a bug: please [report it](https://github.com/M0Rf30/rmpd/issues).
+
+- Configuration is TOML. `mpd.conf` is not read, but its keys get a hint pointing to the rmpd equivalent ([diagnostics](../configuration/overview.md#diagnostics)).
+- Partitions group outputs; they all share one queue and player.
+- A FLAC file with an embedded cue sheet appears as a folder of tracks. Set `embedded_cue_as_directory = false` under `[playlist]` for MPD's behaviour.
+
 ## In Progress
 
 - Ogg Vorbis stream encoder for `httpd`/`shout`/`recorder`: no production-ready

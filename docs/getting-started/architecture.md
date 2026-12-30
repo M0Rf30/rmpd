@@ -13,3 +13,7 @@ rmpd/
 ├── rmpd-source/     # Music-source registry + backends (filesystem, OpenSubsonic, Jellyfin, podcast, radio)
 └── rmpd-stream/     # HTTP(S) streaming input source for internet radio (ICY metadata)
 ```
+
+## C dependencies
+
+Decoding, encoding, resampling and tag reading are pure Rust. On Linux, C is still used for ALSA, SQLite (compiled in), TLS cryptography (AWS-LC) and, with the `pipewire` feature, libpipewire.

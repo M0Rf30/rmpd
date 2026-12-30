@@ -26,11 +26,11 @@
   <a href="CI.md">Contributing</a>
 </p>
 
-**rmpd** is a Music Player Daemon (MPD) protocol server written in Rust, with a compile-time plugin architecture. Audio decoding, including APE and WavPack, uses pure-Rust decoders with no C audio libraries.
+**rmpd** plays your music and speaks the [MPD](https://www.musicpd.org/) protocol, so the client you already use should just work. On top of that it adds a few comforts, some borrowed from [Mopidy](https://mopidy.com/), such as remote libraries and an HTTP API, without changing the protocol. It's Rust wherever practical: no FFmpeg or C codec libraries to install.
 
 ## Features
 
-- 🎵 **MPD protocol** — works with any MPD client ([status](docs/usage/status.md))
+- 🎵 **MPD protocol** — works with any MPD client ([status and differences from MPD](docs/usage/status.md))
 - 🔌 **Extensible** — compile-time registries for outputs, decoders, music sources ([plugin architecture](docs/PLUGIN_ARCHITECTURE.md))
 - 🎧 **Audio** — DSD (DoP + PCM fallback), ReplayGain, gapless playback, crossfade ([formats](docs/usage/formats.md), [volume & filters](docs/configuration/audio.md))
 - 🎼 **Formats** — FLAC, MP3, Vorbis, Opus, WAV, AAC, ALAC, APE, WavPack, DSD and more ([format support](docs/usage/formats.md))
@@ -43,7 +43,7 @@
 
 ## Quickstart
 
-Needs Rust 1.85+ (edition 2024) and, on Debian/Ubuntu, `libasound2-dev pkg-config` (macOS: `pkg-config`).
+Needs Rust 1.85+ (edition 2024), a C compiler and, on Debian/Ubuntu, `libasound2-dev pkg-config` (macOS: `pkg-config`).
 
 ```bash
 cargo build --release
