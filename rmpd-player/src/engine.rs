@@ -3138,23 +3138,38 @@ mod tests {
         assert!(output, "an output failure must be flagged as such");
     }
 
-    /// Logs the calls that reach it.
-    struct LoggingOutput {
+    /// Logs the calls that reach it and, like a resampling output, plays the
+    /// last [`HELD_FRAMES`] of a song only once told that it ended.
+    struct HoldingOutput {
         log: Arc<Mutex<Vec<&'static str>>>,
+        control: Arc<OutputControl>,
+        channels: usize,
+        held: u64,
         state: crate::audio_output::PauseState,
     }
 
-    impl AudioOutput for LoggingOutput {
+    const HELD_FRAMES: u64 = 64;
+
+    impl AudioOutput for HoldingOutput {
         fn start(&mut self) -> Result<()> {
             Ok(())
         }
-        fn write(&mut self, _samples: &[f32], _generation: u64) -> Result<()> {
+        fn write(&mut self, samples: &[f32], generation: u64) -> Result<()> {
             self.log.lock().push("write");
+            let frames = self.held + (samples.len() / self.channels) as u64;
+            self.held = frames.min(HELD_FRAMES);
+            self.control
+                .add_played_frames(generation, frames - self.held);
             Ok(())
         }
-        fn finish(&mut self, _generation: u64) -> Result<()> {
+        fn finish(&mut self, generation: u64) -> Result<()> {
             self.log.lock().push("finish");
+            self.control
+                .add_played_frames(generation, std::mem::take(&mut self.held));
             Ok(())
+        }
+        fn self_managed(&self) -> bool {
+            true
         }
         fn stop(&mut self) -> Result<()> {
             Ok(())
@@ -3191,8 +3206,11 @@ mod tests {
                     },
                     || {
                         Ok(Arc::new(crate::multi_output::MultiOutput::spawn(
-                            vec![Box::new(LoggingOutput {
+                            vec![Box::new(HoldingOutput {
                                 log: log.clone(),
+                                control: engine.control.clone(),
+                                channels: usize::from(format.channels),
+                                held: 0,
                                 state: crate::audio_output::PauseState::new(),
                             })],
                             4,
