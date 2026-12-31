@@ -5,9 +5,11 @@ use crate::logfile::ReopenableFile;
 use crate::systemd::{self, Activated};
 use rmpd_core::config::Config;
 use rmpd_core::error::Result;
+use rmpd_core::event::Event;
 use rmpd_core::state::PlayerState;
 use rmpd_protocol::{AppState, MpdServer, StateFile};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::signal;
 use tracing::{error, info, warn};
 
@@ -387,6 +389,7 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
     let mut integration_cfgs = config.integration.clone();
     integration_cfgs.extend(rmpd_integrations::synthesize_builtin(
         &config.network,
+        &config.audio,
         &config.integration,
     ));
     warn_unprotected_http_api(&config.network, &integration_cfgs);
@@ -1083,9 +1086,15 @@ async fn resume_playback(
     }
 
     if target_state == PlayerState::Pause {
-        state.engine.write().await.pause().await?;
+        // Not `pause()`, which toggles: a client may have paused already.
+        state.engine.write().await.set_pause(true).await?;
     }
 
+    // Clients and integrations connected meanwhile saw a stopped player. No
+    // `SongChanged`: the play was recorded in the history before the restart.
+    // The actual state: a client may have stopped or paused during the seek.
+    let current = PlayerState::from_atomic(state.atomic_state.load(Ordering::Acquire));
+    state.event_bus.emit(Event::PlayerStateChanged(current));
     Ok(())
 }
 
@@ -1214,6 +1223,7 @@ mod tests {
             range: None,
         };
 
+        let mut events = state.event_bus.subscribe();
         let result = resume_playback(&state, playback_song, PlayerState::Pause, Some(5.0)).await;
         std::fs::remove_dir_all(&dir).ok();
 
@@ -1221,6 +1231,9 @@ mod tests {
             result.is_ok(),
             "a failed seek must not abort the restore: {result:?}"
         );
+        let announced = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::PlayerStateChanged(_)));
+        assert!(announced, "clients must learn the state after a restore");
     }
 }
 

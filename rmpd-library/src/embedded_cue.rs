@@ -35,7 +35,7 @@ use crate::cue::{CueTrack, parse_cue};
 use crate::metadata::{CueSources, MetadataExtractor};
 use camino::Utf8PathBuf;
 use std::time::Duration;
-use symphonia::core::meta::{ChapterGroup, ChapterGroupItem};
+use symphonia::core::meta::{ChapterGroup, ChapterGroupItem, StandardTag};
 
 /// A CD-DA cuesheet's lead-out track (conventionally numbered 170) has no
 /// analogue in `parse_cue`'s track list and no `INDEX` points of its own.
@@ -112,8 +112,8 @@ pub fn embedded_cue_tracks_from_sources(
 ///
 /// A CD-DA cuesheet's chapter tree nests per-index chapters inside a group
 /// per track when the track has `INDEX` points (mirroring a CD's INDEX00
-/// pregap + INDEX01 start); the track's audible start is its *last* index
-/// (INDEX01, when present), matching `parse_cue`'s `index01.or(index00)`.
+/// pregap + INDEX01 start); the track's audible start is INDEX01 when present,
+/// matching `parse_cue`. Later indices are points within the track.
 fn cuesheet_block_tracks(
     path: &Utf8PathBuf,
     total_secs: Option<f64>,
@@ -127,10 +127,22 @@ fn cuesheet_block_tracks(
     for item in &group.items {
         let start = match item {
             ChapterGroupItem::Chapter(c) => c.start_time.as_secs_f64(),
-            ChapterGroupItem::Group(g) => g.items.iter().rev().find_map(|gi| match gi {
-                ChapterGroupItem::Chapter(c) => Some(c.start_time.as_secs_f64()),
-                ChapterGroupItem::Group(_) => None,
-            })?,
+            ChapterGroupItem::Group(g) => {
+                let mut indices = g.items.iter().filter_map(|gi| match gi {
+                    ChapterGroupItem::Chapter(c) => Some(c),
+                    ChapterGroupItem::Group(_) => None,
+                });
+                let first = indices.clone().next()?;
+                indices
+                    .find(|c| {
+                        c.tags
+                            .iter()
+                            .any(|t| matches!(t.std, Some(StandardTag::CdTrackIndex(1))))
+                    })
+                    .unwrap_or(first)
+                    .start_time
+                    .as_secs_f64()
+            }
         };
         starts.push(start);
     }

@@ -50,6 +50,7 @@ pub const ALL_TAG_TYPES: &[&str] = &[
     "MUSICBRAINZ_RELEASETRACKID",
     "MUSICBRAINZ_WORKID",
     "MUSICBRAINZ_RELEASEGROUPID",
+    "ReleaseType",
 ];
 
 /// Resolve a client-supplied tag name (any case) to its canonical spelling

@@ -37,6 +37,7 @@ static VORBIS_TAG_MAP_HASH: LazyLock<HashMap<&'static str, &'static str>> = Lazy
     m.insert("disc", "disc");
     m.insert("discnumber", "disc");
     m.insert("discsubtitle", "discsubtitle");
+    m.insert("releasetype", "releasetype");
     m.insert("date", "date");
     m.insert("originaldate", "originaldate");
     m.insert("label", "label");

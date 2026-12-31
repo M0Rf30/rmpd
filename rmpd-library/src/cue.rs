@@ -7,7 +7,10 @@
 //! individual tracks. Each `FILE` references an audio file; each `TRACK` within
 //! it carries an `INDEX 01` start position (the audible track start). A track
 //! plays from its own `INDEX 01` up to the next track's `INDEX 01` in the same
-//! file (or to the end of the file for the last track).
+//! file (or to the end of the file for the last track). EAC writes sheets in
+//! which a track begins in one file (its pregap, `INDEX 00`) and continues in
+//! the next (`INDEX 01`): it plays from the latter, and the track before it ends
+//! at the pregap.
 //!
 //! This module turns a CUE sheet into a flat list of [`CueTrack`]s with
 //! resolved start/end times and tags, suitable for adding to the play queue as
@@ -19,7 +22,7 @@ const CUE_FRAMES_PER_SECOND: f64 = 75.0;
 /// A single virtual track extracted from a CUE sheet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CueTrack {
-    /// Audio file referenced by the enclosing `FILE` line (verbatim name).
+    /// Audio file named by the `FILE` line that applies to `start` (verbatim).
     pub file: String,
     /// 1-based track number from the `TRACK` line.
     pub number: u32,
@@ -87,8 +90,9 @@ struct PartialTrack {
     number: u32,
     title: Option<String>,
     performer: Option<String>,
-    index00: Option<f64>,
-    index01: Option<f64>,
+    /// Each index with the file it refers to.
+    index00: Option<(String, f64)>,
+    index01: Option<(String, f64)>,
 }
 
 /// Parse a CUE sheet's text into a list of virtual tracks.
@@ -147,9 +151,10 @@ pub fn parse_cue(content: &str) -> Vec<CueTrack> {
                 let index_num = it.next().and_then(|n| n.parse::<u32>().ok());
                 let time = it.next().and_then(parse_timecode);
                 if let (Some(idx), Some(t), Some(track)) = (index_num, time, partials.last_mut()) {
+                    let file = current_file.clone().unwrap_or_default();
                     match idx {
-                        0 => track.index00 = Some(t),
-                        1 => track.index01 = Some(t),
+                        0 => track.index00 = Some((file, t)),
+                        1 => track.index01 = Some((file, t)),
                         _ => {}
                     }
                 }
@@ -158,24 +163,26 @@ pub fn parse_cue(content: &str) -> Vec<CueTrack> {
         }
     }
 
-    // Resolve start times and compute end from the next track in the same file.
-    let starts: Vec<f64> = partials
-        .iter()
-        .map(|p| p.index01.or(p.index00).unwrap_or(0.0))
-        .collect();
-
     partials
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let start = starts[i];
-            // End = next track's start, but only if it lives in the same file.
-            let end = partials
-                .get(i + 1)
-                .filter(|next| next.file == p.file)
-                .map(|_| starts[i + 1]);
+            let (file, start) = p
+                .index01
+                .as_ref()
+                .or(p.index00.as_ref())
+                .map_or((&p.file, 0.0), |(file, start)| (file, *start));
+            // A position only ends this track if it lies in the same file.
+            let end = partials.get(i + 1).and_then(|next| {
+                [&next.index01, &next.index00]
+                    .into_iter()
+                    .flatten()
+                    .find(|(next_file, _)| next_file == file)
+                    .map(|(_, position)| *position)
+                    .filter(|&position| position > start)
+            });
             CueTrack {
-                file: p.file.clone(),
+                file: file.clone(),
                 number: p.number,
                 title: p.title.clone(),
                 performer: p.performer.clone(),
@@ -265,6 +272,35 @@ FILE "b.flac" WAVE
         assert_eq!(tracks[0].end, None);
         assert_eq!(tracks[1].file, "b.flac");
         assert_eq!(tracks[1].end, None);
+    }
+
+    #[test]
+    fn eac_track_continues_in_the_next_file() {
+        let cue = r#"
+FILE "01.wav" WAVE
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    INDEX 00 03:58:00
+FILE "02.wav" WAVE
+    INDEX 01 00:00:00
+  TRACK 03 AUDIO
+    INDEX 00 02:00:00
+FILE "03.wav" WAVE
+    INDEX 01 00:00:00
+"#;
+        let tracks: Vec<_> = parse_cue(cue)
+            .into_iter()
+            .map(|t| (t.file, t.start, t.end))
+            .collect();
+        assert_eq!(
+            tracks,
+            [
+                ("01.wav".to_owned(), 0.0, Some(238.0)),
+                ("02.wav".to_owned(), 0.0, Some(120.0)),
+                ("03.wav".to_owned(), 0.0, None),
+            ]
+        );
     }
 
     #[test]

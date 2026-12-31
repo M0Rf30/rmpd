@@ -223,6 +223,11 @@ pub struct AudioConfig {
     /// Default: false (auto-resume if was playing)
     #[serde(default)]
     pub restore_paused: bool,
+    /// Keep the computer from suspending automatically while playing, with a
+    /// systemd-logind idle inhibitor lock (Linux). Matches mpd.conf's
+    /// `inhibit_idle`.
+    #[serde(default)]
+    pub inhibit_idle: bool,
     /// Global filter chain: names of `[[filter]]` blocks applied, in order, to
     /// every output that has no `filters` setting of its own. Empty (the
     /// default) leaves the audio path untouched.
@@ -998,6 +1003,7 @@ const AUDIO_KEYS: &[&str] = &[
     "mixramp_db",
     "mixramp_delay",
     "restore_paused",
+    "inhibit_idle",
     "filters",
     "pause_on_device_loss",
 ];
@@ -1097,6 +1103,7 @@ fn mpd_migration_hint(key: &str) -> Option<String> {
         "auto_update" => Some(("database", "auto_update")),
         "auto_update_depth" => Some(("database", "auto_update_depth")),
         "replaygain" => Some(("audio", "replay_gain")),
+        "inhibit_idle" => Some(("audio", "inhibit_idle")),
         "volume_normalization" => Some(("audio", "volume_normalization")),
         "state_file_interval" => Some(("general", "state_file_interval")),
         "log_file" => Some(("general", "log_file")),
@@ -1906,6 +1913,7 @@ impl Default for AudioConfig {
             mixramp_db: default_mixramp_db(),
             mixramp_delay: 0.0,
             restore_paused: false,
+            inhibit_idle: false,
             filters: Vec::new(),
         }
     }
