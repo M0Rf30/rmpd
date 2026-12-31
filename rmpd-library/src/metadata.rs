@@ -25,6 +25,17 @@ use symphonia::core::meta::{
 };
 use symphonia::core::units::Duration as SymDuration;
 
+/// An ID3 comment with a description is data of some program, not a comment
+/// (e.g. iTunes' `iTunNORM`). MPD ignores those as well.
+fn is_described_comment(tag: &Tag) -> bool {
+    tag.raw.sub_fields.as_ref().is_some_and(|fields| {
+        fields.iter().any(|f| {
+            f.field == "SHORT_DESCRIPTION"
+                && matches!(&f.value, RawValue::String(s) if !s.is_empty())
+        })
+    })
+}
+
 fn is_bogus_dsf_comment(s: &str) -> bool {
     let trimmed = s.trim();
     trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == ' ')
@@ -423,6 +434,7 @@ fn simple_std_tag(std: &StandardTag) -> Option<(&'static str, &str)> {
         StandardTag::SortAlbum(v) => Some(("albumsort", v.as_str())),
         StandardTag::SortTrackTitle(v) => Some(("titlesort", v.as_str())),
         StandardTag::DiscSubtitle(v) => Some(("discsubtitle", v.as_str())),
+        StandardTag::MusicBrainzReleaseType(v) => Some(("releasetype", v.as_str())),
         StandardTag::SortAlbumArtist(v) => Some(("albumartistsort", v.as_str())),
         StandardTag::SortComposer(v) => Some(("composersort", v.as_str())),
         StandardTag::Conductor(v) => Some(("conductor", v.as_str())),
@@ -635,7 +647,10 @@ impl MetadataExtractor {
                     } else {
                         match std {
                             StandardTag::Comment(v) => {
-                                if !v.is_empty() && !is_bogus_dsf_comment(v) {
+                                if !v.is_empty()
+                                    && !is_bogus_dsf_comment(v)
+                                    && !is_described_comment(tag)
+                                {
                                     tags.push((intern_tag_key("comment"), v.to_string()));
                                 }
                             }

@@ -24,7 +24,7 @@ async fn greeting_format() {
         line.starts_with("OK MPD "),
         "greeting must start with 'OK MPD '"
     );
-    // Version should be numeric like "0.24.0"
+    // Version should be numeric like "0.25.0"
     let version = line.trim().strip_prefix("OK MPD ").unwrap();
     let parts: Vec<&str> = version.split('.').collect();
     assert_eq!(parts.len(), 3, "version must be major.minor.patch");

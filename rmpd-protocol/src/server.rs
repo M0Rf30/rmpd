@@ -184,7 +184,7 @@ pub async fn bind_unix_socket(path: &str) -> Result<tokio::net::UnixListener> {
 
 /// MPD protocol version we implement. This is the MPD protocol spec version,
 /// not the rmpd software version.
-const PROTOCOL_VERSION: &str = "0.24.0";
+const PROTOCOL_VERSION: &str = "0.25.0";
 
 /// Default maximum number of concurrent client connections when not
 /// overridden via `with_max_connections`.

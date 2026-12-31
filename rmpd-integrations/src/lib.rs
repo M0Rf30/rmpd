@@ -26,6 +26,8 @@ pub mod artwork;
 pub mod builtin;
 #[cfg(feature = "http-api")]
 pub mod http_api;
+#[cfg(all(feature = "mpris", not(target_os = "macos")))]
+mod inhibit_idle;
 #[cfg(feature = "lastfm")]
 pub mod lastfm;
 #[cfg(feature = "listenbrainz")]
@@ -46,6 +48,8 @@ pub use builtin::{mdns_config, synthesize_builtin};
 pub static INTEGRATION_PLUGINS: &[IntegrationPlugin] = &[
     #[cfg(all(feature = "mpris", not(target_os = "macos")))]
     mpris::PLUGIN,
+    #[cfg(all(feature = "mpris", not(target_os = "macos")))]
+    inhibit_idle::PLUGIN,
     #[cfg(feature = "mdns")]
     mdns::PLUGIN,
     #[cfg(feature = "listenbrainz")]

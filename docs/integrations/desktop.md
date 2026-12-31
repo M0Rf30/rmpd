@@ -12,6 +12,8 @@ playerctl -p rmpd metadata
 busctl --user introspect org.mpris.MediaPlayer2.rmpd /org/mpris/MediaPlayer2
 ```
 
+To keep the computer from suspending automatically while music plays, set `inhibit_idle = true` under `[audio]`. rmpd then holds a systemd-logind [idle inhibitor lock](https://systemd.io/INHIBITOR_LOCKS/) during playback, like MPD's option of the same name. It is off by default, works on Linux only, and is part of the `mpris` feature. `systemd-inhibit --list` shows the lock.
+
 rmpd also advertises itself over **mDNS/Zeroconf** for client auto-discovery.
 
 Both are implemented as built-in [integration plugins](../PLUGIN_ARCHITECTURE.md) (`mpris`, `mdns`; Cargo features of `rmpd-integrations`, on by default). The `[network]` switches `media_controls`, `zeroconf_enabled` and `zeroconf_name` keep working and implicitly enable them; you can also configure them explicitly with `[[integration]] type = "mpris"` / `type = "mdns"` (explicit blocks replace the implicit ones).

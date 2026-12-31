@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Config synthesis for the built-in integrations (MPRIS, mDNS).
+//! Config synthesis for the built-in integrations (MPRIS, idle inhibitor, mDNS).
 //!
 //! Legacy `[network]` switches (`media_controls`/`mpris`, `zeroconf_enabled`,
 //! `zeroconf_name`) keep working: at startup they are translated into
@@ -9,7 +9,7 @@
 //! integration of that type explicitly (so explicit blocks win and nothing is
 //! started twice).
 
-use rmpd_core::config::{IntegrationConfig, NetworkConfig};
+use rmpd_core::config::{AudioConfig, IntegrationConfig, NetworkConfig};
 
 fn has_type(existing: &[IntegrationConfig], ty: &str) -> bool {
     existing
@@ -26,19 +26,24 @@ fn block(name: &str, ty: &str, settings: toml::Table) -> IntegrationConfig {
     }
 }
 
-/// Integration blocks implied by the legacy network switches that can be
-/// started right away: currently MPRIS (Linux; `network.media_controls`).
+/// Integration blocks implied by config switches that can be started right
+/// away: MPRIS (`network.media_controls`) and the idle inhibitor
+/// (`audio.inhibit_idle`), both not on macOS.
 ///
 /// macOS Now Playing is intentionally not handled here: it must run on the
 /// process main thread (see `PLUGIN_ARCHITECTURE.md`).
 #[must_use]
 pub fn synthesize_builtin(
     network: &NetworkConfig,
+    audio: &AudioConfig,
     existing: &[IntegrationConfig],
 ) -> Vec<IntegrationConfig> {
     let mut out = Vec::new();
     if cfg!(not(target_os = "macos")) && network.media_controls && !has_type(existing, "mpris") {
         out.push(block("mpris", "mpris", toml::Table::new()));
+    }
+    if cfg!(not(target_os = "macos")) && audio.inhibit_idle && !has_type(existing, "inhibit_idle") {
+        out.push(block("inhibit_idle", "inhibit_idle", toml::Table::new()));
     }
     out
 }
@@ -93,11 +98,27 @@ mod tests {
             media_controls: false,
             ..NetworkConfig::default()
         };
-        assert!(synthesize_builtin(&net, &[]).is_empty());
+        let audio = AudioConfig::default();
+        assert!(synthesize_builtin(&net, &audio, &[]).is_empty());
         net.media_controls = true;
-        let out = synthesize_builtin(&net, &[]);
+        let out = synthesize_builtin(&net, &audio, &[]);
         assert_eq!(out.len(), usize::from(cfg!(not(target_os = "macos"))));
         let explicit = [block("x", "mpris", toml::Table::new())];
-        assert!(synthesize_builtin(&net, &explicit).is_empty());
+        assert!(synthesize_builtin(&net, &audio, &explicit).is_empty());
+    }
+
+    #[cfg(all(feature = "mpris", not(target_os = "macos")))]
+    #[test]
+    fn inhibit_idle_is_opt_in() {
+        let net = NetworkConfig {
+            media_controls: false,
+            ..NetworkConfig::default()
+        };
+        let mut audio = AudioConfig::default();
+        assert!(synthesize_builtin(&net, &audio, &[]).is_empty());
+        audio.inhibit_idle = true;
+        let out = synthesize_builtin(&net, &audio, &[]);
+        assert_eq!(out.len(), 1);
+        assert!(crate::create_integration(&out[0]).is_ok());
     }
 }

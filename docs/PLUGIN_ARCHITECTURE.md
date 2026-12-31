@@ -173,7 +173,8 @@ then). An explicit `[[integration]]` block of the same type suppresses the
 synthesized one. MPRIS needs more than the basic controls, so `PlayerHandle`
 has additive, default-bodied extras: `current_song_id`, `queue_len`, `options`
 (`PlayerOptions`), `set_repeat/random/single`, `seek_relative`, `position`
-(live), `music_dir`, `request_shutdown`.
+(live), `music_dir`, `request_shutdown`. `audio.inhibit_idle` likewise becomes an
+`inhibit_idle` block (same feature as `mpris`).
 
 ### HTTP / WebSocket API (`http`, feature `http-api`)
 

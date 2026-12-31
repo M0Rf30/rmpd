@@ -640,32 +640,31 @@ fn command_parser(input: &mut &str) -> PResult<Command> {
         "seek" => {
             let position = parse_u32_or_quoted.parse_next(input)?;
             let _ = space0.parse_next(input)?;
-            let time = parse_f64_or_quoted.parse_next(input)?;
+            let time = parse_quoted_or_unquoted.parse_next(input)?;
+            let time = parse_song_time(&time).map_err(arg_error)?;
             Ok(Command::Seek { position, time })
         }
         "seekid" => {
             let id = parse_u32_or_quoted.parse_next(input)?;
             let _ = space0.parse_next(input)?;
-            let time = parse_f64_or_quoted.parse_next(input)?;
+            let time = parse_quoted_or_unquoted.parse_next(input)?;
+            let time = parse_song_time(&time).map_err(arg_error)?;
             Ok(Command::SeekId { id, time })
         }
         "seekcur" => {
             let time_str = parse_quoted_or_unquoted.parse_next(input)?;
-            let (time, relative) = if time_str.starts_with('+') || time_str.starts_with('-') {
-                (
-                    time_str
-                        .parse()
-                        .map_err(|_| ErrMode::Cut(ContextError::default()))?,
-                    true,
-                )
+            let relative = time_str.starts_with(['+', '-']);
+            let time = if relative {
+                parse_float(&time_str).and_then(|time| {
+                    if time.abs() > f64::from(i32::MAX / 1000) {
+                        return Err(format!("Number out of range: {time_str}"));
+                    }
+                    Ok(time)
+                })
             } else {
-                (
-                    time_str
-                        .parse()
-                        .map_err(|_| ErrMode::Cut(ContextError::default()))?,
-                    false,
-                )
-            };
+                parse_song_time(&time_str)
+            }
+            .map_err(arg_error)?;
             Ok(Command::SeekCur { time, relative })
         }
         "add" => {
@@ -1581,7 +1580,13 @@ fn command_parser(input: &mut &str) -> PResult<Command> {
             Ok(Command::MixRampDb { decibels })
         }
         "mixrampdelay" => {
-            let seconds = parse_f64_or_quoted.parse_next(input)? as f32;
+            let token = parse_quoted_or_unquoted.parse_next(input)?;
+            // "nan" is documented to disable MixRamp.
+            let seconds = if token.eq_ignore_ascii_case("nan") {
+                -1.0
+            } else {
+                parse_float(&token).map_err(arg_error)? as f32
+            };
             Ok(Command::MixRampDelay { seconds })
         }
         _ => Ok(Command::Unknown(cmd.to_string())),
@@ -1683,14 +1688,14 @@ fn parse_song_range(s: &str) -> Option<Option<(f64, f64)>> {
     let start: f64 = if start_str.is_empty() {
         0.0
     } else {
-        start_str.parse().ok()?
+        parse_song_time(start_str).ok()?
     };
     let end: f64 = if end_str.is_empty() {
         0.0
     } else {
-        end_str.parse().ok()?
+        parse_song_time(end_str).ok()?
     };
-    if start < 0.0 || end < 0.0 || !(end == 0.0 || end > start) {
+    if !(end == 0.0 || end > start) {
         return None;
     }
     if start == 0.0 && end == 0.0 {
@@ -2130,8 +2135,31 @@ fn parse_f64_or_quoted(input: &mut &str) -> PResult<f64> {
     if s.is_empty() {
         return Err(ErrMode::Backtrack(ContextError::default()));
     }
-    s.parse()
-        .map_err(|_| arg_error(format!("Float expected: {s}")))
+    parse_float(&s).map_err(arg_error)
+}
+
+/// MPD's `ParseCommandArgFloat`: "inf" and "nan" are not numbers, and the value
+/// must fit into an `f32`.
+fn parse_float(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(value) if (value as f32).is_finite() => Ok(value),
+        Ok(_) if s.contains(|c: char| c.is_ascii_digit()) => {
+            Err(format!("Number out of range: {s}"))
+        }
+        _ => Err(format!("Float expected: {s}")),
+    }
+}
+
+/// MPD's `ParseCommandArgSongTime`: seconds, stored as 32 bit milliseconds.
+fn parse_song_time(s: &str) -> Result<f64, String> {
+    let value = parse_float(s)?;
+    if value < 0.0 {
+        return Err(format!("Negative value not allowed: {s}"));
+    }
+    if value > f64::from(u32::MAX / 1000) {
+        return Err(format!("Number too large: {s}"));
+    }
+    Ok(value)
 }
 
 fn parse_bool_or_quoted(input: &mut &str) -> PResult<bool> {

@@ -209,6 +209,9 @@ volume_normalization = false
 crossfade = 0
 mixramp_db = 0.0
 mixramp_delay = 0.0
+# Keep the computer from suspending automatically while music plays, with a
+# systemd-logind idle inhibitor lock (Linux; needs the default `mpris` feature).
+inhibit_idle = false
 # Global DSP filter chain: names of [[filter]] blocks applied, in order, to every
 # output that has no `filters` of its own. Default: none (audio untouched).
 # filters = ["eq", "agc"]
