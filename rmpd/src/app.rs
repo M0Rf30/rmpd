@@ -149,6 +149,9 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
         config.database.hide_playlist_targets,
     );
     state.set_database_mode(config.database.mode);
+    if config.database.mode == rmpd_core::config::DatabaseMode::Proxy {
+        state.database_proxy = config.database.proxy.clone().map(Arc::new);
+    }
     if state.live_library.is_some() {
         info!("serving {music_dir} live from the filesystem (database mode \"filesystem\")");
         // Rows from an earlier scan would answer find/search with files that
@@ -248,14 +251,7 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
                 .history
                 .restore(std::mem::take(&mut saved_state.history));
             info!("restoring state from file");
-            restore_state(
-                &state,
-                saved_state,
-                &db_path,
-                &music_dir,
-                config.audio.restore_paused,
-            )
-            .await;
+            restore_state(&state, saved_state, &db_path, config.audio.restore_paused).await;
         }
         Ok(Ok(None)) => {}
         Ok(Err(e)) => {
@@ -349,7 +345,13 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
     let music_dir_exists = std::path::Path::new(&music_dir).is_dir();
 
     // Trigger an initial library scan on startup when auto-update is enabled.
-    if config.database.auto_update && state.live_library.is_none() {
+    if let Some(proxy) = state.database_proxy.as_deref() {
+        info!(
+            "mirroring the database of {}:{} (database mode \"proxy\")",
+            proxy.host, proxy.port
+        );
+        rmpd_protocol::proxy::spawn(state.clone(), proxy.clone(), shutdown_tx.subscribe());
+    } else if config.database.auto_update && state.live_library.is_none() {
         if music_dir_exists {
             info!("auto-update enabled: scanning music directory");
             state.spawn_library_update(false).await;
@@ -407,7 +409,11 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
     // changes. Its setup visits every music directory, so it runs beside the
     // server: neither startup nor shutdown waits for it. The task owns the
     // watcher (dropping it stops watching) until shutdown.
-    if config.database.filesystem_watch && music_dir_exists && state.live_library.is_none() {
+    if config.database.filesystem_watch
+        && music_dir_exists
+        && state.live_library.is_none()
+        && state.database_proxy.is_none()
+    {
         let watch_state = state.clone();
         let auto_update_depth = config.database.auto_update_depth;
         let symlink_policy = (
@@ -856,7 +862,6 @@ async fn restore_state(
     state: &AppState,
     saved_state: rmpd_protocol::statefile::SavedState,
     db_path: &str,
-    music_dir: &str,
     restore_paused: bool,
 ) {
     // Restore playback options. A state file without `sw_volume` /
@@ -976,26 +981,17 @@ async fn restore_state(
                 // the player stays stopped.
                 let state_clone = state.clone();
                 let elapsed = saved_state.elapsed_seconds;
-                let music_dir = music_dir.to_owned();
                 tokio::spawn(async move {
                     // Small delay to ensure server is listening
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-                    let playback_song =
-                        match rmpd_protocol::commands::utils::prepare_song_for_playback(
-                            &song,
-                            Some(&music_dir),
-                            range,
-                            &state_clone.sources,
-                        )
-                        .await
-                        {
-                            Ok(ps) => ps,
-                            Err(e) => {
-                                warn!("failed to resolve song during state restore: {}", e);
-                                return;
-                            }
-                        };
+                    let playback_song = match state_clone.prepare_song(&song, range).await {
+                        Ok(ps) => ps,
+                        Err(e) => {
+                            warn!("failed to resolve song during state restore: {}", e);
+                            return;
+                        }
+                    };
 
                     if let Err(e) =
                         resume_playback(&state_clone, playback_song, play_state, elapsed).await
@@ -1148,14 +1144,7 @@ mod tests {
             ],
             ..SavedState::default()
         };
-        restore_state(
-            &state,
-            saved,
-            db_path.to_str().unwrap(),
-            "/nonexistent",
-            false,
-        )
-        .await;
+        restore_state(&state, saved, db_path.to_str().unwrap(), false).await;
         std::fs::remove_dir_all(&dir).ok();
 
         let queue = state.queue.read().await;
@@ -1187,7 +1176,6 @@ mod tests {
             &state,
             saved,
             dir.join("db.sqlite").to_str().unwrap(),
-            "/nonexistent",
             false,
         )
         .await;

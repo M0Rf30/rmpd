@@ -18,7 +18,7 @@ use crate::state::AppState;
 
 use super::utils::{
     ACK_ERROR_ARG, ACK_ERROR_NO_EXIST, ACK_ERROR_PLAYER_SYNC, ACK_ERROR_SYS, ACK_ERROR_UNKNOWN,
-    prepare_song_for_playback, update_next_song,
+    update_next_song,
 };
 
 /// The player's state, read lock-free from the engine's atomic.
@@ -65,17 +65,14 @@ pub(crate) async fn engine_play_item(
         }
     };
 
-    let playback_song =
-        prepare_song_for_playback(&song, state.music_dir.as_deref(), range, &state.sources)
-            .await
-            .map_err(|e| {
-                ResponseBuilder::error(
-                    ACK_ERROR_NO_EXIST,
-                    0,
-                    command,
-                    &format!("Cannot resolve song: {e}"),
-                )
-            })?;
+    let playback_song = state.prepare_song(&song, range).await.map_err(|e| {
+        ResponseBuilder::error(
+            ACK_ERROR_NO_EXIST,
+            0,
+            command,
+            &format!("Cannot resolve song: {e}"),
+        )
+    })?;
 
     if let Err(e) = state.engine.write().await.play(playback_song).await {
         error!("{command} failed: {e}");

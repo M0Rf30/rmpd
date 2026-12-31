@@ -80,6 +80,8 @@ const OPTIONAL_STRING_KEYS: &[&[&str]] = &[
     &["network", "unix_socket"],
     &["network", "password"],
     &["audio", "device"],
+    &["database", "proxy", "host"],
+    &["database", "proxy", "password"],
     &["stream", "proxy", "url"],
     &["stream", "proxy", "username"],
     &["stream", "proxy", "password"],

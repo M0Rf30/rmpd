@@ -633,6 +633,27 @@ pub async fn handle_update_command(state: &AppState, path: Option<&str>, discard
     if state.db_path.is_none() {
         return ResponseBuilder::error(ACK_ERROR_SYS, 0, cmd, "database not configured");
     }
+    if let Some(proxy) = state.database_proxy.as_deref() {
+        // The server owns the files: it scans, and the mirror follows.
+        state.spawn_source_sync();
+        let path = path.filter(|p| *p != "/").unwrap_or("");
+        return match crate::proxy::forward_update(proxy, cmd, path).await {
+            Ok(job_id) => {
+                let mut resp = ResponseBuilder::new();
+                resp.field("updating_db", job_id);
+                resp.ok()
+            }
+            Err(crate::proxy::ProxyError::Ack { code, message, .. }) => {
+                ResponseBuilder::error(code, 0, cmd, &message)
+            }
+            Err(e) => ResponseBuilder::error(
+                ACK_ERROR_SYS,
+                0,
+                cmd,
+                &format!("database server unavailable: {e}"),
+            ),
+        };
+    }
     let Some(music_dir) = state.music_dir.as_deref() else {
         return ResponseBuilder::error(ACK_ERROR_SYS, 0, cmd, "music directory not configured");
     };

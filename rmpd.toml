@@ -371,6 +371,11 @@ enabled = true
 #                   once and tags are read when a song is queued. No scan and
 #                   no watcher run (auto_update and filesystem_watch are
 #                   ignored), and find/search/list return no local files.
+#   "proxy"      -- copy the database of another MPD or rmpd server and follow
+#                   its changes; needs [database.proxy] below. Nothing is
+#                   scanned here: `update` is passed on to that server. Files
+#                   are played from music_directory, so mount the same music
+#                   there (NFS, SMB, ...).
 # mode = "scan"
 auto_update = true
 filesystem_watch = true
@@ -382,6 +387,12 @@ filesystem_watch = true
 # stays directly addressable/playable by its exact path. Matches mpd.conf's
 # hide_playlist_targets.
 hide_playlist_targets = true
+
+# The server to copy from with mode = "proxy".
+# [database.proxy]
+# host = "homeserver.local"
+# port = 6600
+# password = "secret"        # needs "read", plus "control" for `update`
 
 [playlist]
 # Show a FLAC's embedded CUESHEET (text comment or binary block) as a

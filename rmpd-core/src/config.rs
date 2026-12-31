@@ -460,12 +460,41 @@ pub enum DatabaseMode {
     /// `search` and `list` see no local files. Music sources still use the
     /// database.
     Filesystem,
+    /// Mirror the database of another MPD server (`[database.proxy]`) instead
+    /// of scanning, like MPD's `proxy` database plugin. Files are played from
+    /// `music_directory`, which must hold the same tree as the server's.
+    Proxy,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+/// `[database.proxy]`: the server mirrored by [`DatabaseMode::Proxy`].
+#[derive(Clone, Deserialize, Serialize)]
+pub struct DatabaseProxyConfig {
+    /// Host name or IP address.
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for DatabaseProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseProxyConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DatabaseConfig {
     #[serde(default)]
     pub mode: DatabaseMode,
+    /// Required by `mode = "proxy"`, ignored otherwise.
+    #[serde(default)]
+    pub proxy: Option<DatabaseProxyConfig>,
     #[serde(default = "default_true")]
     pub auto_update: bool,
     #[serde(default = "default_true")]
@@ -489,6 +518,7 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             mode: DatabaseMode::Scan,
+            proxy: None,
             auto_update: true,
             filesystem_watch: true,
             auto_update_depth: None,
@@ -974,11 +1004,14 @@ const AUDIO_KEYS: &[&str] = &[
 
 const DATABASE_KEYS: &[&str] = &[
     "mode",
+    "proxy",
     "auto_update",
     "filesystem_watch",
     "auto_update_depth",
     "hide_playlist_targets",
 ];
+
+const DATABASE_PROXY_KEYS: &[&str] = &["host", "port", "password"];
 
 const PLAYLIST_KEYS: &[&str] = &["embedded_cue_as_directory"];
 
@@ -1426,7 +1459,17 @@ impl Config {
                 "general" => lint_section("general", value, GENERAL_KEYS, &mut diagnostics),
                 "network" => lint_section("network", value, NETWORK_KEYS, &mut diagnostics),
                 "audio" => lint_section("audio", value, AUDIO_KEYS, &mut diagnostics),
-                "database" => lint_section("database", value, DATABASE_KEYS, &mut diagnostics),
+                "database" => {
+                    lint_section("database", value, DATABASE_KEYS, &mut diagnostics);
+                    if let Some(proxy) = value.get("proxy") {
+                        lint_section(
+                            "database.proxy",
+                            proxy,
+                            DATABASE_PROXY_KEYS,
+                            &mut diagnostics,
+                        );
+                    }
+                }
                 "playlist" => lint_section("playlist", value, PLAYLIST_KEYS, &mut diagnostics),
                 "stream" => {
                     lint_section("stream", value, STREAM_KEYS, &mut diagnostics);
@@ -1612,6 +1655,19 @@ impl Config {
         if config.network.connection_timeout == 0 {
             return Err(RmpdError::Config(
                 "network.connection_timeout must be greater than 0 (0 would time out every connection instantly)".to_owned(),
+            ));
+        }
+
+        if config.database.mode == DatabaseMode::Proxy
+            && config
+                .database
+                .proxy
+                .as_ref()
+                .is_none_or(|p| p.host.trim().is_empty())
+        {
+            return Err(RmpdError::Config(
+                "database.mode = \"proxy\" needs the server to mirror: set `host` in [database.proxy]"
+                    .to_owned(),
             ));
         }
 
@@ -2672,6 +2728,18 @@ some_backend_specific_key = 1
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn database_proxy_needs_a_host_and_hides_its_password() {
+        let content = "[database]\nmode = \"proxy\"\n\n[database.proxy]\nhost = \"nas\"\npassword = \"s3cret\"\n";
+        assert!(Config::lint(content).is_empty());
+        let (cfg, _) = load_str(content).unwrap();
+        assert_eq!(cfg.database.mode, DatabaseMode::Proxy);
+        let proxy = cfg.database.proxy.as_ref().unwrap();
+        assert_eq!((proxy.host.as_str(), proxy.port), ("nas", 6600));
+        assert!(!format!("{:?}", cfg.database).contains("s3cret"));
+        assert!(load_str("[database]\nmode = \"proxy\"\n").is_err());
     }
 
     #[test]

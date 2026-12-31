@@ -118,7 +118,7 @@ fn is_known_tag(tag_lower: &str) -> bool {
 /// Parse an MPD-style timestamp: ISO 8601 (`YYYY-MM-DD[THH:MM[:SS]][Z|±HHMM]`
 /// or the month-only form `YYYY-MM`), falling back to a plain Unix timestamp.
 /// Mirrors `ParseTimeStamp()` in MPD's Filter.cxx.
-fn parse_timestamp(s: &str) -> Result<i64> {
+pub fn parse_timestamp(s: &str) -> Result<i64> {
     let err = || RmpdError::ParseError(format!("Failed to parse timestamp: {s}"));
     let ts = match parse_iso8601(s) {
         Some(ts) => ts,

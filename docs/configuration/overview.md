@@ -81,6 +81,36 @@ Additional `[general]`/`[network]` keys (see [rmpd.toml](../../rmpd.toml) for fu
 - `network.max_command_list_size` / `network.max_output_buffer_size` — per-client buffer caps in bytes (defaults 16 MiB / 8 MiB)
 - `network.zeroconf_name` — mDNS/Zeroconf service name, `%h` expands to the hostname (default `rmpd@%h`)
 
+## Using another server's database
+
+If a home server already runs MPD or rmpd, another machine can use its
+database instead of scanning the same music over the network. Each machine
+keeps its own queue and plays on its own outputs.
+
+```toml
+[general]
+music_directory = "/mnt/music"   # the server's music, mounted over NFS, SMB, ...
+
+[database]
+mode = "proxy"
+
+[database.proxy]
+host = "homeserver.local"
+# port = 6600
+# password = "secret"            # needs "read", plus "control" for `update`
+```
+
+This does the job of MPD's `proxy` database plugin with one difference: rmpd
+keeps a local copy, so browsing and searching still work while the server is
+away. The copy follows the server's changes, and `update`/`rescan` are passed
+on to it.
+
+- `music_directory` must hold the same tree as the server's. rmpd reads it as a
+  normal folder, so mount it first; `nfs://` and `smb://` URLs are not accepted.
+- Songs the server gets from its own Subsonic or Jellyfin sources are listed
+  but have no file to play. Its radio and podcasts are left out.
+- An rmpd server in `filesystem` mode has no database to share.
+
 ## Diagnostics
 
 Unrecognized keys are reported at startup instead of being silently

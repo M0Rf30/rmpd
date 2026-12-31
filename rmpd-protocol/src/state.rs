@@ -113,6 +113,9 @@ pub struct AppState {
     /// `music_directory` read live from disk (`[database] mode =
     /// "filesystem"`); `None` when local files are scanned into the database.
     pub live_library: Option<Arc<rmpd_library::LiveLibrary>>,
+    /// Server whose database is mirrored (`[database] mode = "proxy"`), see
+    /// [`crate::proxy`]. Local files are not scanned then.
+    pub database_proxy: Option<Arc<rmpd_core::config::DatabaseProxyConfig>>,
     /// Consecutive songs that failed to play since the user last started
     /// playback (MPD `playlist::error_count`). Once it reaches the queue
     /// length, skipping to the next song after a decoder error gives up and
@@ -223,6 +226,7 @@ impl AppState {
             embedded_cue_as_directory: true,
             hide_playlist_targets: true,
             live_library: None,
+            database_proxy: None,
             playback_error_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             stop_on_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             job_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -374,6 +378,53 @@ impl AppState {
             }
             _ => None,
         };
+    }
+
+    /// Resolve `song` for the player (see
+    /// [`prepare_song_for_playback`](crate::commands::utils::prepare_song_for_playback)).
+    ///
+    /// Songs mirrored from another server lack two things the MPD protocol
+    /// does not carry or rmpd does not store, both read from the files here:
+    /// ReplayGain, and the audio file behind a track of an external `.cue`.
+    pub async fn prepare_song(
+        &self,
+        song: &rmpd_core::song::Song,
+        range: Option<(f64, f64)>,
+    ) -> Result<rmpd_core::playback::PlaybackSong, rmpd_source::SourceError> {
+        let mut prepared = crate::commands::utils::prepare_song_for_playback(
+            song,
+            self.music_dir.as_deref(),
+            range,
+            &self.sources,
+        )
+        .await?;
+        if self.database_proxy.is_none() || rmpd_core::path::is_uri(prepared.resolved_path.as_str())
+        {
+            return Ok(prepared);
+        }
+        let mut path = prepared.resolved_path.clone();
+        let track = song.path.clone();
+        let music_dir = self.music_dir.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            if let Some(audio) = music_dir.and_then(|dir| crate::proxy::cue_audio(&track, &dir)) {
+                path = audio;
+            }
+            let tags = rmpd_library::MetadataExtractor::extract_from_file(&path);
+            (path, tags)
+        })
+        .await;
+        // An unreadable file is reported by the player, which opens it next.
+        if let Ok((path, tags)) = read {
+            prepared.resolved_path = path;
+            if let Ok(file) = tags {
+                let song = Arc::make_mut(&mut prepared.song);
+                song.replay_gain_track_gain = file.replay_gain_track_gain;
+                song.replay_gain_track_peak = file.replay_gain_track_peak;
+                song.replay_gain_album_gain = file.replay_gain_album_gain;
+                song.replay_gain_album_peak = file.replay_gain_album_peak;
+            }
+        }
+        Ok(prepared)
     }
 
     /// The live library, when it serves `uri`: filesystem mode, and `uri` is

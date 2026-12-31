@@ -13,6 +13,7 @@ pub mod media_controls_macos;
 pub mod now_playing_art;
 pub mod parser;
 pub mod player_handle;
+pub mod proxy;
 pub mod queue_playback;
 pub mod response;
 pub mod server;
