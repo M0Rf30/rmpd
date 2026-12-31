@@ -9,6 +9,7 @@ use rmpd_core::tag::tag_fallback_chain;
 use rmpd_core::time::system_time_to_unix_secs;
 use rusqlite::{Connection, OptionalExtension, Row, functions::FunctionFlags, params};
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -158,6 +159,36 @@ pub struct DbPool {
     path: String,
     idle: Mutex<Vec<Connection>>,
     max_idle: usize,
+}
+
+/// What [`Database::mirror_local_library`] changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorStats {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+}
+
+impl MirrorStats {
+    pub fn changed(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+/// Whether two rows for the same path carry the same metadata, as far as the
+/// MPD protocol transmits it (no ReplayGain, no bitrate; durations in ms).
+fn same_protocol_metadata(a: &Song, b: &Song) -> bool {
+    let close = |a: Option<Duration>, b: Option<Duration>| match (a, b) {
+        (Some(a), Some(b)) => a.abs_diff(b) < Duration::from_millis(1),
+        (a, b) => a == b,
+    };
+    a.last_modified == b.last_modified
+        && a.sample_rate == b.sample_rate
+        && a.channels == b.channels
+        && a.bits_per_sample == b.bits_per_sample
+        && a.range == b.range
+        && close(a.duration, b.duration)
+        && a.tags == b.tags
 }
 
 impl DbPool {
@@ -1291,6 +1322,130 @@ impl Database {
         }
         tx.commit()?;
         Ok(deleted)
+    }
+
+    /// Make the local library exactly `songs` (and `dirs`, as `(path, mtime)`,
+    /// parents first) in one transaction: the mirror of another server's
+    /// database (`[database] mode = "proxy"`). Rows that did not change are
+    /// left alone, so ids and cached artwork survive a resync; rows of music
+    /// sources are never touched.
+    ///
+    /// An empty catalog over a populated one is refused: that is a server
+    /// still scanning, or missing its disk, far more often than a deleted
+    /// library.
+    pub fn mirror_local_library(
+        &self,
+        songs: &[Song],
+        dirs: &[(String, i64)],
+    ) -> Result<MirrorStats> {
+        self.with_transaction(|db| {
+            let mut existing: Vec<Song> = db
+                .conn
+                .prepare(&format!(
+                    "SELECT {SONG_COLUMNS} FROM songs WHERE source IS NULL ORDER BY id"
+                ))?
+                .query_map([], song_from_row)?
+                .collect::<std::result::Result<_, _>>()?;
+            if songs.is_empty() && !existing.is_empty() {
+                return Err(RmpdError::Library(format!(
+                    "the server returned an empty database; keeping {} songs",
+                    existing.len()
+                )));
+            }
+            db.load_tags_for_songs(&mut existing)?;
+            let mut existing: HashMap<String, Song> = existing
+                .into_iter()
+                .map(|s| (s.path.as_str().to_owned(), s))
+                .collect();
+            let source_paths: HashSet<String> = db
+                .conn
+                .prepare("SELECT path FROM songs WHERE source IS NOT NULL")?
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+
+            let mut stats = MirrorStats::default();
+            for (path, mtime) in dirs {
+                db.get_or_create_directory_with_mtime(
+                    path.as_str().into(),
+                    (*mtime > 0).then_some(*mtime),
+                )?;
+            }
+            for song in songs {
+                if source_paths.contains(song.path.as_str()) {
+                    continue;
+                }
+                match existing.remove(song.path.as_str()) {
+                    Some(old) if same_protocol_metadata(&old, song) => continue,
+                    Some(_) => stats.updated += 1,
+                    None => stats.added += 1,
+                }
+                // No file has size 0: if this database is ever scanned
+                // locally again, the scan re-reads the file and fills in what
+                // the protocol lacks (ReplayGain, bitrate).
+                let id = db.add_song_with_size(song, Some(0))?;
+                if song.added_at > 0 {
+                    db.conn
+                        .prepare_cached("UPDATE songs SET added_at = ?1 WHERE id = ?2")?
+                        .execute(params![song.added_at, id as i64])?;
+                }
+            }
+            for path in existing.keys() {
+                stats.removed += db
+                    .conn
+                    .prepare_cached("DELETE FROM songs WHERE path = ?1 AND source IS NULL")?
+                    .execute(params![path])?;
+            }
+
+            let kept: HashSet<&str> = dirs.iter().map(|(path, _)| path.as_str()).collect();
+            // Deleting a leaf can leave its parent empty: repeat until stable.
+            loop {
+                let stale: Vec<String> = db
+                    .list_empty_directory_paths()?
+                    .into_iter()
+                    .filter(|path| !kept.contains(path.as_str()))
+                    .collect();
+                if stale.is_empty() {
+                    break;
+                }
+                for path in &stale {
+                    db.delete_directory_by_path(path)?;
+                }
+            }
+            if stats.changed() {
+                db.touch_db_update()?;
+            }
+            Ok(stats)
+        })
+    }
+
+    /// Delete the tracks of external cue sheets (`<sheet>.cue/trackNNNN`) that
+    /// [`Self::mirror_local_library`] copied from an MPD server. A local scan
+    /// never creates such rows, so it would never remove them either.
+    pub fn remove_mirrored_cue_sheets(&self) -> Result<usize> {
+        self.with_transaction(|db| {
+            let sheets: Vec<String> = db
+                .conn
+                .prepare(
+                    "SELECT DISTINCT d.path FROM directories d
+                       JOIN songs s ON s.directory_id = d.id
+                      WHERE s.source IS NULL AND s.range_start IS NOT NULL
+                        AND d.path LIKE '%.cue'",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for sheet in &sheets {
+                db.conn.execute(
+                    "DELETE FROM songs WHERE source IS NULL AND directory_id =
+                       (SELECT id FROM directories WHERE path = ?1)",
+                    params![sheet],
+                )?;
+                db.delete_directory_by_path(sheet)?;
+            }
+            if !sheets.is_empty() {
+                db.touch_db_update()?;
+            }
+            Ok(sheets.len())
+        })
     }
 
     /// Delete every local song row (embedded-cue virtual tracks included) and

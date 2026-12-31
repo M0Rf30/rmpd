@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Gianluca Boiano
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::commands::utils::{prepare_song_for_playback, update_next_song};
+use crate::commands::utils::update_next_song;
 use crate::helpers;
 use crate::state::AppState;
 use rmpd_core::event::Event;
@@ -502,14 +502,7 @@ impl QueuePlaybackManager {
             return Ok(());
         }
 
-        let playback_song = match prepare_song_for_playback(
-            &song,
-            state.music_dir.as_deref(),
-            range,
-            &state.sources,
-        )
-        .await
-        {
+        let playback_song = match state.prepare_song(&song, range).await {
             Ok(ps) => ps,
             Err(e) => {
                 error!("failed to resolve next song: {}", e);
@@ -667,9 +660,7 @@ impl QueuePlaybackManager {
         if already_fed == Some(item_id) {
             return already_fed;
         }
-        match prepare_song_for_playback(&song, state.music_dir.as_deref(), None, &state.sources)
-            .await
-        {
+        match state.prepare_song(&song, None).await {
             Ok(ps) => {
                 state.engine.read().await.set_next_song(Some(ps));
                 Some(item_id)

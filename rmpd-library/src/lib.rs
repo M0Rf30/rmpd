@@ -20,7 +20,7 @@ pub use artwork::{
     TRANSIENT_TTL_SECS, classify_remote_entry, find_external_cover, slice_artwork, unix_now,
 };
 pub use cue::{CueTrack, parse_cue};
-pub use database::{Database, DbPool, DirectoryListing, WalkEntry};
+pub use database::{Database, DbPool, DirectoryListing, MirrorStats, WalkEntry};
 #[cfg(feature = "fingerprint")]
 pub use fingerprint::Fingerprinter;
 pub use live::{LiveEntry, LiveLibrary, LiveListing, LiveWalkEntry};

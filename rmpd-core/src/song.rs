@@ -141,6 +141,11 @@ impl Song {
         if parent.is_empty() || digits.len() < 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
+        // A track of an external sheet, mirrored from an MPD server: the sheet
+        // is not the audio file, so claim nothing.
+        if parent.to_ascii_lowercase().ends_with(".cue") {
+            return None;
+        }
         Some(parent)
     }
 
