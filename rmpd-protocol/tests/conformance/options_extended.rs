@@ -59,7 +59,9 @@ async fn numbers_must_be_finite_and_in_range() {
         ("seekid 1 4294968", "Number too large: 4294968"),
         ("seekcur inf", "Float expected: inf"),
         ("seekcur +1e30", "Number out of range: +1e30"),
+        ("seekcur 3000000", "Number out of range: 3000000"),
         ("rangeid 1 0:inf", "Bad range"),
+        ("rangeid 1 +5:", "Bad range"),
         ("rangeid 1 nan:", "Bad range"),
     ] {
         let resp = client.command(command).await;

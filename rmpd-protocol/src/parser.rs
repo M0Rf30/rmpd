@@ -654,17 +654,11 @@ fn command_parser(input: &mut &str) -> PResult<Command> {
         "seekcur" => {
             let time_str = parse_quoted_or_unquoted.parse_next(input)?;
             let relative = time_str.starts_with(['+', '-']);
-            let time = if relative {
-                parse_float(&time_str).and_then(|time| {
-                    if time.abs() > f64::from(i32::MAX / 1000) {
-                        return Err(format!("Number out of range: {time_str}"));
-                    }
-                    Ok(time)
-                })
-            } else {
-                parse_song_time(&time_str)
+            // MPD's `ParseCommandArgSignedSongTime`, also without a sign.
+            let time = parse_float(&time_str).map_err(arg_error)?;
+            if time.abs() > f64::from(i32::MAX / 1000) {
+                return Err(arg_error(format!("Number out of range: {time_str}")));
             }
-            .map_err(arg_error)?;
             Ok(Command::SeekCur { time, relative })
         }
         "add" => {
@@ -1685,6 +1679,9 @@ fn parse_move_from(input: &mut &str) -> PResult<MoveFrom> {
 /// play the whole song" and is reported as `None`.
 fn parse_song_range(s: &str) -> Option<Option<(f64, f64)>> {
     let (start_str, end_str) = s.split_once(':')?;
+    if start_str.starts_with(['+', '-']) || end_str.starts_with(['+', '-']) {
+        return None;
+    }
     let start: f64 = if start_str.is_empty() {
         0.0
     } else {

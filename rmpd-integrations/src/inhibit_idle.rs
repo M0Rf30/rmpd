@@ -13,7 +13,7 @@ use rmpd_core::state::PlayerState;
 use rmpd_plugin::PluginError;
 use rmpd_plugin::integration::{Integration, IntegrationContext, IntegrationPlugin};
 use tokio::sync::broadcast::error::RecvError;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Registry entry.
 pub const PLUGIN: IntegrationPlugin = IntegrationPlugin {
@@ -41,25 +41,36 @@ impl Integration for InhibitIdle {
     async fn run(self: Box<Self>, mut ctx: IntegrationContext) -> Result<(), PluginError> {
         // logind releases the lock when this descriptor is closed.
         let mut lock: Option<OwnedFd> = None;
+        let mut warned = false;
         // Playback may have been resumed before this integration started.
-        let mut state = ctx.player.status().await.state;
+        let mut change = Some(ctx.player.status().await.state);
         loop {
-            if state != PlayerState::Play {
-                if lock.take().is_some() {
-                    debug!("released the idle inhibitor lock");
+            match change.take() {
+                Some(PlayerState::Play) if lock.is_none() => match inhibit().await {
+                    Ok(fd) => {
+                        debug!("took the idle inhibitor lock");
+                        lock = Some(fd);
+                    }
+                    // Tried again when the next song starts.
+                    Err(e) if !warned => {
+                        warn!("cannot take the idle inhibitor lock: {e}");
+                        warned = true;
+                    }
+                    Err(e) => debug!("cannot take the idle inhibitor lock: {e}"),
+                },
+                Some(PlayerState::Play) | None => {}
+                Some(_) => {
+                    if lock.take().is_some() {
+                        debug!("released the idle inhibitor lock");
+                    }
                 }
-            } else if lock.is_none() {
-                lock = Some(inhibit().await.map_err(|e| {
-                    PluginError::Unavailable(format!("cannot take the idle inhibitor lock: {e}"))
-                })?);
-                debug!("took the idle inhibitor lock");
             }
             tokio::select! {
                 () = ctx.shutdown.cancelled() => return Ok(()),
                 event = ctx.events.recv() => match event {
-                    Ok(Event::PlayerStateChanged(new)) => state = new,
+                    Ok(Event::PlayerStateChanged(new)) => change = Some(new),
                     Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => state = ctx.player.status().await.state,
+                    Err(RecvError::Lagged(_)) => change = Some(ctx.player.status().await.state),
                     Err(RecvError::Closed) => return Ok(()),
                 },
             }

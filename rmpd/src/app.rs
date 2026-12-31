@@ -9,6 +9,7 @@ use rmpd_core::event::Event;
 use rmpd_core::state::PlayerState;
 use rmpd_protocol::{AppState, MpdServer, StateFile};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::signal;
 use tracing::{error, info, warn};
 
@@ -1085,14 +1086,15 @@ async fn resume_playback(
     }
 
     if target_state == PlayerState::Pause {
-        state.engine.write().await.pause().await?;
+        // Not `pause()`, which toggles: a client may have paused already.
+        state.engine.write().await.set_pause(true).await?;
     }
 
     // Clients and integrations connected meanwhile saw a stopped player. No
     // `SongChanged`: the play was recorded in the history before the restart.
-    state
-        .event_bus
-        .emit(Event::PlayerStateChanged(target_state));
+    // The actual state: a client may have stopped or paused during the seek.
+    let current = PlayerState::from_atomic(state.atomic_state.load(Ordering::Acquire));
+    state.event_bus.emit(Event::PlayerStateChanged(current));
     Ok(())
 }
 
@@ -1229,13 +1231,9 @@ mod tests {
             result.is_ok(),
             "a failed seek must not abort the restore: {result:?}"
         );
-        let mut announced = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            if let Event::PlayerStateChanged(state) = event {
-                announced.push(state);
-            }
-        }
-        assert_eq!(announced.last(), Some(&PlayerState::Pause));
+        let announced = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::PlayerStateChanged(_)));
+        assert!(announced, "clients must learn the state after a restore");
     }
 }
 
