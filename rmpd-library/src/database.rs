@@ -1379,7 +1379,10 @@ impl Database {
                     Some(_) => stats.updated += 1,
                     None => stats.added += 1,
                 }
-                let id = db.add_song(song)?;
+                // No file has size 0: if this database is ever scanned
+                // locally again, the scan re-reads the file and fills in what
+                // the protocol lacks (ReplayGain, bitrate).
+                let id = db.add_song_with_size(song, Some(0))?;
                 if song.added_at > 0 {
                     db.conn
                         .prepare_cached("UPDATE songs SET added_at = ?1 WHERE id = ?2")?
@@ -1412,6 +1415,36 @@ impl Database {
                 db.touch_db_update()?;
             }
             Ok(stats)
+        })
+    }
+
+    /// Delete the tracks of external cue sheets (`<sheet>.cue/trackNNNN`) that
+    /// [`Self::mirror_local_library`] copied from an MPD server. A local scan
+    /// never creates such rows, so it would never remove them either.
+    pub fn remove_mirrored_cue_sheets(&self) -> Result<usize> {
+        self.with_transaction(|db| {
+            let sheets: Vec<String> = db
+                .conn
+                .prepare(
+                    "SELECT DISTINCT d.path FROM directories d
+                       JOIN songs s ON s.directory_id = d.id
+                      WHERE s.source IS NULL AND s.range_start IS NOT NULL
+                        AND d.path LIKE '%.cue'",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for sheet in &sheets {
+                db.conn.execute(
+                    "DELETE FROM songs WHERE source IS NULL AND directory_id =
+                       (SELECT id FROM directories WHERE path = ?1)",
+                    params![sheet],
+                )?;
+                db.delete_directory_by_path(sheet)?;
+            }
+            if !sheets.is_empty() {
+                db.touch_db_update()?;
+            }
+            Ok(sheets.len())
         })
     }
 

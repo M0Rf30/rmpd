@@ -403,12 +403,10 @@ impl AppState {
             return Ok(prepared);
         }
         let mut path = prepared.resolved_path.clone();
-        let track = song.path.clone();
-        let music_dir = self.music_dir.clone();
+        if let Some(audio) = self.mirrored_cue_audio(song.path.as_str()).await {
+            path = rmpd_core::path::resolve_path(&audio, self.music_dir.as_deref()).into();
+        }
         let read = tokio::task::spawn_blocking(move || {
-            if let Some(audio) = music_dir.and_then(|dir| crate::proxy::cue_audio(&track, &dir)) {
-                path = audio;
-            }
             let tags = rmpd_library::MetadataExtractor::extract_from_file(&path);
             (path, tags)
         })
@@ -425,6 +423,17 @@ impl AppState {
             }
         }
         Ok(prepared)
+    }
+
+    /// The audio file (relative to `music_directory`) behind a track of an
+    /// external cue sheet mirrored from an MPD server.
+    pub(crate) async fn mirrored_cue_audio(&self, uri: &str) -> Option<String> {
+        self.database_proxy.as_ref()?;
+        let (uri, music_dir) = (camino::Utf8PathBuf::from(uri), self.music_dir.clone()?);
+        tokio::task::spawn_blocking(move || crate::proxy::cue_audio(&uri, &music_dir))
+            .await
+            .ok()?
+            .map(camino::Utf8PathBuf::into_string)
     }
 
     /// The live library, when it serves `uri`: filesystem mode, and `uri` is

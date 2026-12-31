@@ -162,6 +162,12 @@ pub async fn run(bind_address: String, config: Config, launch: Launch) -> Result
             Err(e) => warn!("cannot remove scanned local songs from the database: {e}"),
         }
     }
+    if config.database.mode == rmpd_core::config::DatabaseMode::Scan
+        && let Err(e) =
+            rmpd_library::Database::open(&db_path).and_then(|db| db.remove_mirrored_cue_sheets())
+    {
+        warn!("cannot remove cue sheets copied in database mode \"proxy\": {e}");
+    }
     // Before the first scan/playback: every probe shares this scan limit.
     if !playcore::format::configure_probe(config.general.max_probe_depth) {
         tracing::warn!(

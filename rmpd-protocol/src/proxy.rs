@@ -36,8 +36,9 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
-/// Directories listed per round trip. Bounded because a server buffers the
-/// whole answer (MPD's `max_output_buffer_size` is 8 MiB).
+/// Directories listed per round trip, to begin with. A server buffers the whole
+/// answer and hangs up when it grows too large (MPD's `max_output_buffer_size`,
+/// 8 MiB by default); the batch is halved then.
 const LSINFO_BATCH: usize = 16;
 
 /// Why a request to the server failed.
@@ -110,6 +111,12 @@ fn quote(arg: &str) -> String {
 struct Catalog {
     songs: Vec<Song>,
     dirs: Vec<(String, i64)>,
+}
+
+/// What an `idle` reported.
+struct Change {
+    database: bool,
+    update: bool,
 }
 
 struct Client {
@@ -202,7 +209,7 @@ impl Client {
 
     /// Copy the whole catalog, one `lsinfo` per directory. (`listallinfo` is a
     /// single answer, which servers cut off for large libraries.)
-    async fn catalog(&mut self) -> Result<Catalog> {
+    async fn catalog(&mut self, batch_size: usize) -> Result<Catalog> {
         // Tags are masked per connection; ask for all of them. Servers older
         // than MPD 0.21 do not know the command and send their default set.
         match self.command("tagtypes all").await {
@@ -212,6 +219,19 @@ impl Client {
         let mut catalog = Catalog::default();
         let root = self.command("lsinfo").await?;
         let top = catalog.collect(&root);
+        // An rmpd server in `filesystem` mode lists its files but keeps none in
+        // its database. Its folders would look empty below, and the copy would
+        // lose everything in them.
+        if let Some(song) = catalog.songs.first() {
+            let count = self
+                .command(&format!("count file {}", quote(song.path.as_str())))
+                .await?;
+            if song_count(&count) == 0 {
+                return Err(ProxyError::Database(
+                    "the server has no database (is it in `filesystem` mode?)".to_owned(),
+                ));
+            }
+        }
 
         // Skip top-level directories without database songs: on an rmpd
         // server these are on-demand sources (radio, podcasts), and listing
@@ -227,7 +247,7 @@ impl Client {
                 return Err(e);
             }
             for (dir, answer) in chunk.iter().zip(answers) {
-                if answer.iter().any(|(k, v)| k == "songs" && v != "0") {
+                if song_count(&answer) > 0 {
                     pending.push_back(dir.clone());
                 }
             }
@@ -235,7 +255,7 @@ impl Client {
 
         while !pending.is_empty() {
             let mut batch: Vec<(String, i64)> =
-                pending.drain(..pending.len().min(LSINFO_BATCH)).collect();
+                pending.drain(..pending.len().min(batch_size)).collect();
             let commands: Vec<String> = batch
                 .iter()
                 .map(|(path, _)| format!("lsinfo {}", quote(path)))
@@ -263,11 +283,21 @@ impl Client {
         Ok(catalog)
     }
 
-    /// Wait until the server's database changes. Changes made since the last
-    /// call are reported at once: the server queues events per connection.
-    async fn wait_for_change(&mut self) -> Result<()> {
+    /// The server's running update job.
+    async fn updating_db(&mut self) -> Result<Option<u32>> {
+        let status = self.command("status").await?;
+        Ok(status
+            .iter()
+            .find(|(key, _)| key == "updating_db")
+            .and_then(|(_, job)| job.parse().ok()))
+    }
+
+    /// Wait until the server's database changes or an update job starts or
+    /// ends. What happened since the last call is reported at once: the server
+    /// queues events per connection.
+    async fn wait_for_change(&mut self) -> Result<Change> {
         loop {
-            self.send("idle database\n").await?;
+            self.send("idle database update\n").await?;
             // `fill_buf` consumes nothing, so giving up on it loses no data.
             if timeout(KEEPALIVE_INTERVAL, self.stream.fill_buf())
                 .await
@@ -280,8 +310,12 @@ impl Client {
                     .await
                     .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
             }
-            if !self.read_pairs("OK").await?.is_empty() {
-                return Ok(());
+            let events = self.read_pairs("OK").await?;
+            if !events.is_empty() {
+                return Ok(Change {
+                    database: events.iter().any(|(_, v)| v == "database"),
+                    update: events.iter().any(|(_, v)| v == "update"),
+                });
             }
         }
     }
@@ -299,7 +333,15 @@ impl Catalog {
                 .position(|(k, _)| is_entity(k))
                 .unwrap_or(tail.len());
             let (attributes, next) = tail.split_at(len);
-            match kind.as_str() {
+            // The path is joined to `music_directory` later: a server must not
+            // be able to point at other files, or at a URL.
+            let kind = if rmpd_core::path::uri_safe_local(uri) {
+                kind.as_str()
+            } else {
+                debug!("ignoring {kind} with unsafe path {uri:?}");
+                ""
+            };
+            match kind {
                 "file" => self.songs.push(parse_song(uri, attributes)),
                 "directory" => {
                     let mtime = attributes
@@ -314,6 +356,14 @@ impl Catalog {
         }
         dirs
     }
+}
+
+fn song_count(answer: &[(String, String)]) -> u64 {
+    answer
+        .iter()
+        .find(|(key, _)| key == "songs")
+        .and_then(|(_, n)| n.parse().ok())
+        .unwrap_or(0)
 }
 
 fn parse_time(value: &str) -> i64 {
@@ -382,11 +432,15 @@ fn parse_song(uri: &str, attributes: &[(String, String)]) -> Song {
             "Last-Modified" => song.last_modified = parse_time(value),
             "Added" => song.added_at = parse_time(value),
             "Range" => {
-                song.range = value.split_once('-').and_then(|(start, end)| {
+                let range = value.split_once('-').and_then(|(start, end)| {
                     let end = if end.is_empty() { "0" } else { end };
                     Some((start.parse().ok()?, end.parse().ok()?))
                 });
+                song.range = range.or(song.range);
             }
+            // Only cue tracks have one. The range is what marks them here, and
+            // a track spanning its whole file comes without `Range`.
+            "RealUri" => song.range = song.range.or(Some((0.0, 0.0))),
             _ => {
                 let tag = intern_tag_key(key);
                 if canonical_tag_name(&tag) != "Unknown" {
@@ -400,7 +454,7 @@ fn parse_song(uri: &str, attributes: &[(String, String)]) -> Song {
 
 /// The audio file of `track` when it is a track of an external cue sheet, which
 /// MPD lists as `<sheet>.cue/trackNNNN`, NNNN counting from 1. Only the sheet
-/// knows the file. Blocking.
+/// knows the file. Relative to `music_dir`. Blocking.
 pub(crate) fn cue_audio(track: &Utf8Path, music_dir: &str) -> Option<Utf8PathBuf> {
     let sheet = track.parent()?;
     if !sheet.extension()?.eq_ignore_ascii_case("cue") {
@@ -411,7 +465,8 @@ pub(crate) fn cue_audio(track: &Utf8Path, music_dir: &str) -> Option<Utf8PathBuf
     let tracks = rmpd_library::parse_cue(&String::from_utf8_lossy(&content));
     let file = &tracks.get(number.checked_sub(1)?)?.file;
     let audio = sheet.parent()?.join(file);
-    Utf8PathBuf::from_path_buf(resolve_safe_music_path(music_dir, audio.as_str()).ok()?).ok()
+    resolve_safe_music_path(music_dir, audio.as_str()).ok()?;
+    Some(audio)
 }
 
 /// Pass `update`/`rescan` on to the server and return its job id.
@@ -435,32 +490,68 @@ pub async fn forward_update(
         .ok_or_else(|| ProxyError::Protocol("no updating_db".to_owned()))
 }
 
+/// Progress of the mirror, kept across connections.
+struct Progress {
+    /// See [`LSINFO_BATCH`].
+    batch_size: usize,
+    /// This connection completed a copy.
+    synced: bool,
+}
+
 /// Mirror the server's catalog until the connection fails.
-async fn session(state: &AppState, config: &DatabaseProxyConfig, synced: &mut bool) -> Result<()> {
+async fn session(
+    state: &AppState,
+    config: &DatabaseProxyConfig,
+    progress: &mut Progress,
+) -> Result<()> {
     let Some(db_path) = state.db_path.clone() else {
         return Err(ProxyError::Database("database not configured".to_owned()));
     };
     let mut client = Client::connect(config).await?;
+    let mut change = Change {
+        database: true,
+        update: false,
+    };
     loop {
-        let catalog = client.catalog().await?;
-        let total = catalog.songs.len();
-        let db_path = db_path.clone();
-        let stats = tokio::task::spawn_blocking(move || {
-            rmpd_library::Database::open(&db_path)?
-                .mirror_local_library(&catalog.songs, &catalog.dirs)
-        })
-        .await
-        .map_err(|e| ProxyError::Database(format!("sync task panicked: {e}")))?
-        .map_err(|e| ProxyError::Database(e.to_string()))?;
-        if stats.changed() {
+        let mut changed = false;
+        if change.database {
+            let catalog = client.catalog(progress.batch_size).await;
+            if let Err(ProxyError::Io(e)) = &catalog
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                )
+            {
+                progress.batch_size = (progress.batch_size / 2).max(1);
+            }
+            let catalog = catalog?;
+            let total = catalog.songs.len();
+            let db_path = db_path.clone();
+            let stats = tokio::task::spawn_blocking(move || {
+                rmpd_library::Database::open(&db_path)?
+                    .mirror_local_library(&catalog.songs, &catalog.dirs)
+            })
+            .await
+            .map_err(|e| ProxyError::Database(format!("sync task panicked: {e}")))?
+            .map_err(|e| ProxyError::Database(e.to_string()))?;
+            changed = stats.changed();
+            info!(
+                "database synced from {}:{}: {total} songs ({} added, {} updated, {} removed)",
+                config.host, config.port, stats.added, stats.updated, stats.removed
+            );
+            progress.synced = true;
+        }
+        // Report the server's job as ours, ending once its result is copied:
+        // clients wait for that after `update`.
+        let job = client.updating_db().await?;
+        let previous = std::mem::replace(&mut state.status.write().await.updating_db, job);
+        if job.is_some() && job != previous {
+            state.event_bus.emit(Event::DatabaseUpdateStarted);
+        }
+        if changed || (job.is_none() && (change.update || previous.is_some())) {
             state.event_bus.emit(Event::DatabaseUpdateFinished);
         }
-        info!(
-            "database synced from {}:{}: {total} songs ({} added, {} updated, {} removed)",
-            config.host, config.port, stats.added, stats.updated, stats.removed
-        );
-        *synced = true;
-        client.wait_for_change().await?;
+        change = client.wait_for_change().await?;
     }
 }
 
@@ -474,9 +565,19 @@ pub fn spawn(
         let mirror = async {
             let mut delay = RETRY_MIN;
             let mut reported = String::new();
+            let mut progress = Progress {
+                batch_size: LSINFO_BATCH,
+                synced: false,
+            };
             loop {
-                let mut synced = false;
-                if let Err(e) = session(&state, &config, &mut synced).await {
+                progress.synced = false;
+                if let Err(e) = session(&state, &config, &mut progress).await {
+                    let synced = progress.synced;
+                    // The job's end can no longer be seen; release whoever
+                    // waits for it.
+                    if state.status.write().await.updating_db.take().is_some() {
+                        state.event_bus.emit(Event::DatabaseUpdateFinished);
+                    }
                     let message = e.to_string();
                     if synced {
                         delay = RETRY_MIN;
@@ -525,6 +626,38 @@ mod tests {
         }
         assert_eq!(parse_format("48000:f:2"), (Some(48_000), None, Some(2)));
         assert_eq!(parse_format("*:*:*"), (None, None, None));
+    }
+
+    #[test]
+    fn unsafe_paths_are_ignored_and_whole_file_cue_tracks_stay_tracks() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let mut catalog = Catalog::default();
+        let dirs = catalog.collect(&[
+            pair("file", "/etc/passwd"),
+            pair("Title", "no"),
+            pair("file", "a/../../b.flac"),
+            pair("file", "http://example.org/x"),
+            pair("directory", "../up"),
+            pair("directory", "ok"),
+            pair("file", "cd.flac/track0001"),
+            pair("RealUri", "cd.flac"),
+            pair("file", "cd.flac/track0002"),
+            pair("RealUri", "cd.flac"),
+            pair("Range", "1.500-"),
+        ]);
+        assert_eq!(dirs, [("ok".to_owned(), 0)]);
+        let songs: Vec<_> = catalog
+            .songs
+            .iter()
+            .map(|s| (s.path.as_str(), s.range))
+            .collect();
+        assert_eq!(
+            songs,
+            [
+                ("cd.flac/track0001", Some((0.0, 0.0))),
+                ("cd.flac/track0002", Some((1.5, 0.0))),
+            ]
+        );
     }
 
     #[test]

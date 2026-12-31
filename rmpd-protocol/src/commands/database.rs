@@ -866,6 +866,8 @@ pub async fn handle_albumart_command(
     binary_limit: usize,
 ) -> Response {
     debug!("albumart command: uri=[{}], offset={}", uri, offset);
+    let cue_audio = state.mirrored_cue_audio(uri).await;
+    let uri = cue_audio.as_deref().unwrap_or(uri);
 
     // Source-backed mount-style paths (e.g. `alarm-music/…`): artwork is fetched
     // from the source server (once) and cached locally — never read from a file.
@@ -1046,6 +1048,8 @@ pub async fn handle_readpicture_command(
 ) -> Response {
     // readpicture returns embedded pictures from audio files.
     // Unlike albumart: file-not-found -> "No such song", no picture -> OK (empty)
+    let cue_audio = state.mirrored_cue_audio(uri).await;
+    let uri = cue_audio.as_deref().unwrap_or(uri);
     let state_open = state.clone();
     let db = match tokio::task::spawn_blocking(move || open_db(&state_open, "readpicture")).await {
         Ok(Ok(d)) => d,

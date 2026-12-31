@@ -14,9 +14,12 @@ use rmpd_core::song::Song;
 use rmpd_core::test_utils::make_test_song;
 use rmpd_library::Database;
 use rmpd_protocol::AppState;
-use rmpd_protocol::commands::database::handle_update_command;
+use rmpd_protocol::commands::database::{
+    handle_albumart_command, handle_readpicture_command, handle_update_command,
+};
 use rmpd_source::{MusicSource, SourceEntry, SourceRegistry, SourceResult, SyncPolicy};
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
 
 #[path = "common/tcp_harness.rs"]
@@ -366,4 +369,166 @@ async fn external_cue_track_plays_the_file_its_sheet_names() {
         .await
         .unwrap();
     assert!(!prepared.resolved_path.as_str().contains("outside"));
+}
+
+/// Clients wait for the end of the job `update` returned, also when the
+/// server found nothing new.
+#[tokio::test]
+async fn update_without_changes_still_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MpdTestServer::start_with_state(state(&tmp, "server")).await;
+    let mut laptop = state(&tmp, "laptop");
+    laptop.database_proxy = Some(Arc::new(proxy_to(server.port())));
+    let mut events = laptop.event_bus.subscribe();
+    let (shutdown, _) = broadcast::channel(1);
+    rmpd_protocol::proxy::spawn(
+        laptop.clone(),
+        proxy_to(server.port()),
+        shutdown.subscribe(),
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while events.try_recv().is_ok() {}
+
+    let resp = handle_update_command(&laptop, None, false).await;
+    assert!(resp.starts_with("updating_db: "), "{resp}");
+    let finished =
+        async { while !matches!(events.recv().await.unwrap(), Event::DatabaseUpdateFinished) {} };
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("no end reported");
+    assert_eq!(laptop.status.read().await.updating_db, None);
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn scanning_again_completes_the_mirrored_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let laptop = state(&tmp, "laptop");
+    let music = tmp.path().join("laptop");
+    std::fs::write(music.join("rg.flac"), flac_with_replay_gain()).unwrap();
+    let mtime = std::fs::metadata(music.join("rg.flac"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut song = make_test_song("rg.flac", 1);
+    song.last_modified = i64::try_from(mtime).unwrap();
+    let mut track = make_test_song("cd/disc.cue/track0001", 1);
+    track.range = Some((0.0, 0.0));
+    db(&laptop)
+        .mirror_local_library(&[song, track], &[])
+        .unwrap();
+
+    // What a start in `scan` mode does.
+    assert_eq!(db(&laptop).remove_mirrored_cue_sheets().unwrap(), 1);
+    rmpd_library::Scanner::new(laptop.event_bus.clone(), false)
+        .scan_directory(&db(&laptop), &music)
+        .unwrap();
+    assert_eq!(paths(&laptop), ["rg.flac"]);
+    let song = db(&laptop).get_song_by_path("rg.flac").unwrap().unwrap();
+    assert_eq!(song.replay_gain_track_gain, Some(-7.5));
+}
+
+#[tokio::test]
+async fn a_server_in_filesystem_mode_does_not_empty_the_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server_state = state(&tmp, "server");
+    let music = tmp.path().join("server");
+    std::fs::create_dir(music.join("dir")).unwrap();
+    std::fs::write(music.join("top.flac"), flac_with_replay_gain()).unwrap();
+    std::fs::write(music.join("dir/in.flac"), flac_with_replay_gain()).unwrap();
+    server_state.set_database_mode(rmpd_core::config::DatabaseMode::Filesystem);
+    let server = MpdTestServer::start_with_state(server_state).await;
+
+    let laptop = state(&tmp, "laptop");
+    db(&laptop)
+        .add_song(&make_test_song("dir/in.flac", 1))
+        .unwrap();
+    let (shutdown, _) = broadcast::channel(1);
+    rmpd_protocol::proxy::spawn(
+        laptop.clone(),
+        proxy_to(server.port()),
+        shutdown.subscribe(),
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(paths(&laptop), ["dir/in.flac"]);
+    let _ = shutdown.send(());
+}
+
+/// A server hangs up when one answer outgrows its output buffer.
+#[tokio::test]
+async fn asks_for_less_at_once_when_the_server_hangs_up() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (read, mut write) = socket.split();
+            let mut lines = BufReader::new(read).lines();
+            let _ = write.write_all(b"OK MPD 0.24.0\n").await;
+            let mut list: Option<String> = None;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let answer = if line == "lsinfo" {
+                    (0..20).map(|i| format!("directory: d{i}\n")).collect()
+                } else if line.starts_with("count") {
+                    "songs: 1\nplaytime: 1\n".to_owned()
+                } else if let Some(dir) = line.strip_prefix("lsinfo ") {
+                    format!("file: {}/a.flac\n", dir.trim_matches('"'))
+                } else {
+                    String::new()
+                };
+                match (&mut list, line.as_str()) {
+                    (_, "command_list_ok_begin") => list = Some(String::new()),
+                    (Some(out), "command_list_end") => {
+                        if out.matches("file: ").count() > 4 {
+                            break;
+                        }
+                        let _ = write.write_all(format!("{out}OK\n").as_bytes()).await;
+                        list = None;
+                    }
+                    (Some(out), _) => out.push_str(&format!("{answer}list_OK\n")),
+                    (None, l) if l.starts_with("idle") => {}
+                    (None, _) => {
+                        let _ = write.write_all(format!("{answer}OK\n").as_bytes()).await;
+                    }
+                }
+            }
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let laptop = state(&tmp, "laptop");
+    let (shutdown, _) = broadcast::channel(1);
+    rmpd_protocol::proxy::spawn(laptop.clone(), proxy_to(port), shutdown.subscribe());
+    wait_for("the copy", || paths(&laptop).len() == 20).await;
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn external_cue_track_shows_the_cover_next_to_its_sheet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut laptop = state(&tmp, "laptop");
+    laptop.database_proxy = Some(Arc::new(proxy_to(1)));
+    let dir = tmp.path().join("laptop/cd");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("disc.flac"), flac_with_replay_gain()).unwrap();
+    std::fs::write(dir.join("cover.jpg"), b"\xff\xd8\xff\xe0cover").unwrap();
+    std::fs::write(
+        dir.join("disc.cue"),
+        "FILE \"disc.flac\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let uri = "cd/disc.cue/track0001";
+    let art = handle_albumart_command(&laptop, uri, 0, 8192).await;
+    assert!(
+        art.as_bytes().starts_with(b"file: cd/cover.jpg\nsize: 9\n"),
+        "{:?}",
+        String::from_utf8_lossy(art.as_bytes())
+    );
+    let picture = handle_readpicture_command(&laptop, uri, 0, 8192).await;
+    assert!(
+        !picture.as_bytes().starts_with(b"ACK"),
+        "{:?}",
+        String::from_utf8_lossy(picture.as_bytes())
+    );
 }
